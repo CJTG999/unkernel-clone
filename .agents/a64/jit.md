@@ -272,7 +272,10 @@ FCCMP/FCCMPE (an executed comparison hands back on a NaN operand or a
 subnormal operand with FPCR.FZ set). musl's soft long double in printf and its
 memset are the main users.
 
-**Scalar FP fast paths** (`fpFast`, `fpToInt`): FADD, FSUB, FMUL, FDIV, FSQRT,
+**Scalar FP fast paths** (`fpFast`, `fpToInt`): FRINTN, FRINTP, FRINTM and
+FRINTZ (S, D) use wasm rounding for non-NaN operands. Subnormal operands
+with FPCR.FZ set go through the interpreter. These forms do not raise IXC.
+FADD, FSUB, FMUL, FDIV, FSQRT,
 FMAX, FMIN, FMAXNM, FMINNM, FMADD, FMSUB, FNMADD, FNMSUB (S, D), SCVTF, UCVTF
 (W/X to S/D), FCVTZS, FCVTZU (S/D to W/X), FCVTAS/FCVTAU (S to W), FCVT (S to D, D to S) inline,
 bit-exact with fparith.zig, with the interpreter call on the rest; FMOV,
