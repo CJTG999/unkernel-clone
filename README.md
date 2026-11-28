@@ -175,7 +175,9 @@ through a Wisp proxy, unless `?wisp=` names
 another. A guest's TCP connections go through it, and the proxy sees their
 addresses and the bytes on the wire (an HTTPS stream is opaque to it, a plain
 one is not). The default one accepts only known origins, so if you host the
-page somewhere else, point `?wisp=` at your own proxy.
+page somewhere else, build it with `KW_WISP=wss://your-proxy/` (several,
+comma-separated; a path such as `/wisp/` is on the page's own origin) or
+point `?wisp=` at your own proxy.
 
 | Browser | Status |
 | --- | --- |
