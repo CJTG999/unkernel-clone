@@ -1787,8 +1787,9 @@ parts that are easy to get wrong.
   pipelined requests answered in order) that answers with `fetch()`: a
   string route rewrites the prefix (`http://HOST/p` to `BASE/p`) and
   forwards only Range, If-Range, If-Modified-Since and If-None-Match, a
-  function route gets a `Request`. Other ports on those addresses, and UDP
-  to them, are refused; everything else goes to `inner` (`udp` only when
+  function route gets a `Request`. Other ports on those addresses (https)
+  go to `inner` by the route's name (refused without an `inner`), UDP to
+  them is refused, and everything else goes to `inner` (`udp` only when
   `inner` has it). In a browser the target's CORS must allow those
   four headers, and one that
   compresses must expose Content-Encoding (the answer is then chunked;
