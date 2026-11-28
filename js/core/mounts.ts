@@ -250,9 +250,9 @@ export class MountTable {
 	/**
 	 * Why a snapshot cannot be started now, or undefined. `keep`: the
 	 * snapshot can keep mounts (inline: the 9p server runs on the kernel's
-	 * thread, so it is saved at the snapshot point); without it (worker
-	 * mode) any mount refuses, since a restored machine would not get its
-	 * 9p session back.
+	 * thread, so it is saved at the snapshot point; in worker mode only with
+	 * commit, saved while the worker holds the kernel); without it any mount
+	 * refuses, since a restored machine would not get its 9p session back.
 	 */
 	snapshotBlocker(keep = false): string | undefined {
 		if (this.#boot) return "createKernel's mounts are still being mounted";

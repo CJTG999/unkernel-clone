@@ -276,8 +276,9 @@ parts that are easy to get wrong.
 - Host file systems in snapshots (mounts.ts, 9p.ts; in worker mode with
   `commit`, below): inline the 9p server runs on the kernel's thread, so
   `VsockDevice.saveState()` saves the mounts at the snapshot point
-  (`VsockSnapshot.mounts`: `MountTable.save()`). Every guest task is parked and a 9p request holds
-  its task (killable wait) until answered, so the sessions are quiet
+  (`VsockSnapshot.mounts`: `MountTable.save()`). Every guest task is
+  parked and a 9p request holds its task (killable wait) until answered,
+  so the sessions are quiet
   there; one that is not (`MountTable.snapshotBusy()`, through
   `VsockDevice.hostBusy`) makes the snapshot point busy. Per mount: its
   path, read-only flag, export name, the vsock connection's ports and
@@ -417,8 +418,8 @@ parts that are easy to get wrong.
   delivered, `snapshot-held`'s `vsockIn`, against the owner's count);
   either fails the commit, and the kernel goes on (a SnapshotCommitError,
   as a busy snapshot point inline). `test/api.test.ts` saves a held open
-  file and resumes it in a worker. The worker
-  runs `KernelInstance.snapshot()` and answers `snapshot-result` with the
+  file and resumes it in a worker. The worker runs
+  `KernelInstance.snapshot()` and answers `snapshot-result` with the
   memory transferred (no second copy; shared from 2 GiB). Every `snapshot` is answered before
   `exit`: the exit waits for the snapshots in progress (at most 60 s of
   awake time, `awakeTimeout()`), answers any still open as failed, then

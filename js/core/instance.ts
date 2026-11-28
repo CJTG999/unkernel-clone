@@ -66,7 +66,8 @@ export interface CreateKernelOptions {
 	 * TCP connections do not survive: the guest's ends are reset, except
 	 * detachable terminal sessions (spawn() with `detachable`), which the
 	 * guest keeps detached for attach() (the snapshot's `ttys`). Host file
-	 * systems do (in worker mode from a snapshot({ commit })): `mounts` must give one for each mount path
+	 * systems do, inline and in worker mode (a worker's own snapshot keeps
+	 * them only with commit): `mounts` must give one for each mount path
 	 * in the snapshot, read-only as it was, and the guest's open files on
 	 * it are opened again by path (a file gone meanwhile answers ESTALE);
 	 * nothing of their files is in the snapshot. Other `mounts` are
