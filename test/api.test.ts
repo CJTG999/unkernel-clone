@@ -208,6 +208,22 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		});
 	});
 
+	test("ConsoleRouter: a shell prompt as user space's first output marks user space (the base's # and the distros' ⇒)", () => {
+		const first = (...chunks: string[]) => {
+			let why = "";
+			const r = new ConsoleRouter({ onUserspace: (w) => { why = w; } });
+			for (const c of chunks) r.write(c);
+			return why;
+		};
+		const k = "[    1.000000] Run /init as init process\r\n";
+		// guest/base/initramfs/etc/profile and guest/distro/*/rootfs/etc/profile.d/kw-prompt.sh, as ash prints them.
+		assert.equal(first(k, "\x1b[33mbase\x1b[0m / # "), "shell prompt");
+		assert.equal(first(k, "\x1b[36m~ \x1b[35m⇒\x1b[0m "), "shell prompt");
+		assert.equal(first(k, "\x1b[36m~ \x1b[35m⇒", "\x1b[0m "), "shell prompt", "a prompt split across writes");
+		assert.equal(first(k, "Welcome\r\n", "\x1b[36m~ \x1b[35m⇒\x1b[0m "), "first output: Welcome", "a whole line comes first");
+		assert.equal(first(k, "loading ⇒ done"), "", "not at the end: no prompt");
+	});
+
 	test("worker mode: exit codes (restart, panic), an AbortSignal stops it", async (t) => {
 		await Promise.all([
 			(async () => {
