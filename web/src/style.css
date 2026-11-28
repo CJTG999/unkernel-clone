@@ -512,11 +512,9 @@
    border, the title bar and the tab strip stay solid. Not maximized ones
    (nothing is behind them worth showing), not in compact mode and not with
    See-through window off (Settings, data-term-glass). Cells
-   with a colour of their own keep it. The Docs window's too, under its
-   toolbar: the docs site paints no background of its own there (docs.ts
-   THEME). */
-#app:not(.compact) .wm-win:not([data-max]):has(> .wm-body:is([data-app="terminal"], [data-app="docs"])) { background: transparent; }
-#app:not(.compact) .wm-win:not([data-max]) > .wm-body:is([data-app="terminal"], [data-app="docs"]) {
+   with a colour of their own keep it. */
+#app:not(.compact) .wm-win:not([data-max]):has(> .wm-body[data-app="terminal"]) { background: transparent; }
+#app:not(.compact) .wm-win:not([data-max]) > .wm-body[data-app="terminal"] {
 	background: rgb(8 8 8 / 60%);
 	-webkit-backdrop-filter: blur(20px) saturate(1.5); backdrop-filter: blur(20px) saturate(1.5);
 }
@@ -526,9 +524,6 @@
 :root[data-term-glass="off"] #app:not(.compact) .wm-win:not([data-max]) > .wm-body[data-app="terminal"] { background: #000; -webkit-backdrop-filter: none; backdrop-filter: none; }
 :root[data-term-glass="off"][data-term-theme="light"] #app:not(.compact) .wm-win:not([data-max]) > .wm-body[data-app="terminal"] { background: #fff; }
 :root[data-term-glass="off"] #app:not(.compact) .wm-win:not([data-max]) > .wm-body[data-app="terminal"] .wterm { background: var(--term-app-bg, var(--term-bg)); }
-/* Docs: less see-through than a terminal, for its prose. */
-#app:not(.compact) .wm-win:not([data-max]) > .wm-body[data-app="docs"] { background: rgb(8 8 8 / 84%); }
-:root[data-theme="light"] #app:not(.compact) .wm-win:not([data-max]) > .wm-body[data-app="docs"] { background: rgb(255 255 255 / 88%); }
 .wm-win, .wm-title, .wm-strip, .wm-body { transition: background-color 0.18s; }
 @media (prefers-reduced-motion: reduce) { .wm-win, .wm-title, .wm-strip, .wm-body { transition: none; } }
 /* iOS zooms the page when a field under 16 px takes focus: wterm's hidden input inherits the terminal font. */

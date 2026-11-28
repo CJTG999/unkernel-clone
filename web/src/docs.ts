@@ -15,9 +15,8 @@
 //   so Home goes back to DOCS_URL and the new tab opens there.
 // - Theme: the iframe's URL carries an undocs theme fragment (`#~` and
 //   base64url JSON of design tokens, https://undocs.unjs.io/guide/embedding),
-//   THEME: the page's colours (style.css) on a transparent background,
-//   so the window is glass like a terminal, the colour mode pinned to the page's.
-//   The new tab gets the site as it is.
+//   THEME: the page's colours (style.css), the colour mode pinned to the
+//   page's. The new tab gets the site as it is.
 import { createElement } from "react";
 import type { AppMeta } from "./apps/types.ts";
 import { Docs } from "./components/Docs.tsx";
@@ -29,15 +28,12 @@ import { wm, wm$ } from "./wm.ts";
 /** The documentation site. */
 export const DOCS_URL = "https://docs.unkernel.dev/";
 /**
- * The page's look as undocs tokens (style.css: fg, hover, muted, line,
- * accent); the colour mode pinned to the page's (`m`). The background and cards
- * are transparent: the window's glass (style.css) shows through, which
- * works because the page and the site are both dark or both light (`color-scheme`), else
- * the browser paints the iframe opaque.
+ * The page's look as undocs tokens (style.css: bg, fg, hover, muted, line,
+ * accent); the colour mode pinned to the page's (`m`).
  */
 const THEME = {
-	dark: { m: "d", bg: "transparent", fg: "#ededed", c: "rgb(255 255 255 / 4%)", mu: "#1a1a1a", muf: "#a1a1a1", bd: "#242424", p: "#52a8ff", pf: "#000000", br: "#52a8ff", r: "0.5rem" },
-	light: { m: "l", bg: "transparent", fg: "#171717", c: "rgb(0 0 0 / 4%)", mu: "#f2f2f2", muf: "#525252", bd: "#ebebeb", p: "#0068d6", pf: "#ffffff", br: "#0068d6", r: "0.5rem" },
+	dark: { m: "d", bg: "#000000", fg: "#ededed", c: "rgb(255 255 255 / 4%)", mu: "#1a1a1a", muf: "#a1a1a1", bd: "#242424", p: "#52a8ff", pf: "#000000", br: "#52a8ff", r: "0.5rem" },
+	light: { m: "l", bg: "#ffffff", fg: "#171717", c: "rgb(0 0 0 / 4%)", mu: "#f2f2f2", muf: "#525252", bd: "#ebebeb", p: "#0068d6", pf: "#ffffff", br: "#0068d6", r: "0.5rem" },
 };
 const embedUrl = (theme: object) => `${DOCS_URL}#~${btoa(JSON.stringify(theme)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
 /** DOCS_URL with a THEME as its fragment, one per page theme: what the iframe loads. */
