@@ -309,9 +309,11 @@ deploying the page needs no kernel toolchain.
   8 px, for the window's round bottom corners, which the Dock would run into.
   In a home screen app (standalone) `App.tsx` sizes `#app` to the layout viewport's height
   unless the keyboard is up (the visual viewport can stay short after it closed). The
-  status bar style is `black`, not `black-translucent`: with that, iOS 26+ makes the
+  status bar style is `black`, or `default` (white) in the light theme (index.html's
+  first script and ui.ts `showTheme()`), never `black-translucent`: with that, iOS 26+ makes the
   viewport shorter than the screen by the status bar and shows nothing below it (WebKit
-  bug 301108). iOS reads the style when the app is added to the home screen.
+  bug 301108). iOS reads the style when the app is added to the home screen, so the bar
+  keeps the theme shown then.
 - The tab's title is `<mark> unkernel`: one character for the machine's
   state (ui.ts `titleMark()`, from the store's state, label and
   `suspended`, set in the store's listener, so synchronously with each

@@ -189,6 +189,7 @@ export function createUi(cfg: Config) {
 		$.set({ shownTheme: theme });
 		document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "light" ? "#ffffff" : "#000000");
 		document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", theme);
+		document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.setAttribute("content", theme === "light" ? "default" : "black");
 		showTermTheme();
 	};
 	lightScheme.addEventListener("change", showTheme);
