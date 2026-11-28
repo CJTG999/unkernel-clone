@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const kw = @import("kw_h");
-const harness = @import("harness.zig");
+const harness = if (@import("kwemu_options").is_x64) @import("harness_x64.zig") else @import("harness.zig");
 
 var io: std.Io = undefined;
 

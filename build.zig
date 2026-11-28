@@ -23,9 +23,26 @@ const a64_guests = [_][]const u8{
 const a64_ports = [_][2][]const u8{
     .{ "kbench", "test/guest/kbench.c" },
 };
+const x64_guests = [_][]const u8{
+    "hello",
+    "inttest",
+    "x87test",
+    "ssetest",
+    "avxtest",
+    "cryptotest",
+    "atomictest",
+    "edgetest",
+};
+const i386_guests = [_][]const u8{
+    "hello32",
+    "ia32test",
+};
 pub fn build(b: *std.Build) void {
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimization mode for the native library and harness (default: ReleaseFast)") orelse .ReleaseFast;
     const native = b.standardTargetOptions(.{});
+    const kw_arch = b.option([]const u8, "kwemu-arch", "kwemu target ISA: a64 or x64 (default: a64)") orelse "a64";
+    const is_x64 = std.mem.eql(u8, kw_arch, "x64");
+    if (!is_x64 and !std.mem.eql(u8, kw_arch, "a64")) @panic("kwemu-arch must be a64 or x64");
 
     // ---- kwemu: the CPU core as a library for the real kernel -----------------
     // wasm64 relocatable object + static archive with the C ABI of
@@ -56,8 +73,8 @@ pub fn build(b: *std.Build) void {
     // in `zig build test`, and the first seed.
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_mod = kwOptions(b, is_x64, stats, jit, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, is_x64, stats, true, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
     const wasm64 = b.resolveTargetQuery(.{
         .cpu_arch = .wasm64,
         .os_tag = .freestanding,
@@ -67,14 +84,14 @@ pub fn build(b: *std.Build) void {
         else
             &.{ .bulk_memory, .sign_ext, .nontrapping_fptoint, .mutable_globals }),
     });
-    const kw_h_wasm = kwHeader(b, wasm64, lib_optimize);
-    const kw_h_native = kwHeader(b, native, optimize);
+    const kw_h_wasm = kwHeader(b, wasm64, lib_optimize, is_x64);
+    const kw_h_native = kwHeader(b, native, optimize, is_x64);
     const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
     b.installArtifact(lib_wasm); // zig-out/lib/libkwemu.a
     const obj_wasm = b.addObject(.{ .name = "kwemu", .root_module = lib_wasm_mod });
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm.getEmittedBin(), "kwemu.o").step);
-    b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/kw_emu.h"), "kw_emu.h").step);
+    b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path(if (is_x64) "include/kw_emu_x64.h" else "include/kw_emu.h"), if (is_x64) "kw_emu_x64.h" else "kw_emu.h").step);
     const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod) });
     b.getInstallStep().dependOn(&b.addInstallArtifact(lib_native, .{ .dest_dir = .{ .override = .{ .custom = "lib/native" } } }).step);
 
@@ -140,21 +157,42 @@ pub fn build(b: *std.Build) void {
         .abi = .musl,
         .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic },
     });
-    for (a64_guests) |name| addA64Guest(b, a64_target, name, b.fmt("test/guest/a64/{s}.c", .{name}));
-    for (a64_ports) |p| addA64Guest(b, a64_target, p[0], p[1]);
+    if (!is_x64) {
+        for (a64_guests) |name| addA64Guest(b, a64_target, name, b.fmt("test/guest/a64/{s}.c", .{name}));
+        for (a64_ports) |p| addA64Guest(b, a64_target, p[0], p[1]);
+    } else {
+        const x64_target = b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .musl,
+            .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 },
+            .cpu_features_add = std.Target.x86.featureSet(&.{ .aes, .sha, .pclmul, .rdrnd, .rdseed, .fsgsbase, .xsaveopt, .xsavec }),
+        });
+        for (x64_guests) |name| addX64Guest(b, x64_target, "x64", name, b.fmt("test/guest/x64/{s}.c", .{name}));
+        const i386_target = b.resolveTargetQuery(.{
+            .cpu_arch = .x86,
+            .os_tag = .linux,
+            .abi = .musl,
+            .cpu_model = .{ .explicit = &std.Target.x86.cpu.i686 },
+            .cpu_features_add = std.Target.x86.featureSet(&.{ .sse, .sse2, .sse3, .ssse3, .sse4_1, .sse4_2, .avx, .avx2, .fma, .f16c, .bmi, .bmi2, .aes, .sha, .pclmul, .popcnt, .lzcnt, .movbe, .xsave, .xsaveopt, .xsavec }),
+        });
+        for (i386_guests) |name| addX64Guest(b, i386_target, "i386", name, b.fmt("test/guest/i386/{s}.c", .{name}));
+    }
 
     // A64 coverage classifier (test/a64-coverage.mjs): which raw words the
     // interpreter rejects as ILLEGAL, and the group each one is routed to.
-    const a64_classify = b.addExecutable(.{
-        .name = "kwemu-a64-classify",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/a64_classify.zig"),
-            .target = native,
-            .optimize = optimize,
-            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
-        }),
-    });
-    b.installArtifact(a64_classify);
+    if (!is_x64) {
+        const a64_classify = b.addExecutable(.{
+            .name = "kwemu-a64-classify",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/a64_classify.zig"),
+                .target = native,
+                .optimize = optimize,
+                .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
+            }),
+        });
+        b.installArtifact(a64_classify);
+    }
 
     // ---- tests -------------------------------------------------------------------
     // A64 guests under kwemu (native and wasm64) against qemu-aarch64 (the
@@ -209,14 +247,34 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
     unit_a64_wasm_nosimd.has_side_effects = true;
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
-    test_step.dependOn(&b.addRunArtifact(unit_a64).step);
-    test_step.dependOn(&unit_a64_wasm_run.step);
-    test_step.dependOn(&unit_a64_wasm_nosimd.step);
-    test_step.dependOn(&a64_e2e.step);
+    if (!is_x64) {
+        test_step.dependOn(&b.addRunArtifact(unit_a64).step);
+        test_step.dependOn(&unit_a64_wasm_run.step);
+        test_step.dependOn(&unit_a64_wasm_nosimd.step);
+        test_step.dependOn(&a64_e2e.step);
+    } else {
+        const unit_x64 = b.addTest(.{
+            .name = "x64-unit",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/tests_x64.zig"),
+                .target = native,
+                .optimize = .ReleaseSafe,
+                .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
+            }),
+        });
+        const x64_e2e = b.addSystemCommand(&.{"node"});
+        x64_e2e.addFileArg(b.path("test/x64-test.mjs"));
+        x64_e2e.addArg(b.getInstallPath(.prefix, ""));
+        x64_e2e.step.dependOn(b.getInstallStep());
+        x64_e2e.has_side_effects = true;
+        test_step.dependOn(&b.addRunArtifact(unit_x64).step);
+        test_step.dependOn(&x64_e2e.step);
+    }
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, is_x64: bool, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
     const o = b.addOptions();
+    o.addOption(bool, "is_x64", is_x64);
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
     o.addOption(u64, "a64_fuzz_seed", a64_fuzz_seed);
@@ -227,9 +285,9 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
     return o.createModule();
 }
 
-fn kwHeader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+fn kwHeader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, is_x64: bool) *std.Build.Module {
     const tc = b.addTranslateC(.{
-        .root_source_file = b.path("include/kw_emu.h"),
+        .root_source_file = b.path(if (is_x64) "include/kw_emu_x64.h" else "include/kw_emu.h"),
         .target = target,
         .optimize = optimize,
         .link_libc = false,
@@ -255,6 +313,14 @@ fn addA64Guest(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8
     mod.linkSystemLibrary("m", .{});
     const exe = b.addExecutable(.{ .name = b.fmt("a64-{s}", .{name}), .root_module = mod, .linkage = .static });
     installGuest(b, exe, b.fmt("a64/{s}", .{name}));
+}
+
+fn addX64Guest(b: *std.Build, target: std.Build.ResolvedTarget, dir: []const u8, name: []const u8, src: []const u8) void {
+    const mod = b.createModule(.{ .target = target, .optimize = .ReleaseFast, .link_libc = true });
+    mod.addCSourceFile(.{ .file = b.path(src), .flags = &.{ "-std=gnu11", "-Wall", "-fno-vectorize", "-fno-slp-vectorize" } });
+    mod.linkSystemLibrary("m", .{});
+    const exe = b.addExecutable(.{ .name = b.fmt("{s}-{s}", .{ dir, name }), .root_module = mod, .linkage = .static });
+    installGuest(b, exe, b.fmt("{s}/{s}", .{ dir, name }));
 }
 
 fn installGuest(b: *std.Build, exe: *std.Build.Step.Compile, name: []const u8) void {

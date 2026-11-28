@@ -1,0 +1,298 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const c = @import("state.zig");
+const d = @import("decode.zig");
+const ops = @import("ops.zig");
+const opexec = @import("opexec.zig");
+const core = @import("../cpu/core.zig");
+const kwemu = @import("../emu/kwemu.zig");
+const Op = ops.Op;
+const Cpu = kwemu.Cpu;
+const Block = kwemu.Block;
+const Regs = c.Regs;
+
+pub const max_block = 64;
+const page_mask: u64 = 0xfff;
+const key_compat_bit: u64 = 1 << 63;
+
+pub const Blocks = struct {
+    pub const max_slots = max_block + 1 + 60;
+    pub const LookupError = core.Error;
+
+    pub inline fn check(_: u64) LookupError!void {}
+
+    pub fn validate(cpu: *Cpu, b: *const Block) bool {
+        const page = b.host & ~page_mask;
+        const arena = cpu.opArena(Op);
+        const at = cpu.opIndex(b.op);
+        const o = arena[at..][0..b.ninsn];
+        const raw: [*]const u8 = @ptrCast(arena + at + b.n);
+        if (o[0].h == .step_cross) {
+            const first_off = o[0].off;
+            const avail = @as(usize, 4096) - @as(usize, first_off);
+            for (0..avail) |k| {
+                if (Cpu.hostRead(u8, page + first_off + k) != raw[k]) return false;
+            }
+            return true;
+        }
+        var raw_cursor: usize = 0;
+        for (o) |op| {
+            const off: usize = op.off;
+            for (0..op.len) |k| {
+                if (Cpu.hostRead(u8, page + off + k) != raw[raw_cursor + k]) return false;
+            }
+            raw_cursor += op.len;
+        }
+        return true;
+    }
+
+    pub fn decode(cpu: *Cpu, b: *Block, key: u64, host: u64) void {
+        const is_compat = (key >> 32) == 0x8000_0000;
+        const pc = if (is_compat) key & 0xffff_ffff else key;
+        const start: u32 = @intCast(cpu.priv.ops_used);
+        const arena = cpu.opArena(Op);
+        const o = arena[start..][0 .. max_block + 1];
+        var raw_buf: [max_block * 15]u8 = undefined;
+        var raw_len: usize = 0;
+        const page = host & ~page_mask;
+        const vpage = pc & ~page_mask;
+        var n: usize = 0;
+        var cur = pc;
+        var end = false;
+        var mask: u64 = 0;
+
+        while (n < max_block) {
+            const off = cur & page_mask;
+            var reader: d.PageReader = .{ .page = page, .off = off };
+            const insn = d.decode(&reader, is_compat) catch |e| switch (e) {
+                error.CrossPage => {
+                    if (n == 0) {
+                        const avail = 4096 - off;
+                        for (0..avail) |k| {
+                            raw_buf[k] = Cpu.hostRead(u8, page + off + k);
+                        }
+                        raw_len = @intCast(avail);
+                        mask |= @as(u64, 1) << @intCast(off >> 6);
+                        o[0] = .{ .h = .step_cross, .off = @intCast(off), .len = 0 };
+                        n = 1;
+                        end = true;
+                        break;
+                    }
+                    break;
+                },
+                error.TooLong, error.InvalidVex => {
+                    if (n == 0) {
+                        raw_buf[0] = Cpu.hostRead(u8, page + off);
+                        raw_len = 1;
+                        mask |= @as(u64, 1) << @intCast(off >> 6);
+                        o[0] = .{ .h = .trap_ill, .off = @intCast(off), .len = 1, .imm = raw_buf[0] };
+                        n = 1;
+                        end = true;
+                    }
+                    break;
+                },
+                error.PageFault => unreachable,
+            };
+
+            const dec = ops.decode(insn, cur, @intCast(off), @intCast(raw_len));
+            for (0..insn.len) |k| {
+                raw_buf[raw_len + k] = insn.raw[k];
+            }
+            const end_off = off + insn.len - 1;
+            mask |= chunkBits(off, end_off);
+            raw_len += insn.len;
+            cur = if (is_compat) (cur +% insn.len) & 0xffff_ffff else (cur +% insn.len);
+            var op = dec.op;
+            end = dec.ends;
+            if (end and n + 1 < max_block and op.h == .jcc_exit) {
+                if (dec.target != pc) {
+                    op.h = .jcc_side;
+                    end = false;
+                }
+            }
+            o[n] = op;
+            n += 1;
+            if (end or (cur & page_mask) == 0 or (cur & ~page_mask) != vpage) break;
+        }
+
+        const ninsn = n;
+        if (!end and o[n - 1].h != .step_cross) {
+            o[n] = .{ .h = .goto, .imm = cur };
+            n += 1;
+        }
+
+        const raw_slots = (raw_len + 15) / 16;
+        while ((raw_len & 3) != 0) : (raw_len += 1) raw_buf[raw_len] = 0;
+        const dst_words: [*]volatile u32 = @ptrCast(arena + start + n);
+        const n_words = raw_len / 4;
+        for (0..n_words) |k| {
+            dst_words[k] = std.mem.readInt(u32, raw_buf[k * 4 ..][0..4], .little);
+        }
+        cpu.priv.ops_used += n + raw_slots;
+        b.* = .{
+            .pc = key,
+            .tgen = 0,
+            .host = host,
+            .end_pc = cur,
+            .op = start,
+            .n = @intCast(n),
+            .ninsn = @intCast(ninsn),
+            .mask = mask,
+        };
+    }
+};
+
+inline fn chunkBits(lo_off: u64, hi_off: u64) u64 {
+    const lo: u6 = @intCast(lo_off >> 6);
+    const hi: u6 = @intCast(hi_off >> 6);
+    const top: u64 = if (hi == 63) std.math.maxInt(u64) else (@as(u64, 2) << hi) - 1;
+    return top & ~((@as(u64, 1) << lo) - 1);
+}
+
+pub fn pcAt(cpu: *Cpu, b: *const Block, k: usize) u64 {
+    const vpage = (if ((b.pc >> 32) == 0x8000_0000) b.pc & 0xffff_ffff else b.pc) & ~page_mask;
+    if (k >= b.ninsn) return b.end_pc;
+    const op = cpu.opArena(Op)[cpu.opIndex(b.op) + k];
+    return vpage + op.off;
+}
+
+pub const multi_cpu = c.smp or builtin.is_test;
+
+inline fn epochNow() u64 {
+    if (!multi_cpu) return 0;
+    return @as(*const volatile u64, &kwemu.x64_code_epoch.v).*;
+}
+
+pub fn epochInit(cpu: *Cpu) void {
+    if (!multi_cpu) return;
+    cpu.priv.x64.seen_epoch = epochNow();
+    cpu.priv.x64.epoch_ptr = @intFromPtr(&kwemu.x64_code_epoch.v);
+}
+
+inline fn epochCheck(cpu: *Cpu) bool {
+    if (!multi_cpu) return false;
+    const e = epochNow();
+    if (e == cpu.priv.x64.seen_epoch) return false;
+    epochCatchUp(cpu, e);
+    return true;
+}
+
+noinline fn epochCatchUp(cpu: *Cpu, e: u64) void {
+    cpu.priv.x64.seen_epoch = e;
+    cpu.retireAll();
+}
+
+pub inline fn quiet(cpu: *Cpu) bool {
+    if (cpu.irq_pending) |p| if (p.* != 0) return false;
+    return !epochCheck(cpu);
+}
+
+pub const StopTier = enum(u32) { none = 0, entry = 1, reference = 2, decoded = 3, compiled = 4, budget = 5 };
+
+fn event(cpu: *Cpu, kind: core.Kind, access: u32, addr: u64, insn: u64) u32 {
+    cpu.ev = .{ .kind = @intFromEnum(kind), .access = access, .addr = addr, .insn = insn };
+    return @intFromEnum(kind);
+}
+
+pub fn stopEvent(cpu: *Cpu, kind: core.Kind, tier_: StopTier, block_pc: u64) u32 {
+    cpu.priv.x64.stop_tier = @intFromEnum(tier_);
+    cpu.priv.x64.stop_block = block_pc;
+    return event(cpu, kind, 0, 0, 0);
+}
+
+pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
+    const h = &cpu.priv.hart;
+    cpu.priv.smc = 0;
+    return switch (h.trap) {
+        .syscall => event(cpu, .syscall, 0, 0, h.trap_val),
+        .breakpoint => event(cpu, .breakpoint, 0, regs.rip, h.trap_val),
+        .misaligned => event(cpu, .misaligned, 0, h.trap_val, 0),
+        .fpe => event(cpu, .fpe, 0, regs.rip, h.trap_val),
+        .gpf => event(cpu, .gpf, 0, regs.rip, h.trap_val),
+        else => event(cpu, .illegal, 0, regs.rip, h.trap_val),
+    };
+}
+
+pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+    const start = cpu.budget;
+    var left = start;
+    defer {
+        cpu.budget = left;
+        cpu.icount +%= start - left;
+    }
+    _ = epochCheck(cpu);
+    const irq = cpu.irq_pending;
+    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
+    const h = &cpu.priv.hart;
+    const s: c.St = .{ .r = regs, .h = h, .m = cpu };
+    const arena = cpu.opArena(Op);
+
+    while (true) {
+        if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
+        const pc_va = c.maskVa(regs, regs.rip);
+        const key = pc_va | (@as(u64, @intFromBool(regs.is_compat != 0)) << 63);
+        const b = cpu.lookupIn(Blocks, key) catch {
+            return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+        };
+        const first_op = arena + cpu.opIndex(b.op);
+        if (b.ninsn > left or first_op[0].h == .step_cross) {
+            kwemu.count(cpu, "single_steps", 1);
+            const e = d.step(s) catch {
+                cpu.priv.smc = 0;
+                return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+            };
+            cpu.priv.smc = 0;
+            switch (e) {
+                .next => left -= 1,
+                .jump => {
+                    left -= 1;
+                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .reference, pc_va);
+                },
+                .trap => {
+                    if (h.trap == .syscall) left -= 1;
+                    return trapEvent(cpu, regs);
+                },
+            }
+            _ = epochCheck(cpu);
+            continue;
+        }
+
+        kwemu.count(cpu, "blocks", 1);
+        kwemu.count(cpu, "block_insns", b.ninsn);
+        left -= b.ninsn;
+        const raw_base: [*]const u8 = @ptrCast(first_op + b.n);
+        const vpage = pc_va & ~page_mask;
+        const res = opexec.runOps(first_op, raw_base, regs, cpu, pc_va, vpage, b.ninsn, left);
+        left = res.left;
+        if (res.next == .done) {
+            if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, pc_va);
+            _ = epochCheck(cpu);
+            continue;
+        }
+        const k: usize = (@intFromPtr(res.op) - @intFromPtr(first_op)) / @sizeOf(Op);
+        if (res.next == .side) {
+            left += b.ninsn - (k + 1);
+            cpu.priv.smc = 0;
+            if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, pc_va);
+            _ = epochCheck(cpu);
+            continue;
+        }
+        left += b.ninsn - k;
+        cpu.priv.smc = 0;
+        switch (res.next) {
+            .done, .side, .cross => unreachable,
+            .fault => {
+                regs.rip = pcAt(cpu, b, k);
+                return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+            },
+            .trap => {
+                if (h.trap == .syscall) {
+                    left -= 1;
+                } else {
+                    regs.rip = pcAt(cpu, b, k);
+                }
+                return trapEvent(cpu, regs);
+            },
+        }
+    }
+}

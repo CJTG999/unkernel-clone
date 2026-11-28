@@ -1,0 +1,53 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    uint64_t __attribute__((aligned(32))) y0[4] = { 1, 2, 0xaaaaaaaaaaaaaaaaULL, 0xbbbbbbbbbbbbbbbbULL };
+    uint64_t __attribute__((aligned(32))) y1[4] = { 3, 4, 0, 0 };
+    uint64_t __attribute__((aligned(32))) out[4] = { 0 };
+    __asm__ volatile("vmovdqa %1, %%ymm0; vmovdqa %2, %%ymm1; vpaddq %%xmm1, %%xmm0, %%xmm0; vmovdqa %%ymm0, %0; vzeroupper"
+                     : "=m"(out) : "m"(y0), "m"(y1) : "ymm0", "ymm1");
+    printf("vex128_zeros_hi=%016llx:%016llx:%016llx:%016llx\n",
+           (unsigned long long)out[0], (unsigned long long)out[1], (unsigned long long)out[2], (unsigned long long)out[3]);
+
+    double da = 1.0 + 0x1p-30;
+    double db = da;
+    double dc = -(da * db);
+    double fma_r = 0.0;
+    double __attribute__((aligned(32))) va[4] = { da, da, da, da };
+    double __attribute__((aligned(32))) vb[4] = { db, db, db, db };
+    double __attribute__((aligned(32))) vc[4] = { dc, dc, dc, dc };
+    double __attribute__((aligned(32))) vo[4] = { 0 };
+    __asm__ volatile("vmovapd %1, %%ymm0; vmovapd %2, %%ymm1; vmovapd %3, %%ymm2; vfmadd213pd %%ymm2, %%ymm1, %%ymm0; vmovapd %%ymm0, %0; vzeroupper"
+                     : "=m"(vo) : "m"(va), "m"(vb), "m"(vc) : "ymm0", "ymm1", "ymm2");
+    fma_r = vo[0];
+    uint64_t fbits = 0;
+    memcpy(&fbits, &fma_r, 8);
+    printf("fma3_single_round=%016llx\n", (unsigned long long)fbits);
+
+    uint16_t __attribute__((aligned(16))) ph[4] = { 0x3c00, 0x4000, 0xc200, 0x3555 };
+    float __attribute__((aligned(16))) pf[4] = { 0 };
+    uint16_t __attribute__((aligned(16))) ph2[4] = { 0 };
+    __asm__ volatile("vmovq %1, %%xmm0; vcvtph2ps %%xmm0, %%xmm1; vmovaps %%xmm1, %0; vcvtps2ph $0, %%xmm1, %%xmm2; vmovq %%xmm2, %2; vzeroupper"
+                     : "=m"(pf), "=m"(ph), "=m"(ph2) : : "xmm0", "xmm1", "xmm2");
+    printf("f16c=%g,%g,%g:%04x,%04x,%04x,%04x\n", pf[0], pf[1], pf[2], ph2[0], ph2[1], ph2[2], ph2[3]);
+
+    int32_t table[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+    int32_t __attribute__((aligned(32))) idx[8] = { 7, 0, 5, 2, 6, 1, 4, 3 };
+    int32_t __attribute__((aligned(32))) mask[8] = { -1, 0, -1, -1, 0, -1, -1, -1 };
+    int32_t __attribute__((aligned(32))) dst[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
+    __asm__ volatile("vmovdqa %1, %%ymm0; vmovdqa %2, %%ymm1; vmovdqa %3, %%ymm2; vpgatherdd %%ymm2, (%4,%%ymm1,4), %%ymm0; vmovdqa %%ymm0, %0; vzeroupper"
+                     : "=m"(dst) : "m"(dst), "m"(idx), "m"(mask), "r"(table) : "ymm0", "ymm1", "ymm2");
+    printf("gather=%d,%d,%d,%d,%d,%d,%d,%d\n", dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7]);
+
+    uint8_t __attribute__((aligned(64))) xbuf[1024];
+    memset(xbuf, 0, sizeof(xbuf));
+    uint64_t __attribute__((aligned(32))) test_y[4] = { 0x1122334455667788ULL, 0x99aabbccddeeff00ULL, 0x0102030405060708ULL, 0x1020304050607080ULL };
+    uint64_t __attribute__((aligned(32))) rest_y[4] = { 0 };
+    __asm__ volatile("vmovdqa %1, %%ymm3; movl $7, %%eax; xorl %%edx, %%edx; xsave (%0); vzeroall; movl $7, %%eax; xorl %%edx, %%edx; xrstor (%0); vmovdqa %%ymm3, %2; vzeroupper"
+                     : : "r"(xbuf), "m"(test_y), "m"(rest_y) : "rax", "rdx", "ymm3", "memory");
+    printf("xsave_ymm3=%016llx:%016llx:%016llx:%016llx\n",
+           (unsigned long long)rest_y[0], (unsigned long long)rest_y[1], (unsigned long long)rest_y[2], (unsigned long long)rest_y[3]);
+    return 0;
+}
