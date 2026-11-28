@@ -282,14 +282,6 @@ Open:
      say, 1 ms could take a ticket; nothing measured needs it), and
      nothing switches `kw_spin_unfair=` by itself. Bare `cpu_relax()`
      loops (seqcount retries) do not take the timer.
-   - Aligned `get_user()` and `put_user()` copy through `memcpy` (wasm
-     `memory.copy`), which the wasm spec does not make single-copy
-     atomic on a shared memory, unlike plain wasm loads and stores: a
-     futex word read beside user stores on another CPU could tear.
-     None seen (2026-11-17: 7.8 million `FUTEX_WAIT` reads of a word
-     another CPU flips between 0 and ~0, 2 CPUs), and the futex paths
-     retry on an unexpected value. Scalar `__get_user_fn` and
-     `__put_user_fn` for aligned 1, 2, 4 and 8 bytes would make it so.
    - Browsers (2026-11-17; js.md, CPU threads; web.md, Several CPUs):
      `js/web/cpu.ts` starts each CPU as a Web Worker, nested in worker
      mode's kernel worker (CPU 0 must be able to block, so not on a
@@ -437,9 +429,6 @@ Open:
   writing claude's 357 MB and opencode's 248 MB to the IndexedDB data disk
   has not been timed, and every app's first run there waits on Wisp
   instead of the host's network.
-- **kwfb: mmap racing a mode change.** An `mmap` of `/dev/fb0` racing a
-  mode change from another thread of the same program can map the old
-  buffer (found 2026-11-16, on UP too). Not fixed.
 - **One long syscall delays the host.** Every syscall and page fault
   costs 1000 instructions of the 200k slice, so kernel-bound
   loops end slices, but a single syscall that stays in the kernel for long

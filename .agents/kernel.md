@@ -185,7 +185,11 @@ a patch re-export.
   detected.
 - uaccess (`copy_{to,from}_user`, `clear_user`, futex ops; fault.c) walks
   the user page tables in software and faults pages in;
-  `get_user`/`put_user` and `strn*_user` are the generic ones on top.
+  `get_user`/`put_user` (asm/uaccess.h) do a single load or store through
+  `kw_user_addr()` for aligned 1, 2, 4 and 8 bytes, single-copy atomic on
+  a shared memory as `memcpy`'s `memory.copy` is not, and an unaligned
+  one through `raw_copy_{from,to}_user()`; `strn*_user` are the generic
+  ones on top.
   - As a hardware MMU retries the access, `kw_user_addr()` walks again for
     as long as the fault succeeds (another thread may take the page away in
     between: a zap, a fork's COW write-protect). A real fault error, a
