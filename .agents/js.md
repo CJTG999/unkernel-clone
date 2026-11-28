@@ -549,8 +549,9 @@ parts that are easy to get wrong.
 
 - An SMP kernel (kernel/smp.md) imports `wasm_init_flag`,
   `wasm_cpu_count` and `wasm_cpu_start`. `CreateKernelOptions.cpus` (CLI
-  `--cpus N`, which implies `--worker`; `WorkerBootSpec.cpus`) sets how many
-  CPUs `Kernel` offers. A UP kernel ignores it with a log line, so does a
+  `--cpus N`, which implies `--worker` and warns above
+  `os.availableParallelism()`; `WorkerBootSpec.cpus`) sets how many CPUs
+  `Kernel` offers. A UP kernel ignores it with a log line, so does a
   platform without `Platform.spawnCpu` or one whose `Platform.whyNoCpus()`
   gives a reason for the kernel's thread (browsers: below);
   `stats().cpus` says how many it got. The memory is shared (the
