@@ -40,10 +40,16 @@
   not use are off: NETFILTER_INGRESS and NETFILTER_EGRESS (hooks for nft's
   netdev family), NF_CT_PROTO_SCTP and BRIDGE_IGMP_SNOOPING.
   NETFILTER_ADVANCED stays on: without it the matches and targets that
-  default to m when it is off would be built in. Together they add
-  472,268 bytes to `vmlinux32.wasm` (164,520 bytes with `gzip -n -9`), no
-  imports, and one Wasm page to the minimum of `env.memory` (170 to 171)
-  (2026-11-28, LLVM 22.1.8 and Binaryen 133).
+  default to m when it is off would be built in.
+  NF_CONNTRACK_HASHSIZE=1024 (a patch of ours; 0 sizes from RAM) fixes
+  the conntrack and NAT hash tables, which built-in conntrack allocates
+  at boot also without rules, at 8 KiB each instead of 1/16384 of RAM
+  (512 KiB each above 1 GiB, as on the page's 2 GiB default);
+  nf_conntrack_max is 8192. Together they add 472,284 bytes to
+  `vmlinux32.wasm` (164,524 bytes with `gzip -n -9`), no imports, one
+  Wasm page to the minimum of `env.memory` (170 to 171), and 120-180 KiB
+  of RAM after boot at 512 MiB to 2 GiB (2026-11-28, LLVM 22.1.8 and
+  Binaryen 133).
 - OVERLAY_FS without optional features (data-disk.md; +116 KiB, 43 KiB
   gzip), the devices (devices.md), 9p (devices.md).
 - kwvirtio with DRM, DRM_VIRTIO_GPU and DRM_VIRTIO_GPU_KMS (devices.md),
