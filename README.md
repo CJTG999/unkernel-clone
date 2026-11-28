@@ -171,8 +171,11 @@ wland foot
 ```
 
 Browsers can't open raw TCP sockets, so the page reaches the internet
-through a Wisp proxy. The default one accepts only known origins, so if you
-host the page somewhere else, point `?wisp=` at your own proxy.
+through a Wisp proxy, `wss://wisp.unkernel.dev:6680/` unless `?wisp=` names
+another. A guest's TCP connections go through it, and the proxy sees their
+addresses and the bytes on the wire (an HTTPS stream is opaque to it, a plain
+one is not). The default one accepts only known origins, so if you host the
+page somewhere else, point `?wisp=` at your own proxy.
 
 | Browser | Status |
 | --- | --- |
