@@ -167,7 +167,7 @@ export function createUi(cfg: Config) {
 			: null,
 		distro: cfg.distro ? { name: cfg.distro.name, image: cfg.distro.imageId ?? "", url: cfg.distro.url } : null,
 		ctrl: false, keysOn: false, pasteOpen: false, ask: null, paused: false, prefix: false,
-		fontPref, fontSize: cfg.fontSize, theme: themePref(store("theme")), shownTheme: "dark", termTheme: themePref(store("termtheme")), termGlass: termGlassPref(store("termglass")), copyText: null,
+		fontPref, fontSize: cfg.fontSize, theme: themePref(store("theme")), shownTheme: "dark", termTheme: themePref(store("termtheme")), termGlass: termGlassPref(store("termglass")), liveResize: store("liveResize") === "1", copyText: null,
 		display: { attached: false, width: 0, height: 0, keyboard: false, mouse: false, tablet: false,
 			rotate: store("fbRotate") === "1", layout: padLayout(store("padLayout")),
 			touchMode: store("touchMode") === "trackpad" ? "trackpad" : "mouse",
@@ -557,6 +557,11 @@ export function createUi(cfg: Config) {
 			store("termglass", termGlass);
 			$.set({ termGlass });
 			document.documentElement.dataset.termGlass = termGlass;
+		},
+		/** The Resize live option: applied to the next drag of a window's edge (wterms.ts holdDuringDrags()). */
+		setLiveResize(on: boolean) {
+			store("liveResize", on ? "1" : "0");
+			$.set({ liveResize: on });
 		},
 
 		copyDiagnostics,

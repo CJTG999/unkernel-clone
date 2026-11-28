@@ -55,21 +55,34 @@
 //   shows that it ended.
 // - Each has its own size, its Terminal window's box (shared by its tabs;
 //   hidden ones keep it, since they are hidden with visibility): wterm
-//   refits to it, and it goes to the shell with resize() (SIGWINCH).
+//   refits to it (once a drag of a window's edge ends, unless Resize live
+//   is on: holdDuringDrags()), and it goes to the shell with resize()
+//   (SIGWINCH).
+// - Sessions get COLORTERM=truecolor (Ghostty's core draws 24-bit colour)
+//   besides kwtty's TERM=xterm-256color, and CLAUDE_CODE_NO_FLICKER=1:
+//   Claude Code's fullscreen interface (the alternate screen), which a
+//   resize redraws cleanly; its classic one repaints only the visible screen.
+// - A program's OSC 52 copy goes to the page's clipboard (clipboardFor()),
+//   at once only from the focused terminal right after a key or a click in
+//   it; otherwise (a terminal in the background, a copy replayed on
+//   reattach, or the browser wants a click: Safari) a notice offers Copy.
 // - A tty N one (opened without a name) shows the program in the
 //   foreground of its terminal as its tab's title (vim, top) while it is
 //   not the shell itself. Every second while such a terminal runs, one
 //   vm.exec() reads them all from /proc (FG_SH); not while the page is
 //   hidden or the system paused or suspended, nor while the last one still runs.
 import { WTerm } from "@wterm/dom";
+import type { GhosttyCore } from "@wterm/ghostty";
 import { trackBottom, type Bottom } from "./bottom.ts";
 import { APPLE, keyFor, PREFIX } from "./keys.ts";
 import { KW, type TerminalInfo, type TerminalsApi } from "./kw.ts";
 import { PtyError, type KernelHandle, type Pty } from "./sdk.ts";
 import { isHeld, ui$ } from "./store.ts";
+import { newCore, usingFallback } from "./termcore.ts";
 import { FX_END } from "./wmfx.ts";
+import { WM_RESIZE, type WmResize } from "./wm.ts";
 import {
-	addTab, CONSOLE_WIN, currentTerminal, isTabShown, MAX_TERMINALS, removeTab, selectTab, setCurrent, setTermHooks, setTerms, showTab,
+	addTab, CONSOLE_WIN, currentTerminal, ringBell, isTabShown, MAX_TERMINALS, removeTab, selectTab, setCurrent, setTermHooks, setTerms, showTab,
 	targetWindow, terminalHasFocus, windowIndex, windowOf, type Term, type TermState,
 } from "./termtabs.ts";
 
@@ -90,14 +103,70 @@ const FG_MS = 1000;
 const FG_SH = 'for p; do t=; c=; read -r s 2>/dev/null </proc/$p/stat && { set -- ${s##*\\) }; t=$6; }; ' +
 	'[ "$t" -gt 0 ] 2>/dev/null && [ "$t" != "$p" ] && read -r c 2>/dev/null </proc/$t/comm; echo "$c"; done';
 
+/** Added to every session's environment (the top of this file). */
+const SESSION_ENV = { COLORTERM: "truecolor", CLAUDE_CODE_NO_FLICKER: "1" };
+
+/**
+ * While a window's edge is dragged (wm.ts WM_RESIZE), keep its terminal box
+ * (.term-stack) at its size, so that the grids, and the programs in them
+ * (SIGWINCH), change once, when it is let go: a program that redraws its
+ * whole screen on every SIGWINCH (Claude Code) lags behind a live drag. Not
+ * with Resize live on (Settings; store.ts liveResize), read when a drag starts.
+ * Two drags of one window (touch) hold it until both end.
+ */
+function holdDuringDrags(): void {
+	const drags = new Map<string, number>();
+	document.addEventListener(WM_RESIZE, (e) => {
+		const { id, on } = (e as CustomEvent<WmResize>).detail;
+		const n = (drags.get(id) ?? 0) + (on ? 1 : -1);
+		if (n > 0) drags.set(id, n);
+		else drags.delete(id);
+		const box = document.getElementById(`win-${id}`)?.querySelector<HTMLElement>(".term-stack");
+		if (!box) return;
+		if (on && n === 1 && !ui$().get().liveResize) {
+			const cs = getComputedStyle(box);
+			box.style.width = cs.width;
+			box.style.height = cs.height;
+		} else if (n <= 0) box.style.width = box.style.height = "";
+	});
+}
+
 /** wterm's font: it takes the row height from --term-row-height, not from the font, so set both, at wterm's own ratio. */
 export function setTermFont(el: HTMLElement, px: number): void {
 	el.style.setProperty("--term-font-size", `${px}px`);
 	el.style.setProperty("--term-row-height", `${Math.round(px * 1.2)}px`);
 }
 
-/** The options every terminal on the page has (the console's in boot.ts too). */
-export const TERM_OPTIONS = { scrollbackLines: 5000, cursorBlink: true } as const;
+/** How long after a key or a click in a terminal its program's copy goes to the clipboard without asking. */
+const COPY_INPUT_MS = 3000;
+
+/**
+ * The OSC 52 copies of terminal n in el (wterm's onClipboardWrite), onto
+ * the page's clipboard: at once only while it has the focus and within
+ * COPY_INPUT_MS of a key or a click in it; else, or where the browser
+ * refuses (it wants a click: Safari), a notice offers Copy. An empty copy
+ * (clear the clipboard) is ignored.
+ */
+export function clipboardFor(el: HTMLElement, n: number): (text: string) => void {
+	let input = -Infinity;
+	const mark = () => { input = performance.now(); };
+	for (const type of ["keydown", "pointerdown", "pointerup"]) el.addEventListener(type, mark, true);
+	return (text) => {
+		if (!text) return;
+		if (!navigator.clipboard?.writeText || !isSecureContext) { KW.ui?.toast("No clipboard here (plain http): the program's copy is lost"); return; }
+		const focused = document.hasFocus() && el.contains(document.activeElement);
+		const offer = () => KW.ui?.toast(`Copy text from ${focused ? "this terminal" : `terminal ${n}`}?`, { action: "Copy", run: () => void navigator.clipboard.writeText(text).catch(() => KW.ui?.toast("The clipboard refused the text")), ms: 10000 });
+		if (!focused || performance.now() - input > COPY_INPUT_MS) offer();
+		else navigator.clipboard.writeText(text).catch(offer);
+	};
+}
+
+/**
+ * The options every terminal on the page has (the console's in boot.ts too,
+ * each with its clipboardFor() and onBell). The cursor blinks as the program
+ * asks (DECSCUSR), steady by default.
+ */
+export const TERM_OPTIONS = { scrollbackLines: 5000 } as const;
 
 /**
  * On Apple devices Ctrl-C is never copy (⌘C is), but wterm leaves it to the
@@ -137,9 +206,9 @@ export function termText(term: WTerm): string {
  * Text pasted as a terminal pastes it (newlines become CR), bracketed when the
  * application asked for it, without ESC bytes (as wterm's own paste: no way out early).
  */
-export function pasteText(term: WTerm, t: string): string {
+export function pasteText(term: WTerm | null, t: string): string {
 	const s = t.replace(/\r?\n/g, "\r");
-	return term.bridge?.bracketedPaste() ? `\x1b[200~${s.replace(/\x1b/g, "")}\x1b[201~` : s;
+	return term?.bridge?.bracketedPaste() ? `\x1b[200~${s.replace(/\x1b/g, "")}\x1b[201~` : s;
 }
 
 /** A task boundary that background tabs do not throttle (unlike setTimeout). */
@@ -161,7 +230,10 @@ interface OpenTerm {
 	/** The program in the foreground of its terminal when it is not the shell, else "" (pollFg). */
 	fg: string;
 	el: HTMLElement;
-	term: WTerm;
+	/** Null while open() waits for its core, and once it failed to start. */
+	term: WTerm | null;
+	/** Its emulation core where termcore.ts made one (Ghostty's), freed with it; wterm frees its built-in one. */
+	core: GhosttyCore | undefined;
 	bottom: Bottom;
 	state: TermState;
 	note: string;
@@ -200,8 +272,8 @@ export interface SavedTerminal {
 }
 
 export interface Terminals extends TerminalsApi {
-	/** The current terminal's wterm. */
-	currentTerm(): WTerm;
+	/** The current terminal's wterm (null: a tab still opening). */
+	currentTerm(): WTerm | null;
 	/** Type into the current terminal. */
 	sendCurrent(data: string | Uint8Array): void;
 	/** Focus the current terminal. */
@@ -224,6 +296,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 	const terms = new Map<number, OpenTerm>();
 	const el0 = opts.term0.element;
 	const current = currentTerminal;
+	holdDuringDrags();
 	const termOf = (n: number): WTerm | null => (n === 0 ? opts.term0 : terms.get(n)?.term ?? null);
 	/** The terminals' font size (setFont follows the setting). */
 	let fontPx = KW.config.fontSize;
@@ -293,7 +366,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 
 	/** Show terminal n: its tab, and its Terminal window focused, raised and restored (activated() makes it current). */
 	function select(n: number): boolean {
-		if (!termOf(n)) return false;
+		if (n !== 0 && !terms.has(n)) return false; // a tab whose wterm is still being made counts
 		const had = terminalHasFocus();
 		selectTab(n);
 		if (opts.autoFocus || had) focus();
@@ -311,11 +384,11 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 	function pixels(t: OpenTerm) {
 		const cell = parseFloat(t.el.style.getPropertyValue("--term-cell-width")) || 0;
 		const row = parseFloat(t.el.style.getPropertyValue("--term-row-height")) || 0;
-		return { x: Math.min(0xffff, Math.round(t.term.cols * cell)), y: Math.min(0xffff, Math.round(t.term.rows * row)) };
+		return { x: Math.min(0xffff, Math.round((t.term?.cols ?? 0) * cell)), y: Math.min(0xffff, Math.round((t.term?.rows ?? 0) * row)) };
 	}
 
 	function write(t: OpenTerm, s: string) {
-		if (!t.gone) t.term.write(s);
+		if (!t.gone) t.term?.write(s);
 	}
 
 	/** The terminal stays, showing why its session is over, until it is closed. */
@@ -344,7 +417,8 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 		removeTab(t.n); // may call activated() for the next one
 		if (current() === t.n) setCurrent(targetWindow()?.active ?? 0);
 		if (had) focus();
-		t.term.destroy();
+		t.term?.destroy();
+		t.core?.dispose();
 		t.bottom.dispose();
 		t.el.remove();
 		publish();
@@ -368,7 +442,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 				const r = await reader.read();
 				if (r.done) return;
 				if (t.gone) { void reader.cancel(); return; } // closed: discard the rest, so `ended` settles
-				t.term.write(r.value);
+				t.term?.write(r.value);
 				bytes += r.value.length;
 				if (bytes >= SLICE_BYTES || performance.now() - since >= SLICE_MS) {
 					await yieldTask();
@@ -428,9 +502,10 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 		const el = document.createElement("div");
 		el.id = `term-${n}`;
 		el.className = "term-pty";
+		el.setAttribute("aria-label", `Terminal ${n}, ${name}`); // wterm names its input after it
 		setTermFont(el, fontPx);
 		const t: OpenTerm = {
-			n, name, tty, fg: "", el, bottom: null as unknown as Bottom, term: null as unknown as WTerm, state: "opening", note: "", session: null,
+			n, name, tty, fg: "", el, bottom: null as unknown as Bottom, term: null, core: undefined, state: "opening", note: "", session: null,
 			abort: new AbortController(), pending: [], pendingBytes: 0, gone: false,
 		};
 		// Its tab, not shown (select() shows it), in its window's box (a new window is behind the others
@@ -439,24 +514,43 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 		terms.set(n, t);
 		publish();
 		t.bottom = trackBottom(el); // before wterm's own ResizeObserver
-		t.term = new WTerm(el, {
-			...TERM_OPTIONS,
-			onData: (d) => input(t, KW.ui ? KW.ui.applyCtrl(d) : d),
-			onBinary: (d) => input(t, d),
-			onResize: (cols, rows) => { const px = pixels(t); t.session?.resize(cols, rows, px.x, px.y); },
-		});
-		ctrlCInterrupts(el, t.term);
-		t.term.setRenderingPaused(!isTabShown(n));
 		if (sel) select(n);
 		const failed = (msg: string): OpenError => Object.assign(new Error(msg), { term: n });
+		// Its core only now, so that the tab is in its window when open() returns (reattach()
+		// relies on it). Until the wterm is made, t.term is null.
+		const core = await newCore();
+		if (t.gone) {
+			core?.dispose();
+			throw failed("The window was closed");
+		}
+		t.core = core;
+		let term: WTerm;
 		try {
-			await t.term.init();
+			term = t.term = new WTerm(el, {
+				...TERM_OPTIONS,
+				core,
+				onClipboardWrite: clipboardFor(el, n),
+				onBell: () => ringBell(n),
+				onData: (d) => input(t, KW.ui ? KW.ui.applyCtrl(d) : d),
+				onBinary: (d) => input(t, d),
+				onResize: (cols, rows) => { const px = pixels(t); t.session?.resize(cols, rows, px.x, px.y); },
+			});
+			ctrlCInterrupts(el, term);
+			term.setRenderingPaused(!isTabShown(n));
+			await term.init();
 		} catch (e) {
+			// wterm drops writes once init() failed: the reason goes into the tab as plain text.
 			const msg = `The terminal failed to start: ${(e as Error)?.message ?? e}`;
+			t.term?.destroy();
+			t.term = null;
+			t.core?.dispose();
+			t.core = undefined;
 			endWith(t, msg);
+			el.textContent = `[host] ${msg}`;
 			throw failed(msg);
 		}
 		if (t.gone) throw failed("The window was closed");
+		if (!core) usingFallback();
 		// wterm's init() measured a row with getBoundingClientRect() and wrote it to --term-row-height: under a
 		// window effect's transform (a Terminal window coming out of the Dock) that is a fraction of a row, and
 		// every line would draw on top of the last. The row height is the font's (setTermFont), never measured.
@@ -475,11 +569,11 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 			// exits 0 with "fx needs at least 5 terminal rows."). Fit to the box as it is
 			// laid out now (wterm's ResizeObserver may not have run yet, e.g. in a hidden
 			// tab); a guard, nothing changes when the grid already fits.
-			t.term.fit();
+			term.fit();
 			const px = pixels(t);
-			const size = { cols: t.term.cols, rows: t.term.rows, xpixel: px.x, ypixel: px.y, timeout: OPEN_TIMEOUT, signal: t.abort.signal };
+			const size = { cols: term.cols, rows: term.rows, xpixel: px.x, ypixel: px.y, timeout: OPEN_TIMEOUT, signal: t.abort.signal };
 			// Detachable: the session outlives a suspend (see the top).
-			const spawn = () => vm.spawn(file, args ?? [], { ...size, detachable: true });
+			const spawn = () => vm.spawn(file, args ?? [], { ...size, detachable: true, env: SESSION_ENV });
 			if (attach === undefined) s = await spawn();
 			else {
 				try {
@@ -514,7 +608,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 		t.session = s;
 		t.state = "open";
 		const px = pixels(t);
-		s.resize(t.term.cols, t.term.rows, px.x, px.y); // it may have changed while opening
+		s.resize(term.cols, term.rows, px.x, px.y); // it may have changed while opening
 		for (const d of t.pending) s.write(d).catch(() => {});
 		t.pending = [];
 		t.pendingBytes = 0;
@@ -544,7 +638,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 			if (n === 0) opts.send0(data);
 			else { const t = terms.get(n); if (t) input(t, data); }
 		},
-		currentTerm: () => termOf(current()) ?? opts.term0,
+		currentTerm: () => termOf(current()),
 		sendCurrent(data) {
 			const n = current();
 			if (n === 0) opts.send0(data);

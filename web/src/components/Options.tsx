@@ -18,7 +18,8 @@
 // GL_DISTROS; its stored value stays. Guest Vulkan (?vk=, on by default) likewise, where the
 // page cannot offer it (config.ts vkBlocker()) or the Distro chosen is not one of VK_DISTROS.
 // Suspend in the background (?autosuspend=, autosuspend.ts) offers off, at once, 30 s and 5 min,
-// plus a ?autosuspend= of other seconds; this device's default is marked.
+// plus a ?autosuspend= of other seconds; this device's default is marked. LiveResize, under
+// the font size, lets the terminals follow a window's edge while it is dragged (wterms.ts).
 //
 // The fields are controlled by the store. Besides onChange, native listeners
 // on each group's form (OptionsForm; capture phase, so non-bubbling events
@@ -59,8 +60,9 @@ const pick = (name: string, v: string) => (name === "font" ? KW.ui!.setFont(v)
 	: name === "theme" ? KW.ui!.setTheme(v)
 	: name === "termtheme" ? KW.ui!.setTermTheme(v)
 	: name === "termglass" ? KW.ui!.setTermGlass(v)
+	: name === "liveresize" ? KW.ui!.setLiveResize(v === "1")
 	: KW.ui!.setOption(name as keyof Opts, v as never));
-type FieldName = keyof Opts | "theme" | "termtheme" | "termglass";
+type FieldName = keyof Opts | "theme" | "termtheme" | "termglass" | "liveresize";
 
 function Field({ label, wide, hidden, id, children }: { label: string; wide?: boolean; hidden?: boolean; id?: string; children: ReactNode }) {
 	return (
@@ -370,6 +372,21 @@ export function SessionOptions() {
 			<Checks>
 				<Check id="opt-askleave" name="askleave" on="on" off="off" value={o.askleave} label="Ask before closing" note="while a system you used runs" />
 			</Checks>
+		</OptionsForm>
+	);
+}
+
+/** Resize live (Settings, Display and sound; wterms.ts holdDuringDrags()): applied at once, no reboot. */
+export function LiveResize() {
+	const on = useStore((s) => s.liveResize);
+	return (
+		<OptionsForm>
+			<div className="mt-4">
+				<Check
+					id="opt-liveresize" name="liveresize" on="1" off="0" value={on ? "1" : "0"} label="Resize live"
+					note="refit while a window's edge is dragged, not once it is let go; programs may lag behind"
+				/>
+			</div>
 		</OptionsForm>
 	);
 }

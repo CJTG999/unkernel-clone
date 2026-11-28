@@ -6,7 +6,9 @@
 // ~/.local/bin on its first call and runs it (.agents/kernel/guest.md,
 // Shims), so this demo only runs `claude`. The first call downloads about
 // 130 MB and unpacks it to about 360 MB, so it needs the data disk (or
-// 1 GiB of memory); the shim says so when there is too little space.
+// 1 GiB of memory); the shim says so when there is too little space. It
+// starts in its fullscreen interface (CLAUDE_CODE_NO_FLICKER in the
+// sessions' environment, wterms.ts).
 import type { TerminalApp } from "../types.ts";
 
 export default {
