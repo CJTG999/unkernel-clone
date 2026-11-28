@@ -1,4 +1,4 @@
-From 125a53758d516849f6de75ccc9b4441d4e7576f0 Mon Sep 17 00:00:00 2001
+From baa868804612a008573e7a7ad0a9c5eb1906c790 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Tue, 17 Nov 2026 09:05:49 +0000
 Subject: [PATCH] wasm: take a free spinlock out of turn (kw_spin_unfair=, SMP)
@@ -175,5 +175,5 @@ index 4a69dca3fab..7320972287a 100644
  {
  	return __atomic_load_n((unsigned int *)key, __ATOMIC_SEQ_CST) & CSD_FLAG_LOCK;
 -- 
-2.56.0
+2.56.1
 

@@ -36,11 +36,14 @@
   connections; direct connections over UDP are untested.
 - Docker's IPv4 bridge uses BRIDGE and the IPv4 nf_tables configuration
   with the xtables compatibility layer for Debian's `iptables-nft`
-  filter, conntrack and NAT rules (kernel/guest.md). BRIDGE adds 149,207
-  bytes to `vmlinux32.wasm` (53,317 bytes with `gzip -n -9`). Netfilter
-  adds another 401,356 bytes (137,410 bytes gzip). Each build has the
-  same 56 imports. The minimum for `env.memory` rises from 170 to 171
-  Wasm pages with BRIDGE (2026-11-29, LLVM 22.1.8 and Binaryen 133).
+  filter, conntrack and NAT rules (kernel/guest.md). Defaults Docker does
+  not use are off: NETFILTER_INGRESS and NETFILTER_EGRESS (hooks for nft's
+  netdev family), NF_CT_PROTO_SCTP and BRIDGE_IGMP_SNOOPING.
+  NETFILTER_ADVANCED stays on: without it the matches and targets that
+  default to m when it is off would be built in. Together they add
+  472,268 bytes to `vmlinux32.wasm` (164,520 bytes with `gzip -n -9`), no
+  imports, and one Wasm page to the minimum of `env.memory` (170 to 171)
+  (2026-11-28, LLVM 22.1.8 and Binaryen 133).
 - OVERLAY_FS without optional features (data-disk.md; +116 KiB, 43 KiB
   gzip), the devices (devices.md), 9p (devices.md).
 - kwvirtio with DRM, DRM_VIRTIO_GPU and DRM_VIRTIO_GPU_KMS (devices.md),

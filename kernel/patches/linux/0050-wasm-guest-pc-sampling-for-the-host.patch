@@ -1,4 +1,4 @@
-From 5d0826c6eb1723e9aa65198d316611c75b7f73ca Mon Sep 17 00:00:00 2001
+From 0471cc14c18f7f6c03120bd3f028a604b784c6df Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Fri, 20 Nov 2026 16:38:40 +0000
 Subject: [PATCH] wasm: guest pc sampling for the host
@@ -595,5 +595,5 @@ index 9b2e701ea82..0d16828b786 100644
  		if (ev == KW_EV_SYSCALL || ev == KW_EV_FAULT)
  			cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
 -- 
-2.56.0
+2.56.1
 

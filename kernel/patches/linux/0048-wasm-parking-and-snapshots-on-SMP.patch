@@ -1,4 +1,4 @@
-From 65c070a26fb86085e2de5690224db0cf9902b5ce Mon Sep 17 00:00:00 2001
+From 44b57b21fbe3a1933bed48195beb9cc5f5a0a0f5 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Fri, 20 Nov 2026 08:27:30 +0000
 Subject: [PATCH] wasm: parking and snapshots on SMP
@@ -1289,5 +1289,5 @@ index 54f963f3471..c9a2da16649 100644
  {
  	kw_irq_raise(cpu, BIT(KW_IPI_RESCHEDULE));
 -- 
-2.56.0
+2.56.1
 

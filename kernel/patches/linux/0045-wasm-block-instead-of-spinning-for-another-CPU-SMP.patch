@@ -1,4 +1,4 @@
-From a344a230ff57b724438bf0c29756c02fcbf78716 Mon Sep 17 00:00:00 2001
+From f276298f190de982d1b1c013d50a7164e771a642 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 23:07:54 +0000
 Subject: [PATCH] wasm: block instead of spinning for another CPU (SMP)
@@ -474,5 +474,5 @@ index 00000000000..4a69dca3fab
 +}
 +EXPORT_SYMBOL(kw_spin_step);
 -- 
-2.56.0
+2.56.1
 

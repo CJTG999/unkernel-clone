@@ -1,4 +1,4 @@
-From dec59e088d617b262c5d6226e8c6d340e1319dc2 Mon Sep 17 00:00:00 2001
+From 27c217171542e53a309d64342c35f6e31fec9843 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 23 Nov 2026 23:00:37 +0000
 Subject: [PATCH] wasm: core dumps
@@ -17,7 +17,7 @@ Turn on COREDUMP (ELF_CORE follows).
  2 files changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
-index 97272fe582c..89b3be4f2e1 100644
+index aa5a051e6d1..b2c0dfa06e5 100644
 --- a/arch/wasm/configs/kw_defconfig
 +++ b/arch/wasm/configs/kw_defconfig
 @@ -37,7 +37,8 @@ CONFIG_USERFAULTFD=y
@@ -45,5 +45,5 @@ index 3034d5e59d8..fc3631e5a53 100644
  #define ELF_CORE_COPY_REGS(dest, regs)					\
  do {									\
 -- 
-2.56.0
+2.56.1
 

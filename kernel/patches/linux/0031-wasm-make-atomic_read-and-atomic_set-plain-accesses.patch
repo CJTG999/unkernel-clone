@@ -1,4 +1,4 @@
-From f9b6646346065d22b151c0771a1a0d52a32ff8c1 Mon Sep 17 00:00:00 2001
+From 95a626627eb8a99b775c520f7a538c57830c3208 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 14:54:54 +0000
 Subject: [PATCH] wasm: make atomic_read and atomic_set plain accesses
@@ -48,5 +48,5 @@ index 22d5070de78..147aa15e682 100644
  #define arch_atomic64_cmpxchg(v, old, new)	arch_cmpxchg(&((v)->counter), old, new)
  #define arch_atomic64_xchg(v, new)		arch_xchg(&((v)->counter), new)
 -- 
-2.56.0
+2.56.1
 

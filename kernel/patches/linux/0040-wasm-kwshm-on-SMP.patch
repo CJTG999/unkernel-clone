@@ -1,4 +1,4 @@
-From 4b1dbb2c2fbff53182a0b06f35e9a64aee0bc95c Mon Sep 17 00:00:00 2001
+From fd6a119c9b004aecaa4cf447fc81153bf50eb887 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 20:16:03 +0000
 Subject: [PATCH] wasm: kwshm on SMP
@@ -190,5 +190,5 @@ index f1bf8b7cadc..d4ff2013bca 100644
  }
  device_initcall(kwshm_init);
 -- 
-2.56.0
+2.56.1
 

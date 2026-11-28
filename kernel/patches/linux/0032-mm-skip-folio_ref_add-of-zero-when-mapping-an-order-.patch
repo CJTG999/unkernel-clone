@@ -1,4 +1,4 @@
-From 705d1a6d1ef892c79a22eb41e8ec22cc0c7a7937 Mon Sep 17 00:00:00 2001
+From 273a6a14a9b6db34e4093044a3805b9d1996a946 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 14:54:54 +0000
 Subject: [PATCH] mm: skip folio_ref_add() of zero when mapping an order-0
@@ -26,5 +26,5 @@ index 9e395ad33ff..97b2921e48a 100644
  	folio_add_lru_vma(folio, vma);
  	set_ptes(vma->vm_mm, addr, pte, entry, nr_pages);
 -- 
-2.56.0
+2.56.1
 

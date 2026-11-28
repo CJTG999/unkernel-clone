@@ -1,4 +1,4 @@
-From 04a4a6d9dcf0b5b8f105c0e6b17e6d3b226fa5ab Mon Sep 17 00:00:00 2001
+From b01b8e3ad686b515a2121415720fdc52368cfd90 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Tue, 24 Nov 2026 17:43:08 +0000
 Subject: [PATCH] wasm: poll pending interrupts in cond_resched()

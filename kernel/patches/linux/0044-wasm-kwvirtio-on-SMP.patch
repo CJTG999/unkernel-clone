@@ -1,4 +1,4 @@
-From 2f7d1db260dc6bf80d3e89784a17f53f8ce752a5 Mon Sep 17 00:00:00 2001
+From c7cf75f32ae5b4bc456ab224ce9dc2633c4106e2 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Sat, 21 Nov 2026 18:55:03 +0000
 Subject: [PATCH] wasm: kwvirtio on SMP
@@ -92,5 +92,5 @@ index f0568d40cda..2d84ba7db87 100644
  	if (unlikely(status & KWVIRTIO_INT_CONFIG)) {
  		virtio_config_changed(&kd->vdev);
 -- 
-2.56.0
+2.56.1
 

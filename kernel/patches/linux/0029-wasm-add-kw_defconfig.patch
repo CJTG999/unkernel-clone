@@ -1,4 +1,4 @@
-From 0173a60553b9ef729546187b58bbb0795ecd41c0 Mon Sep 17 00:00:00 2001
+From 05f8978fc52e3034e699df850403821ee8ffa19c Mon Sep 17 00:00:00 2001
 From: Pooya Parsa <pooya@pi0.io>
 Date: Sun, 15 Nov 2026 10:16:10 +0000
 Subject: [PATCH] wasm: add kw_defconfig
@@ -54,16 +54,16 @@ calls. Built with FRAME_WARN=1024, no other function warns.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig | 200 +++++++++++++++++++++++++++++++++
- 1 file changed, 200 insertions(+)
+ arch/wasm/configs/kw_defconfig | 205 +++++++++++++++++++++++++++++++++
+ 1 file changed, 205 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
 
 diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
-index 000000000..ab47158bf
+index 00000000000..33f82487a68
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,205 @@
 +# unkernel: wasm64 kernel, emulated riscv64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
@@ -131,6 +131,11 @@ index 000000000..ab47158bf
 +CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
 +CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
 +CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
++# defaults Docker does not use: netdev hooks, SCTP tracking, IGMP snooping
++# CONFIG_NETFILTER_INGRESS is not set
++# CONFIG_NETFILTER_EGRESS is not set
++# CONFIG_NF_CT_PROTO_SCTP is not set
++# CONFIG_BRIDGE_IGMP_SNOOPING is not set
 +# policy routing (ip rule, more than one table): tailscale's table 52,
 +# source-based routes
 +CONFIG_IP_ADVANCED_ROUTER=y
@@ -265,5 +270,5 @@ index 000000000..ab47158bf
 +# CONFIG_RUNTIME_TESTING_MENU is not set
 +# CONFIG_DEBUG_MISC is not set
 -- 
-2.43.0
+2.56.1
 

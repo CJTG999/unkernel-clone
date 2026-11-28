@@ -1,4 +1,4 @@
-From b969c2d110d8d99f2e63775d641ef6a9c37f3384 Mon Sep 17 00:00:00 2001
+From 6e3675ec508f95c62d32d53128547f13360fadff Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 23 Nov 2026 22:48:26 +0000
 Subject: [PATCH] wasm: make the kernel's writes into user code visible to
@@ -89,5 +89,5 @@ index 2cc8cd12a5d..154fdb121cb 100644
  void kw_mm_release(struct mm_struct *mm)
  {
 -- 
-2.56.0
+2.56.1
 

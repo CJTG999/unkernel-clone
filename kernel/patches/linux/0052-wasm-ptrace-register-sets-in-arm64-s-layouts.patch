@@ -1,4 +1,4 @@
-From 0a59939c6120b107d31643e3e09baf27eb16556a Mon Sep 17 00:00:00 2001
+From bb9047b8b8db542728b2d26e1db7d30f2262d2e5 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 23 Nov 2026 22:47:49 +0000
 Subject: [PATCH] wasm: ptrace register sets in arm64's layouts
@@ -53,7 +53,7 @@ index b8754207352..ec1eda88f04 100644
  	select HAVE_CONTEXT_TRACKING_USER
  
 diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
-index 724d19cc3d0..97272fe582c 100644
+index be169794898..aa5a051e6d1 100644
 --- a/arch/wasm/configs/kw_defconfig
 +++ b/arch/wasm/configs/kw_defconfig
 @@ -18,8 +18,8 @@ CONFIG_PSI=y
@@ -432,5 +432,5 @@ index 0d16828b786..8663c7c492d 100644
  
  	syscall_exit_to_user_mode(regs);
 -- 
-2.56.0
+2.56.1
 

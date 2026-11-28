@@ -1,4 +1,4 @@
-From 92ce9c81b5c246d114c55f3ca79786ed942ca5cd Mon Sep 17 00:00:00 2001
+From 6c87c308bacbd2412880e235d7009ce90db90482 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 16:06:57 +0000
 Subject: [PATCH] kthread, workqueue: restart points for ARCH_TASKS_STAY_ON_CPU
@@ -225,5 +225,5 @@ index 27f5096829a..2933fcf40cf 100644
  
  		worker_attach_to_pool(rescuer, pool);
 -- 
-2.56.0
+2.56.1
 

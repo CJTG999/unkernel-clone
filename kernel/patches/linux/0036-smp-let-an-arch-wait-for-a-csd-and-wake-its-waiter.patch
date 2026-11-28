@@ -1,4 +1,4 @@
-From f43d410db3a2730d9125dca3c3d9019ffff5228d Mon Sep 17 00:00:00 2001
+From 9d74e87c3a054a958e3d50a2f0b5868d1ddd0b6e Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 23:07:54 +0000
 Subject: [PATCH] smp: let an arch wait for a csd and wake its waiter
@@ -49,5 +49,5 @@ index b696bcc60c0..40093f2dde2 100644
  
  static DEFINE_PER_CPU_SHARED_ALIGNED(call_single_data_t, csd_data);
 -- 
-2.56.0
+2.56.1
 

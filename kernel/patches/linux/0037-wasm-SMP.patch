@@ -1,4 +1,4 @@
-From f44accde67e0ded2323f21b81091e5e17d0db80b Mon Sep 17 00:00:00 2001
+From 1e61383fcec07ca14383d33d309b4bbbf84222cb Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 16:07:10 +0000
 Subject: [PATCH] wasm: SMP
@@ -2463,5 +2463,5 @@ index d4509d6b89e..f0d1a12c122 100644
 +#endif
  }
 -- 
-2.56.0
+2.56.1
 

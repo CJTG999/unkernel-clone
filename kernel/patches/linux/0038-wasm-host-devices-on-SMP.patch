@@ -1,4 +1,4 @@
-From 6e055af643c4e4b34c7046647c82d178adb45f50 Mon Sep 17 00:00:00 2001
+From 1f723a5652ccfd8a2140151620e50ccf2616bfad Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 16:07:10 +0000
 Subject: [PATCH] wasm: host devices on SMP
@@ -431,5 +431,5 @@ index a10a5442ac6..31da6ef241c 100644
  	if (err)
  		return err;
 -- 
-2.56.0
+2.56.1
 

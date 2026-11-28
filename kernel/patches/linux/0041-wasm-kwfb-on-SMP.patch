@@ -1,4 +1,4 @@
-From f072f697f344946b7b561ef6da3d5297747836b3 Mon Sep 17 00:00:00 2001
+From 26259d9f360d24ba2cffab946902d89132768598 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 20:16:03 +0000
 Subject: [PATCH] wasm: kwfb on SMP
@@ -104,5 +104,5 @@ index f66e8273752..233cf91522c 100644
  	/*
  	 * A parent on the platform bus: the X.Org fbdev driver skips a
 -- 
-2.56.0
+2.56.1
 

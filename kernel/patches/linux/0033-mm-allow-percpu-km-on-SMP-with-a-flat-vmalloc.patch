@@ -1,4 +1,4 @@
-From f72f7b8d8130ec9186f4de5244053d704bb59ef2 Mon Sep 17 00:00:00 2001
+From f1755e67d6d71ae71d3a329497722e5943a31f34 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 16:06:57 +0000
 Subject: [PATCH] mm: allow percpu-km on SMP with a flat vmalloc
@@ -32,5 +32,5 @@ index 68ba95db79b..cbd89fd5289 100644
  	default y
  
 -- 
-2.56.0
+2.56.1
 

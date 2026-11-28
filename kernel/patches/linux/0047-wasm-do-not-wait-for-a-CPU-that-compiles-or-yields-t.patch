@@ -1,4 +1,4 @@
-From 56adecd2c6df603b2124fa4ad4faa1d040a98379 Mon Sep 17 00:00:00 2001
+From 184cbb2210c281caa05b4d6c862bbc0a22895284 Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Tue, 17 Nov 2026 14:38:17 +0000
 Subject: [PATCH] wasm: do not wait for a CPU that compiles or yields to its
@@ -305,5 +305,5 @@ index f0d1a12c122..671411d43d2 100644
  
  void flush_tlb_mm(struct mm_struct *mm)
 -- 
-2.56.0
+2.56.1
 

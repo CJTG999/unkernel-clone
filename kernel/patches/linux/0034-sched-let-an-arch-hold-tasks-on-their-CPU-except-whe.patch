@@ -1,4 +1,4 @@
-From cbc6b4684681307adfeca73eb0bc8d489a079231 Mon Sep 17 00:00:00 2001
+From 3a5d185e513db003d42499efcb12e4cd27996f4f Mon Sep 17 00:00:00 2001
 From: kernel-wasm <kernel-wasm@localhost>
 Date: Mon, 16 Nov 2026 16:06:57 +0000
 Subject: [PATCH] sched: let an arch hold tasks on their CPU except where they
@@ -475,5 +475,5 @@ index 1754d9f95f2..66abbdb6a15 100644
  }
  
 -- 
-2.56.0
+2.56.1
 
