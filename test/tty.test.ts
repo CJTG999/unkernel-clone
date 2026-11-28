@@ -885,9 +885,10 @@ test("attach(): OPEN with the size, a critical ATTACH and REPLAY; a live Pty wit
 	const c = await f.next();
 	const [open] = await c.waitFrames(1);
 	assert.deepEqual([...open!.payload], [...le16(1), ...le16(40), ...le16(120), ...le16(960), 0, 0, ...tlvBytes(9 | 0x80, enc.encode("abc.DEF_1-2")), ...tlvBytes(10, [])]);
-	c.send(OPENED(9, 4, 1, FEAT_DETACH | 7), DATA("replayed"));
+	c.send(frame(1, [...le16(1), ...le32(FEAT_DETACH | 7), ...le32(9), ...le32(4), ...le32(8)]), DATA("replayed"));
 	const s = await p;
 	assert.equal(s.sessionId, "abc.DEF_1-2");
+	assert.equal(s.replayBytes, 8);
 	assert.equal(s.pid, 9);
 	assert.deepEqual([s.cols, s.rows], [120, 40]);
 	assert.deepEqual(ttySessions(f.vsock).map((t) => t.id), ["abc.DEF_1-2"]);
@@ -903,7 +904,9 @@ test("attach(): OPEN with the size, a critical ATTACH and REPLAY; a live Pty wit
 	const [open2] = await c2.waitFrames(1);
 	assert.deepEqual([...open2!.payload], [...le16(1), ...le16(5), ...le16(10), 0, 0, 0, 0, ...tlvBytes(9 | 0x80, enc.encode("s1"))]);
 	c2.send(OPENED(1, 2, 1, FEAT_DETACH));
-	await (await p2).close();
+	const legacy = await p2;
+	assert.equal(legacy.replayBytes, undefined);
+	await legacy.close();
 
 	const answer = async (...reply: Uint8Array[]) => {
 		const h = fakeVsock();

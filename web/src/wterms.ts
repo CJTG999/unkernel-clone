@@ -64,8 +64,9 @@
 //   resize redraws cleanly; its classic one repaints only the visible screen.
 // - A program's OSC 52 copy goes to the page's clipboard (clipboardFor()),
 //   at once only from the focused terminal right after a key or a click in
-//   it; otherwise (a terminal in the background, a copy replayed on
-//   reattach, or the browser wants a click: Safari) a notice offers Copy.
+//   it. A background copy or a browser refusal gets a Copy button. While
+//   rendering history identified by kwtty on attach, wterm's clipboard,
+//   bell and query callbacks are silent.
 // - A tty N one (opened without a name) shows the program in the
 //   foreground of its terminal as its tab's title (vim, top) while it is
 //   not the shell itself. Every second while such a terminal runs, one
@@ -241,6 +242,8 @@ interface OpenTerm {
 	abort: AbortController;
 	pending: Array<string | Uint8Array>;
 	pendingBytes: number;
+	/** Only during a synchronous write of history following ATTACH. */
+	replaying: boolean;
 	gone: boolean;
 }
 
@@ -436,13 +439,22 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 	/** Read the session's output for as long as it lasts (see the top of this file). */
 	async function pump(t: OpenTerm, s: Pty) {
 		const reader = s.output.getReader();
+		let history = s.replayBytes ?? 0;
 		let since = performance.now(), bytes = 0;
 		try {
 			for (;;) {
 				const r = await reader.read();
 				if (r.done) return;
 				if (t.gone) { void reader.cancel(); return; } // closed: discard the rest, so `ended` settles
-				t.term?.write(r.value);
+				let data = r.value;
+				if (history) {
+					const n = Math.min(history, data.length);
+					t.replaying = true;
+					try { t.term?.write(data.subarray(0, n)); } finally { t.replaying = false; }
+					history -= n;
+					data = data.subarray(n);
+				}
+				if (data.length) t.term?.write(data);
 				bytes += r.value.length;
 				if (bytes >= SLICE_BYTES || performance.now() - since >= SLICE_MS) {
 					await yieldTask();
@@ -506,7 +518,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 		setTermFont(el, fontPx);
 		const t: OpenTerm = {
 			n, name, tty, fg: "", el, bottom: null as unknown as Bottom, term: null, core: undefined, state: "opening", note: "", session: null,
-			abort: new AbortController(), pending: [], pendingBytes: 0, gone: false,
+			abort: new AbortController(), pending: [], pendingBytes: 0, replaying: false, gone: false,
 		};
 		// Its tab, not shown (select() shows it), in its window's box (a new window is behind the others
 		// and mounted at once), so wterm measures it in place. Where React cannot render now, the box waits until it can.
@@ -525,13 +537,14 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 		}
 		t.core = core;
 		let term: WTerm;
+		const copyOut = clipboardFor(el, n);
 		try {
 			term = t.term = new WTerm(el, {
 				...TERM_OPTIONS,
 				core,
-				onClipboardWrite: clipboardFor(el, n),
-				onBell: () => ringBell(n),
-				onData: (d) => input(t, KW.ui ? KW.ui.applyCtrl(d) : d),
+				onClipboardWrite: (text) => { if (!t.replaying) copyOut(text); },
+				onBell: () => { if (!t.replaying) ringBell(n); },
+				onData: (d) => { if (!t.replaying) input(t, KW.ui ? KW.ui.applyCtrl(d) : d); },
 				onBinary: (d) => input(t, d),
 				onResize: (cols, rows) => { const px = pixels(t); t.session?.resize(cols, rows, px.x, px.y); },
 			});

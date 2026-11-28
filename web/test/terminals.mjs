@@ -130,6 +130,8 @@ export function terminalScenarios(base) {
 			await watchCopies(page);
 			await boot(page);
 			await openShell(page);
+			// Make the saved copy fall beyond kwtty's first 16 KiB DATA frame.
+			await shell(page, 1, "printf '%18000s\\n' x");
 			for (const n of [0, 1]) {
 				await shell(page, n, `kept=tty${n}; ${copyCommand("old tty " + n)}; echo saved-$kept`);
 				await page.waitFor(`/^saved-tty${n}$/m.test(KW.windows.text(${n}))`, "shell variable set");
@@ -139,11 +141,16 @@ export function terminalScenarios(base) {
 			await boot(page);
 			await page.waitFor("KW.windows.list().some(t => t.n === 1 && t.state === 'open')", "second shell reattached");
 			for (const n of [0, 1]) {
+				await page.waitFor(`/^saved-tty${n}$/m.test(KW.windows.text(${n}))`, "saved screen restored");
 				await shell(page, n, "echo restored-$kept");
 				await page.waitFor(`/^restored-tty${n}$/m.test(KW.windows.text(${n}))`, "original shell resumed");
 			}
 			assert.deepEqual(await page.evaluate("copies"), [], "replayed output wrote to clipboard");
 			assert.deepEqual(await page.evaluate("[...copyOffers]"), [], "replayed output offered Copy");
+			await shell(page, 1, copyCommand("old tty 1"));
+			await page.waitFor(copyOffer, "fresh copy offered after resume");
+			await page.click("#toast-action");
+			assert.deepEqual(await page.evaluate("copies"), ["old tty 1"]);
 		},
 
 		async "term-fallback"(page) {
