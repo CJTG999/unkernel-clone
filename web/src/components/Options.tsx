@@ -263,18 +263,27 @@ export function DistroOptions() {
 /**
  * Storage: the data disk, and its size (?datasize=, GiB). A size above the
  * saved disk's grows it at the next boot (openDataDisk()'s size, the guest's
- * kwbox growfs). Every size is shown; those below the saved disk's (a disk
+ * kwbox growfs). Every preset is shown; those below the saved disk's (a disk
  * never shrinks) and above the browser's quota for the page
  * (navigator.storage; boot.ts clamps ?datasize= to it, as a disk larger than
  * the quota would fail its writes with EIO once the quota is used up) are off.
+ * The number field takes any whole GiB in that range, since ?datasize= does.
  */
 export function StorageOptions() {
 	const o = useStore((s) => s.options);
 	const disk = useStore((s) => s.disk);
 	const have = disk?.saved ? Math.floor(disk.size / 1073741824) : 0;
 	const [quota, setQuota] = useState<number>();
+	const [typed, setTyped] = useState<string>();
 	useEffect(() => { navigator.storage?.estimate?.().then((e) => setQuota(e.quota), () => {}); }, []);
 	const cap = dataSizeCap(quota, have);
+	const low = Math.max(DATA_SIZES[0]!, have), high = Math.max(low, Math.min(cap, 1024));
+	const commit = (raw: string) => {
+		setTyped(undefined);
+		const n = Math.round(Number(raw));
+		if (raw.trim() === "" || !Number.isFinite(n)) return;
+		pick("datasize", String(Math.min(high, Math.max(low, n))));
+	};
 	const sizes = [...new Set([...DATA_SIZES, have, Number(o.datasize)])].filter((n) => n >= DATA_SIZES[0]!).sort((a, b) => a - b);
 	const open = (n: number) => n >= have && n <= cap;
 	const want = Math.max(Number(o.datasize), have);
@@ -290,6 +299,13 @@ export function StorageOptions() {
 				<Slider id="opt-datasize" name="datasize" label="Disk size" value={value} stops={stops} disabled={o.data === "off"}
 					note={`Grows when you reboot, never shrinks; space is used as /data fills${capped && quota !== undefined ? `; up to ${fmtSize(quota)} in this browser` : ""}`}
 					noteId="opt-datasize-note" />
+				<Field label="Exact size (GiB)">
+					<input type="number" inputMode="numeric" min={low} max={high} step={1} disabled={o.data === "off"}
+						aria-label={`Data disk size in GiB, ${low} to ${high}`} value={typed ?? String(o.datasize)}
+						onChange={(e) => setTyped(e.target.value)} onBlur={(e) => commit(e.target.value)}
+						onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit((e.target as HTMLInputElement).value); } }}
+						className="field h-8 w-24 px-2.5 text-[12.5px]" />
+				</Field>
 			</div>
 		</OptionsForm>
 	);
