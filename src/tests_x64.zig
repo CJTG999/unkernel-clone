@@ -158,3 +158,8 @@ test "x64 cpuid single source of truth vs kw_set_isa" {
     _ = ctrl.execCpuid(st);
     try std.testing.expect((regs.gpr[c.RBX] & (1 << 5)) == 0);
 }
+
+test {
+    _ = @import("x64/jit/emit.zig");
+    _ = @import("x64/jit/tests.zig");
+}

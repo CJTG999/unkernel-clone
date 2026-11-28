@@ -527,7 +527,8 @@ pub const Cpu = extern struct {
 
     /// Generation of the exec-TLB entry of pc's page (0 if it has none).
     pub fn execGenOf(self: *Cpu, pc: u64) u64 {
-        return self.execGen(pc);
+        const va = if (is_x64 and (pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
+        return self.execGen(va);
     }
 
     /// Host address of `va` for a write of `len` bytes that stays in the

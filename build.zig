@@ -262,12 +262,40 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
             }),
         });
+        const unit_x64_wasm = b.addTest(.{
+            .name = "x64-unit-jit",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/tests_x64_wasm.zig"),
+                .target = wasm64,
+                .optimize = .ReleaseSafe,
+                .single_threaded = true,
+                .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_jit_mod } },
+            }),
+            .test_runner = .{ .path = b.path("src/test_runner_wasm.zig"), .mode = .simple },
+            .filters = &.{"x64 jit"},
+        });
+        unit_x64_wasm.entry = .disabled;
+        unit_x64_wasm.rdynamic = true;
+        unit_x64_wasm.export_table = true;
+        const unit_x64_wasm_run = b.addSystemCommand(&.{"node"});
+        unit_x64_wasm_run.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+        unit_x64_wasm_run.addFileArg(unit_x64_wasm.getEmittedBin());
+        unit_x64_wasm_run.addArgs(&.{ "--name", "x64" });
+        unit_x64_wasm_run.has_side_effects = true;
+        const unit_x64_wasm_nosimd = b.addSystemCommand(&.{"node"});
+        unit_x64_wasm_nosimd.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+        unit_x64_wasm_nosimd.addFileArg(unit_x64_wasm.getEmittedBin());
+        unit_x64_wasm_nosimd.addArgs(&.{ "--name", "x64-nosimd" });
+        unit_x64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
+        unit_x64_wasm_nosimd.has_side_effects = true;
         const x64_e2e = b.addSystemCommand(&.{"node"});
         x64_e2e.addFileArg(b.path("test/x64-test.mjs"));
         x64_e2e.addArg(b.getInstallPath(.prefix, ""));
         x64_e2e.step.dependOn(b.getInstallStep());
         x64_e2e.has_side_effects = true;
         test_step.dependOn(&b.addRunArtifact(unit_x64).step);
+        test_step.dependOn(&unit_x64_wasm_run.step);
+        test_step.dependOn(&unit_x64_wasm_nosimd.step);
         test_step.dependOn(&x64_e2e.step);
     }
 }
