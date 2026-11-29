@@ -41,17 +41,17 @@ wakeup from another CPU, as wake_affine_idle() would, else an idle CPU).
 Nothing interrupts a sleeper: the task finishes its system call where
 it slept, and only then may move.
 ---
- include/linux/irq-entry-common.h |  22 +++
+ include/linux/irq-entry-common.h |  20 +++
  include/linux/sched.h            |  23 +++
  init/Kconfig                     |  22 +++
  kernel/entry/common.c            |   2 +-
  kernel/sched/core.c              | 231 ++++++++++++++++++++++++++++++-
- 5 files changed, 295 insertions(+), 5 deletions(-)
+ 5 files changed, 293 insertions(+), 5 deletions(-)
 
 diff --git a/include/linux/irq-entry-common.h b/include/linux/irq-entry-common.h
 --- a/include/linux/irq-entry-common.h
 +++ b/include/linux/irq-entry-common.h
-@@ -129,6 +129,28 @@ static inline void arch_exit_to_user_mode_work(struct pt_regs *regs,
+@@ -129,6 +129,26 @@ static inline void arch_exit_to_user_mode_work(struct pt_regs *regs,
  }
  #endif
  
@@ -68,8 +68,6 @@ diff --git a/include/linux/irq-entry-common.h b/include/linux/irq-entry-common.h
 + *
 + * Defaults to schedule().
 + */
-+static __always_inline void arch_exit_to_user_mode_schedule(void);
-+
 +#ifndef arch_exit_to_user_mode_schedule
 +static __always_inline void arch_exit_to_user_mode_schedule(void)
 +{
