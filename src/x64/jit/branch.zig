@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Jeremy Su
 const std = @import("std");
 const ops = @import("../ops.zig");
 const state = @import("../state.zig");
