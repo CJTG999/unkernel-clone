@@ -18,6 +18,7 @@
 // this CPU: it ends the session.
 // Universal: no node: imports, no DOM.
 
+import { readMonotonicNs, type SharedMonotonicClock } from "./clock.ts";
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
 import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
@@ -50,17 +51,8 @@ export interface CpuInit {
 	 * once CPU 0 suspends.
 	 */
 	irqWord0: number;
-	/**
-	 * The guest's monotonic clock reads `performance.timeOrigin +
-	 * performance.now() - epochMs` (ms) on every thread: CPU 0's clock.
-	 */
-	epochMs: number;
-	/**
-	 * epochMs on a SharedArrayBuffer ([0]), read instead of it where given:
-	 * Kernel.advanceClock() moves it while the kernel waits at a snapshot
-	 * point (every CPU held, none reading it).
-	 */
-	clock?: Float64Array;
+	/** The VM-wide monotonic clock. */
+	clock: SharedMonotonicClock;
 	/** Offer kwemu's JIT tier on this CPU (KernelConfig.jit). */
 	jit: boolean;
 	/** The memory is a memory64 one (the JIT's modules import it as such). */
@@ -162,6 +154,8 @@ const IPI_STOP = 1 << 26;
 /** Run CPU `init.cpu` on this thread until the session ends (the owner terminates the thread). */
 export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 	const { cpu, memory, module, clock } = init;
+	// Some engines re-estimate timeOrigin on each access. Keep one calibration.
+	const originDelta = performance.timeOrigin - clock.timeOrigin;
 	const i32 = new Int32Array(memory.buffer);
 	// The session ends here: stop CPU 0 (the stop IPI, which the kernel
 	// takes even while spinning with interrupts off), which may wait for
@@ -212,7 +206,7 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 				return ERRNO.SUCCESS;
 			}
 			if (id > CLOCK_THREAD_CPUTIME) return ERRNO.INVAL;
-			const ns = Math.round((performance.timeOrigin + performance.now() - (clock ? clock[0]! : init.epochMs)) * 1e6);
+			const ns = readMonotonicNs(clock, originDelta, performance.now());
 			const v = dv();
 			v.setUint32(time, ns >>> 0, true);
 			v.setUint32(time + 4, Math.floor(ns / 4294967296), true);

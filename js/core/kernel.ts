@@ -32,6 +32,7 @@
 // (console-ring.ts), read by the owner in worker mode with the shared
 // transport (KernelConfig.consoleRing) and by this host otherwise.
 
+import { shareMonotonicClock, type SharedMonotonicClock } from "./clock.ts";
 import { BlockHost, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
 import { ConsoleOrder, type CpuEndpoint, type CpuInit, type CpuMessage } from "./cpu.ts";
@@ -386,12 +387,8 @@ export class Kernel {
 	snapshotHeld = false;
 	/** While snapshotHeld: settles once the sealed disks are durable (true) or failed (false); sync() answers with it. */
 	heldDurable: Promise<boolean> | null = null;
-	/**
-	 * The guest's monotonic clock for the other CPUs' threads: [0] is
-	 * CpuInit.epochMs (performance.timeOrigin - WasiHost.monoOffset), on a
-	 * SharedArrayBuffer, so advanceClock() reaches them. Made with the first CPU thread.
-	 */
-	clockEpoch: Float64Array | null = null;
+	/** Allocated only when a secondary CPU starts. */
+	clock: SharedMonotonicClock | null = null;
 	/** The host's wall clock as holdForCommit() reads it (ms; a test may stand in a clock of its own). */
 	wallClock: () => number = () => Date.now();
 	/** Called with each snapshot at its consistent point, before commit or resolve: adds the host's own state (KernelInstance: `ttys`). */
@@ -544,15 +541,6 @@ export class Kernel {
 		return [this.jit.kwemuStats(), ...this.jitMirrors.map((m) => this.jit.kwemuStats(jitBufFromMirror(m)))];
 	}
 
-	/** clockEpoch, made on first use (a CPU thread). */
-	sharedClock(): Float64Array {
-		if (!this.clockEpoch) {
-			this.clockEpoch = new Float64Array(new SharedArrayBuffer(8));
-			this.clockEpoch[0] = performance.timeOrigin - this.wasi.monoOffset;
-		}
-		return this.clockEpoch;
-	}
-
 	/**
 	 * Move the guest's monotonic clock forward by `ms` on every CPU (never
 	 * back: the guest's clocks must not run backwards). Only while the guest
@@ -562,7 +550,7 @@ export class Kernel {
 	advanceClock(ms: number): void {
 		if (!(ms > 0)) return;
 		this.wasi.monoOffset += ms;
-		if (this.clockEpoch) this.clockEpoch[0] = performance.timeOrigin - this.wasi.monoOffset;
+		if (this.clock) this.clock.offset[0] = this.wasi.monoOffset;
 	}
 
 	/** wasm_cpu_start(cpu, idle): start a secondary CPU's thread. */
@@ -577,7 +565,7 @@ export class Kernel {
 				cpu, idle, module: this.opts.module, memory: this.memory, cpus: this.cpus,
 				initFlag: flag instanceof WebAssembly.Global ? Number(flag.value) : 0,
 				irqWord0: this.irqAddr ?? 0,
-				epochMs: performance.timeOrigin - this.wasi.monoOffset, clock: this.sharedClock(),
+				clock: this.clock ??= shareMonotonicClock(performance.timeOrigin, this.wasi.monoOffset),
 				// A restored kernel starts its CPUs only to resume them (__kw_resume).
 				resume: !!this.opts.restore,
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
