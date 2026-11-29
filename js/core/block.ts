@@ -1097,8 +1097,8 @@ export class HttpBase implements DiskBase {
 	chunks: Map<number, Uint8Array> = new Map();
 	/** Chunk index -> fetch in flight (a prefetched chunk: until its bytes arrived). */
 	pending: Map<number, Promise<void>> = new Map();
-	/** read() calls so far (the background tier waits for the first, then for a second without one). */
-	#reads = 0;
+	/** Wakes the background tier on a read or when the last requested chunk settles. */
+	#onActivity?: () => void;
 	stats: HttpBaseStats = {
 		requests: 0, bytes: 0, lazyRequests: 0, prefetch: 0, prefetchBytes: 0, prefetchState: "none",
 		background: 0, backgroundBytes: 0, backgroundState: "none", aheadRequests: 0, aheadBytes: 0,
@@ -1158,7 +1158,7 @@ export class HttpBase implements DiskBase {
 	}
 
 	read(off: number, len: number): MaybePromise<Uint8Array> {
-		this.#reads++;
+		this.#onActivity?.();
 		const cs = this.chunkSize;
 		const c0 = Math.floor(off / cs), c1 = Math.floor((off + len - 1) / cs);
 		const waits: Promise<void>[] = [];
@@ -1288,6 +1288,7 @@ export class HttpBase implements DiskBase {
 			if (!s) return;
 			settle.delete(c);
 			if (this.pending.get(c) === s.p) this.pending.delete(c);
+			if (!this.pending.size) this.#onActivity?.();
 			if (err === undefined || ahead) s.ok();
 			else s.fail(err);
 		};
@@ -1377,14 +1378,23 @@ export class HttpBase implements DiskBase {
 			this.stats.backgroundState = "skipped";
 			return;
 		}
-		await boot;
-		const nap = (ms: number) => new Promise<void>((r) => (setTimeout(r, ms) as unknown as { unref?: () => void }).unref?.());
-		while (!this.#reads) await nap(250);
-		for (let seen = this.stats.requests + this.#reads, quiet = 0; quiet < 1000;) {
-			await nap(250);
-			const now = this.stats.requests + this.#reads;
-			if (now !== seen || this.pending.size) { seen = now; quiet = 0; } else quiet += 250;
+		const firstRead = new Promise<void>((resolve) => { this.#onActivity = resolve; });
+		await Promise.all([boot, firstRead]);
+		let lastActivity = performance.now();
+		this.#onActivity = () => { lastActivity = performance.now(); };
+		for (;;) {
+			if (this.pending.size) {
+				await Promise.allSettled(this.pending.values());
+				continue;
+			}
+			const remaining = lastActivity + 1000 - performance.now();
+			if (remaining <= 0) break;
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, Math.ceil(remaining));
+				(timer as { unref?: () => void }).unref?.();
+			});
 		}
+		this.#onActivity = undefined;
 		this.stats.backgroundState = "running";
 		const piece = this.maxChunks * this.chunkSize;
 		try {

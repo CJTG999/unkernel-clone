@@ -695,6 +695,45 @@ test("readDistroHeader: a 136-byte header adds background; the 128-byte one has 
 	assert.equal(readDistroHeader(head(136, 72 * MiB, 3 * MiB, 20 * MiB).subarray(0, 128))?.background, 0);
 });
 
+test("HttpBase background arms its idle deadline only after the first read settles", async (t) => {
+	const pending = deferred<Response>();
+	const reply = (range: string) => new Response(fill(7, 4), { status: 206, headers: { "content-range": range } });
+	const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+		const range = new Headers(init.headers).get("range");
+		if (range === "bytes=0-3") return reply("bytes 0-3/12");
+		if (range === "bytes=8-11") return pending.promise;
+		return reply("bytes 4-7/12");
+	});
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const timers: Array<{ run: () => void; ms: number }> = [];
+	t.mock.method(globalThis, "setTimeout", (run: () => void, ms: number) => {
+		timers.push({ run, ms });
+		return 1;
+	});
+	const disk = await HttpBase.open("https://example.invalid/disk", { chunkSize: 4, prefetch: false, background: 8, readAhead: false });
+	assert.equal(timers.length, 0);
+	const reading = disk.read(8, 4);
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(timers.length, 0);
+	pending.resolve(reply("bytes 8-11/12"));
+	await reading;
+	assert.deepEqual(timers.map((t) => t.ms), [1000]);
+	now = 900;
+	await disk.read(0, 1);
+	now = 1000;
+	timers.shift()!.run();
+	await Promise.resolve();
+	assert.deepEqual(timers.map((t) => t.ms), [900]);
+	assert.equal(fetch.mock.callCount(), 2);
+	now = 1900;
+	timers.shift()!.run();
+	await Promise.resolve();
+	assert.equal(fetch.mock.callCount(), 3);
+	await settled(disk);
+});
+
 test("HttpBase background: once the image was read and the boot is quiet, [prefetch, background) comes in sequential pieces; reads in it need no request", async () => {
 	const MiB = 1024 * KiB;
 	const s = await rangeServer(8 * MiB);
