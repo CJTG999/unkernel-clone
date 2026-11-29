@@ -16,11 +16,20 @@
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/kernel/tools/env.sh"
 guest="$root/guest"
 dl="$vendor/downloads"
+kw_arch="${KW_ARCH:-a64}"
 if [ -n "${KW_BASE_OUT:-}" ]; then
 	base_out="$(realpath -m "$KW_BASE_OUT")"
 	base_bundle="$base_out/unkernel.wasm"
+elif [ "$kw_arch" = x64 ]; then
+	base_out="$build/initramfs-x64"
+	base_bundle="$build/bundle-x64/unkernel.wasm"
 else
 	base_out="$build/initramfs"
 	base_bundle="$build/bundle/unkernel.wasm"
 fi
-cc_guest=("$zig" cc -target aarch64-linux-musl -mcpu=generic -static -O2 -s "-ffile-prefix-map=$root/=")
+if [ "$kw_arch" = x64 ]; then
+	cc_guest=("$zig" cc -target x86_64-linux-musl -mcpu=x86_64_v3 -static -O2 -s "-ffile-prefix-map=$root/=")
+	cc_guest32=("$zig" cc -target x86-linux-musl -mcpu=i686 -static -O2 -s "-ffile-prefix-map=$root/=")
+else
+	cc_guest=("$zig" cc -target aarch64-linux-musl -mcpu=generic -static -O2 -s "-ffile-prefix-map=$root/=")
+fi

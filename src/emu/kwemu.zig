@@ -152,6 +152,7 @@ const a64_tier = if (!is_x64) @import("../a64/tier.zig") else struct {
 const x64_multi_cpu = is_x64 and (core.smp or builtin.is_test);
 var x64_code_pages: if (x64_multi_cpu) [4096]u64 else [0]u64 = @splat(0);
 pub var x64_code_epoch: if (x64_multi_cpu) extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } else extern struct {} = .{};
+pub var x64_mark_epoch: if (x64_multi_cpu) extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } else extern struct {} = .{};
 /// One slot of the op arena; the ISA views the arena as its own 16-byte
 /// op type (`opArena`).
 pub const Slot = extern struct { lo: u64, hi: u64 };
@@ -562,7 +563,8 @@ pub const Cpu = extern struct {
             const pn = page >> page_shift;
             const idx: usize = @intCast((pn >> 6) & 4095);
             const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
-            _ = @atomicRmw(u64, &x64_code_pages[idx], .Or, bit, .seq_cst);
+            if ((@atomicRmw(u64, &x64_code_pages[idx], .Or, bit, .seq_cst) & bit) == 0)
+                _ = @atomicRmw(u64, &x64_mark_epoch.v, .Add, 1, .seq_cst);
         }
         switch (self.markChunks(page, mask)) {
             .none => {},
@@ -581,6 +583,20 @@ pub const Cpu = extern struct {
                         e.tag |= code_flag;
                 }
             },
+        }
+    }
+
+    pub fn syncX64WriteTlb(self: *Cpu) void {
+        if (!x64_multi_cpu) return;
+        for (&self.priv.tlb_w) |*e| {
+            if (e.tag != invalid_tag and e.tag & code_flag == 0) {
+                const host = (e.tag << page_shift) +% e.add;
+                const pn = host >> page_shift;
+                const idx: usize = @intCast((pn >> 6) & 4095);
+                const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
+                if ((@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0)
+                    e.tag |= code_flag;
+            }
         }
     }
 

@@ -61,6 +61,11 @@ out="$base_out"
 src="$guest/base"
 mkdir -p "$out" "$dl"
 
+if [ "${KW_ARCH:-a64}" = x64 ]; then
+	BUSYBOX_STATIC_APK="$BUSYBOX_STATIC_X64_APK"
+	BUSYBOX_STATIC_URL="$BUSYBOX_STATIC_X64_URL"
+	BUSYBOX_STATIC_SHA256="$BUSYBOX_STATIC_X64_SHA256"
+fi
 fetch_verified "$BUSYBOX_STATIC_URL" "$dl/$BUSYBOX_STATIC_APK" "$BUSYBOX_STATIC_SHA256"
 stage="$out/base-root"
 rm -rf "$stage" "$out/base-apk"
@@ -139,9 +144,15 @@ install_tree "$src/rootfs" "$layer"
 # host; KW_VK=0 leaves it out.
 if [ "${KW_VK:-1}" != 0 ]; then
 	"$root/vk/icd/build.sh" guest >/dev/null
-	install -m 755 "$build/vk/libvulkan_kw.so" "$layer/usr/lib/kw/libvulkan_kw.so"
-	mkdir -p "$layer/usr/share/vulkan/icd.d"
-	install -m 644 "$build/vk/kw_icd.json" "$layer/usr/share/vulkan/icd.d/kw_icd.json"
+	if [ "$kw_arch" = x64 ]; then
+		install -m 755 "$build/vk-x64/libvulkan_kw.so" "$layer/usr/lib/kw/libvulkan_kw.so"
+		mkdir -p "$layer/usr/share/vulkan/icd.d"
+		install -m 644 "$build/vk-x64/kw_icd.json" "$layer/usr/share/vulkan/icd.d/kw_icd.json"
+	else
+		install -m 755 "$build/vk/libvulkan_kw.so" "$layer/usr/lib/kw/libvulkan_kw.so"
+		mkdir -p "$layer/usr/share/vulkan/icd.d"
+		install -m 644 "$build/vk/kw_icd.json" "$layer/usr/share/vulkan/icd.d/kw_icd.json"
+	fi
 fi
 # Guest VA-API's driver (va/build.sh, .agents/va.md): libva's driver for the
 # SDK's `va` option, in the layer for the same reason. libva names the
@@ -152,9 +163,15 @@ fi
 # installed mesa-va-drivers replaces it. KW_VA=0 leaves it out.
 if [ "${KW_VA:-1}" != 0 ]; then
 	"$root/va/build.sh" guest >/dev/null
-	dri="$layer/usr/lib/aarch64-linux-gnu/dri"
+	if [ "$kw_arch" = x64 ]; then
+		dri="$layer/usr/lib/x86_64-linux-gnu/dri"
+		va_so="$build/va-x64/kw_drv_video.so"
+	else
+		dri="$layer/usr/lib/aarch64-linux-gnu/dri"
+		va_so="$build/va/kw_drv_video.so"
+	fi
 	mkdir -p "$dri"
-	install -m 755 "$build/va/kw_drv_video.so" "$dri/kw_drv_video.so"
+	install -m 755 "$va_so" "$dri/kw_drv_video.so"
 	ln -s kw_drv_video.so "$dri/virtio_gpu_drv_video.so"
 fi
 ln -s /kw/layer/usr/sbin/kw-overlay "$stage/usr/sbin/kw-overlay"
@@ -174,8 +191,15 @@ mkdir -p "$tstage/usr/bin"
 for t in kwtest kwbench; do
 	"${cc_guest[@]}" -o "$tstage/usr/bin/$t" "$guest/src/test/$t.c"
 done
-"$zig" cc -target aarch64-linux-none -mcpu=generic -nostdlib -ffreestanding -static -O2 \
-	-fno-stack-protector -s "-ffile-prefix-map=$root/=" -o "$tstage/usr/bin/abitest" "$guest/src/test/abitest.c"
+if [ "$kw_arch" = x64 ]; then
+	"$zig" cc -target x86_64-linux-none -nostdlib -ffreestanding -static -O2 \
+		-fno-stack-protector -s "-ffile-prefix-map=$root/=" -o "$tstage/usr/bin/abitest" "$guest/src/test/abitest_x64.c"
+	"$zig" cc -target x86-linux-none -nostdlib -ffreestanding -static -O2 \
+		-fno-stack-protector -s "-ffile-prefix-map=$root/=" -o "$tstage/usr/bin/abitest32" "$guest/src/test/abitest32.c"
+else
+	"$zig" cc -target aarch64-linux-none -mcpu=generic -nostdlib -ffreestanding -static -O2 \
+		-fno-stack-protector -s "-ffile-prefix-map=$root/=" -o "$tstage/usr/bin/abitest" "$guest/src/test/abitest.c"
+fi
 
 nodes=(--node dev/console:c:5:1:600 --node dev/null:c:1:3:666)
 python3 "$guest/tools/mkcpio.py" "$stage" "$out/base-image.cpio" "${nodes[@]}"

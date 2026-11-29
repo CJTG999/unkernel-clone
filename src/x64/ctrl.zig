@@ -8,12 +8,12 @@ const core = @import("../cpu/core.zig");
 
 var pair_lock: u32 align(64) = 0;
 
-inline fn lockPair() void {
+pub inline fn lockPair() void {
     if (!c.smp) return;
     while (@cmpxchgWeak(u32, &pair_lock, 0, 1, .acquire, .monotonic) != null) {}
 }
 
-inline fn unlockPair() void {
+pub inline fn unlockPair() void {
     if (!c.smp) return;
     @atomicStore(u32, &pair_lock, 0, .release);
 }
@@ -95,7 +95,7 @@ pub fn execPopRm(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
 pub fn execFlagsStack(s: c.St, insn: d.Insn) c.Error!c.Exit {
     const sz = stackSize(insn);
     if (insn.op == 0x9c) {
-        try pushVal(s, sz, s.r.rflags & 0x0025_7fd5);
+        try pushVal(s, sz, (s.r.rflags & 0x0025_7fd5) | 0x2);
     } else {
         const v = try popVal(s, sz);
         const mask: u64 = if (sz == 16) 0x0fd5 else 0x0025_0fd5;
@@ -246,6 +246,9 @@ pub fn execGrp5(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const sz = insn.op_size;
     switch (sub) {
         0, 1 => {
+            if (!insn.isReg() and insn.p_lock and c.smp) {
+                return alu.execLockIncDec(s, insn, next_rip, sz, sub == 1);
+            }
             const old_cf = s.r.rflags & c.CF;
             const v = try alu.readRm(s, insn, next_rip, sz);
             const res = if (sub == 0) alu.addWithCarry(s.r, v, 1, 0, sz) else alu.subWithBorrow(s.r, v, 1, 0, sz);
@@ -598,7 +601,24 @@ pub fn execGrp9(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             s.r.gpr[c.RDX] = hi;
             s.r.rflags &= ~c.ZF;
         }
+    } else if (c.smp and (va & 7) == 0 and (va & 0xfff) + 8 <= 4096) {
+        const ptr = try s.m.rmwPtr(u8, va);
+        const eax: u32 = @truncate(s.r.gpr[c.RAX]);
+        const edx: u32 = @truncate(s.r.gpr[c.RDX]);
+        const ebx: u32 = @truncate(s.r.gpr[c.RBX]);
+        const ecx: u32 = @truncate(s.r.gpr[c.RCX]);
+        const expected: u64 = (@as(u64, edx) << 32) | eax;
+        const desired: u64 = (@as(u64, ecx) << 32) | ebx;
+        if (@cmpxchgStrong(u64, @as(*allowzero volatile u64, @ptrCast(@alignCast(ptr))), expected, desired, .seq_cst, .seq_cst)) |actual| {
+            c.setGpr(s.r, c.RAX, 32, false, actual & 0xffff_ffff);
+            c.setGpr(s.r, c.RDX, 32, false, actual >> 32);
+            s.r.rflags &= ~c.ZF;
+        } else {
+            s.r.rflags |= c.ZF;
+        }
     } else {
+        lockPair();
+        defer unlockPair();
         const lo = try c.readMem(s, u32, va);
         const hi = try c.readMem(s, u32, va +% 4);
         const eax: u32 = @truncate(s.r.gpr[c.RAX]);
@@ -624,8 +644,9 @@ pub fn execSyscall(s: c.St, insn: d.Insn, next_rip: u64) c.Exit {
     return c.syscall(s, if (s.r.is_compat != 0) 3 else 0);
 }
 
-pub fn execSysenter(s: c.St, insn: d.Insn) c.Exit {
+pub fn execSysenter(s: c.St, insn: d.Insn, next_rip: u64) c.Exit {
     if (s.r.is_compat == 0) return c.ill(s, insn.rawWord());
+    s.r.rip = next_rip;
     return c.syscall(s, 2);
 }
 

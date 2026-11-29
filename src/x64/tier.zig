@@ -167,14 +167,27 @@ inline fn epochNow() u64 {
     return @as(*const volatile u64, &kwemu.x64_code_epoch.v).*;
 }
 
+inline fn markEpochNow() u64 {
+    if (!multi_cpu) return 0;
+    return @atomicLoad(u64, &kwemu.x64_mark_epoch.v, .acquire);
+}
+
 pub fn epochInit(cpu: *Cpu) void {
     if (!multi_cpu) return;
     cpu.priv.x64.seen_epoch = epochNow();
     cpu.priv.x64.epoch_ptr = @intFromPtr(&kwemu.x64_code_epoch.v);
+    cpu.priv.x64.seen_mark_epoch = markEpochNow();
+}
+
+noinline fn markCatchUp(cpu: *Cpu, m: u64) void {
+    cpu.priv.x64.seen_mark_epoch = m;
+    cpu.syncX64WriteTlb();
 }
 
 inline fn epochCheck(cpu: *Cpu) bool {
     if (!multi_cpu) return false;
+    const m = markEpochNow();
+    if (m != cpu.priv.x64.seen_mark_epoch) markCatchUp(cpu, m);
     const e = epochNow();
     if (e == cpu.priv.x64.seen_epoch) return false;
     epochCatchUp(cpu, e);

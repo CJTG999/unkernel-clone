@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("state.zig");
 const d = @import("decode.zig");
+const ctrl = @import("ctrl.zig");
 
 inline fn widthMask(size: u8) u64 {
     return switch (size) {
@@ -136,6 +137,147 @@ pub fn aluOp(r: *c.Regs, op: u3, dst: u64, src: u64, size: u8) struct { val: u64
     };
 }
 
+fn readVaSized(s: c.St, va: u64, size: u8) c.Error!u64 {
+    return switch (size) {
+        8 => try c.readMem(s, u8, va),
+        16 => try c.readMem(s, u16, va),
+        32 => try c.readMem(s, u32, va),
+        else => try c.readMem(s, u64, va),
+    };
+}
+
+fn writeVaSized(s: c.St, va: u64, size: u8, val: u64) c.Error!void {
+    switch (size) {
+        8 => try c.writeMem(s, u8, va, @truncate(val)),
+        16 => try c.writeMem(s, u16, va, @truncate(val)),
+        32 => try c.writeMem(s, u32, va, @truncate(val)),
+        else => try c.writeMem(s, u64, va, val),
+    }
+}
+
+fn atomicAlignedInPage(va: u64, size: u8) bool {
+    const bytes: u64 = size >> 3;
+    return (va & (bytes - 1)) == 0 and (va & 0xfff) + bytes <= 4096;
+}
+
+fn atomicRmwVa(s: c.St, va: u64, size: u8, comptime op: std.builtin.AtomicRmwOp, operand: u64) c.Error!u64 {
+    if (atomicAlignedInPage(va, size)) {
+        const ptr = try s.m.rmwPtr(u8, va);
+        return switch (size) {
+            8 => @atomicRmw(u8, @as(*allowzero volatile u8, ptr), op, @truncate(operand), .seq_cst),
+            16 => @atomicRmw(u16, @as(*allowzero volatile u16, @ptrCast(@alignCast(ptr))), op, @truncate(operand), .seq_cst),
+            32 => @atomicRmw(u32, @as(*allowzero volatile u32, @ptrCast(@alignCast(ptr))), op, @truncate(operand), .seq_cst),
+            else => @atomicRmw(u64, @as(*allowzero volatile u64, @ptrCast(@alignCast(ptr))), op, operand, .seq_cst),
+        };
+    }
+    ctrl.lockPair();
+    defer ctrl.unlockPair();
+    try s.m.probe(va, .write);
+    const old = try readVaSized(s, va, size);
+    const m = widthMask(size);
+    const new_val: u64 = switch (op) {
+        .Add => (old +% operand) & m,
+        .Sub => (old -% operand) & m,
+        .Or => (old | operand) & m,
+        .And => (old & operand) & m,
+        .Xor => (old ^ operand) & m,
+        else => unreachable,
+    };
+    try writeVaSized(s, va, size, new_val);
+    return old;
+}
+
+fn atomicCasStepVa(s: c.St, va: u64, size: u8, comptime step: fn (u64, u64) u64, arg: u64) c.Error!u64 {
+    if (atomicAlignedInPage(va, size)) {
+        const ptr = try s.m.rmwPtr(u8, va);
+        return switch (size) {
+            8 => blk: {
+                const p = @as(*allowzero volatile u8, ptr);
+                var cur = @atomicLoad(u8, p, .seq_cst);
+                while (@cmpxchgWeak(u8, p, cur, @truncate(step(cur, arg)), .seq_cst, .seq_cst)) |actual| cur = actual;
+                break :blk cur;
+            },
+            16 => blk: {
+                const p = @as(*allowzero volatile u16, @ptrCast(@alignCast(ptr)));
+                var cur = @atomicLoad(u16, p, .seq_cst);
+                while (@cmpxchgWeak(u16, p, cur, @truncate(step(cur, arg)), .seq_cst, .seq_cst)) |actual| cur = actual;
+                break :blk cur;
+            },
+            32 => blk: {
+                const p = @as(*allowzero volatile u32, @ptrCast(@alignCast(ptr)));
+                var cur = @atomicLoad(u32, p, .seq_cst);
+                while (@cmpxchgWeak(u32, p, cur, @truncate(step(cur, arg)), .seq_cst, .seq_cst)) |actual| cur = actual;
+                break :blk cur;
+            },
+            else => blk: {
+                const p = @as(*allowzero volatile u64, @ptrCast(@alignCast(ptr)));
+                var cur = @atomicLoad(u64, p, .seq_cst);
+                while (@cmpxchgWeak(u64, p, cur, step(cur, arg), .seq_cst, .seq_cst)) |actual| cur = actual;
+                break :blk cur;
+            },
+        };
+    }
+    ctrl.lockPair();
+    defer ctrl.unlockPair();
+    try s.m.probe(va, .write);
+    const old = try readVaSized(s, va, size);
+    try writeVaSized(s, va, size, step(old, arg) & widthMask(size));
+    return old;
+}
+
+fn stepAdc0(old: u64, src: u64) u64 {
+    return old +% src;
+}
+
+fn stepAdc1(old: u64, src: u64) u64 {
+    return old +% src +% 1;
+}
+
+fn stepSbb0(old: u64, src: u64) u64 {
+    return old -% src;
+}
+
+fn stepSbb1(old: u64, src: u64) u64 {
+    return old -% src -% 1;
+}
+
+fn stepNot(old: u64, _: u64) u64 {
+    return ~old;
+}
+
+fn stepNeg(old: u64, _: u64) u64 {
+    return 0 -% old;
+}
+
+fn execLockAlu(s: c.St, insn: d.Insn, next_rip: u64, size: u8, op_kind: u3, src: u64) c.Error!c.Exit {
+    const va = try d.effectiveAddress(s, insn, next_rip);
+    const cin: u1 = @intFromBool((s.r.rflags & c.CF) != 0);
+    const old = switch (op_kind) {
+        0 => try atomicRmwVa(s, va, size, .Add, src),
+        1 => try atomicRmwVa(s, va, size, .Or, src),
+        2 => if (cin == 0) try atomicCasStepVa(s, va, size, stepAdc0, src) else try atomicCasStepVa(s, va, size, stepAdc1, src),
+        3 => if (cin == 0) try atomicCasStepVa(s, va, size, stepSbb0, src) else try atomicCasStepVa(s, va, size, stepSbb1, src),
+        4 => try atomicRmwVa(s, va, size, .And, src),
+        5 => try atomicRmwVa(s, va, size, .Sub, src),
+        6 => try atomicRmwVa(s, va, size, .Xor, src),
+        7 => return c.ill(s, insn.rawWord()),
+    };
+    _ = aluOp(s.r, op_kind, old, src, size);
+    return .next;
+}
+
+pub fn execLockIncDec(s: c.St, insn: d.Insn, next_rip: u64, size: u8, is_dec: bool) c.Error!c.Exit {
+    const va = try d.effectiveAddress(s, insn, next_rip);
+    const old_cf = s.r.rflags & c.CF;
+    const old = if (is_dec)
+        try atomicRmwVa(s, va, size, .Sub, 1)
+    else
+        try atomicRmwVa(s, va, size, .Add, 1);
+    _ = if (is_dec) subWithBorrow(s.r, old, 1, 0, size) else addWithCarry(s.r, old, 1, 0, size);
+    s.r.rflags = (s.r.rflags & ~c.CF) | old_cf;
+    return .next;
+}
+
 pub fn execAlu(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const op_kind: u3 = @truncate((insn.op >> 3) & 7);
     const low: u3 = @truncate(insn.op & 7);
@@ -143,10 +285,11 @@ pub fn execAlu(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (low < 4) {
         const to_reg = (low & 2) != 0;
         if (insn.p_lock and !to_reg and !insn.isReg()) {
+            const src = c.getGpr(s.r, insn.regField(), size, insn.has_rex);
+            if (c.smp) return execLockAlu(s, insn, next_rip, size, op_kind, src);
             const va = try d.effectiveAddress(s, insn, next_rip);
             try s.m.probe(va, .write);
             const dst = try readRm(s, insn, next_rip, size);
-            const src = c.getGpr(s.r, insn.regField(), size, insn.has_rex);
             const res = aluOp(s.r, op_kind, dst, src, size);
             if (res.write) try writeRm(s, insn, next_rip, size, res.val);
             return .next;
@@ -174,6 +317,9 @@ pub fn execGrp1(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (insn.op == 0x82 and !insn.is_compat) return c.ill(s, insn.rawWord());
     const imm = if (insn.op == 0x83) sextVal(insn.imm, 8) else if (size == 8) insn.imm & 0xff else if (size == 16) insn.imm & 0xffff else sextVal(insn.imm, 32);
     const op_kind: u3 = @truncate((insn.modrm >> 3) & 7);
+    if (insn.p_lock and !insn.isReg() and c.smp) {
+        return execLockAlu(s, insn, next_rip, size, op_kind, imm);
+    }
     const dst = try readRm(s, insn, next_rip, size);
     const res = aluOp(s.r, op_kind, dst, imm, size);
     if (res.write) try writeRm(s, insn, next_rip, size, res.val);
@@ -592,6 +738,16 @@ pub fn execImul3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
 pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const size: u8 = if (insn.op == 0xf6) 8 else insn.op_size;
     const sub: u3 = @truncate((insn.modrm >> 3) & 7);
+    if (insn.p_lock and !insn.isReg() and c.smp and (sub == 2 or sub == 3)) {
+        const va = try d.effectiveAddress(s, insn, next_rip);
+        if (sub == 2) {
+            _ = try atomicCasStepVa(s, va, size, stepNot, 0);
+        } else {
+            const old = try atomicCasStepVa(s, va, size, stepNeg, 0);
+            _ = subWithBorrow(s.r, 0, old, 0, size);
+        }
+        return .next;
+    }
     const val = try readRm(s, insn, next_rip, size);
     switch (sub) {
         0, 1 => {
@@ -725,6 +881,9 @@ pub fn execGrp3(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
 pub fn execGrp4(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const sub: u3 = @truncate((insn.modrm >> 3) & 7);
     if (sub > 1) return c.ill(s, insn.rawWord());
+    if (insn.p_lock and !insn.isReg() and c.smp) {
+        return execLockIncDec(s, insn, next_rip, 8, sub == 1);
+    }
     const old_cf = s.r.rflags & c.CF;
     const v = try readRm(s, insn, next_rip, 8);
     const res = if (sub == 0) addWithCarry(s.r, v, 1, 0, 8) else subWithBorrow(s.r, v, 1, 0, 8);
@@ -766,6 +925,17 @@ pub fn execBitTest(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             mem_va = base_va +% @as(u64, @bitCast(word_off * size_bytes));
             mem_va = try c.checkAccessVa(s, mem_va);
             bit_in_word = @intCast(bit_rem);
+        }
+        if (insn.p_lock and kind != 4 and c.smp) {
+            const mask = @as(u64, 1) << bit_in_word;
+            const old = switch (kind) {
+                5 => try atomicRmwVa(s, mem_va, size, .Or, mask),
+                6 => try atomicRmwVa(s, mem_va, size, .And, ~mask),
+                7 => try atomicRmwVa(s, mem_va, size, .Xor, mask),
+                else => unreachable,
+            };
+            if ((old & mask) != 0) s.r.rflags |= c.CF else s.r.rflags &= ~c.CF;
+            return .next;
         }
         val = switch (size) {
             16 => try c.readMem(s, u16, mem_va),

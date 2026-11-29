@@ -53,6 +53,7 @@ pub const Priv = extern struct {
     isa: u64 = 0,
     seen_epoch: u64 = 0,
     epoch_ptr: u64 = 0,
+    seen_mark_epoch: u64 = 0,
     rng_s0: u64 = 0x9e37_79b9_7f4a_7c15,
     rng_s1: u64 = 0xbf58_476d_1ce4_e5b9,
     tsc_off: u64 = 0,

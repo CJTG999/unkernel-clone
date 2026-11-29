@@ -363,11 +363,6 @@ fn computeOpSize(insn: *const Insn) u8 {
                 if (insn.p_66) return 16;
                 return if (insn.is_compat) 32 else 64;
             },
-            0xff => {
-                if (insn.p_66) return 16;
-                if (!insn.is_compat) return 64;
-                return 32;
-            },
             else => {},
         }
     } else if (insn.map == .of) {
@@ -607,7 +602,7 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
             0x10...0x17, 0x28...0x2f, 0x50...0x76, 0x77, 0x78...0x7f, 0xc2, 0xc4...0xc6, 0xd0...0xfe => return sse_avx.execLegacy(s, insn, next_rip),
             0x1c...0x1f => return .next,
             0x31 => return ctrl.execRdtsc(s, false),
-            0x34 => return ctrl.execSysenter(s, insn),
+            0x34 => return ctrl.execSysenter(s, insn, next_rip),
             0x40...0x4f => return alu.execCmovcc(s, insn, next_rip),
             0x80...0x8f => return ctrl.execJcc(s, insn, next_rip),
             0x90...0x9f => return alu.execSetcc(s, insn, next_rip),
