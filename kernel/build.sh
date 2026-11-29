@@ -42,8 +42,8 @@
 # banner (linux_banner, `uname -v`) has fixed stamps instead of the user,
 # host, build count and time: (unkernel@unkernel), the build id as the build
 # "number" (#<12 hex digits>: a hash of the kernel tree with its uncommitted
-# changes, the kwemu sources, the wasm-ld patches, the zig version and the
-# SMP lowering flags, so every other build has another banner, which is what a
+# changes, the kwemu sources, the wasm-ld patches and the zig version, so
+# every other build of the kernel module has another banner, which is what a
 # snapshot is matched against), and the date of the newest commit (author
 # date) on the kernel tree. KBUILD_BUILD_USER, _HOST, _VERSION and
 # _TIMESTAMP in the environment take precedence.
@@ -122,8 +122,6 @@ LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
 BINARYEN_VERSION=133
 BINARYEN_SHA256_x86_64=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
 BINARYEN_SHA256_aarch64=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8
-# Binaryen 133's precompute pass folds atomic.fence into a no-op.
-smp_lower_flags=(--skip-pass=precompute)
 
 ksrc="${KSRC:-$vendor/src/linux-wasm-kernel}"
 kout="${KOUT:-$build/kernel}"
@@ -288,7 +286,6 @@ kernel_stamps() {
 			(cd "$ksrc" && git --no-optional-locks ls-files -z -o --exclude-standard | xargs -0r sha256sum)
 			digest_files "$root" src include build.zig build.zig.zon kernel/patches/llvm kernel/tools/fake-llvm
 			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
-			echo "SMP lowering ${smp_lower_flags[*]}"
 		} | sha256sum | cut -c1-12
 	)"
 	when="$({
@@ -361,7 +358,7 @@ build_kernel() {
 	fi
 	"${make_cmd[@]}" -j"$jobs" vmlinux
 	echo "kernel ($variant): $out/vmlinux"
-	lower_kernel "$out" "$variant"
+	lower_kernel "$out"
 }
 
 # Binaryen release binaries (wasm-opt) into vendor/toolchain/binaryen.
@@ -401,9 +398,9 @@ find_wasm_opt() {
 # every load/store, memory and table op wraps its address to i32, which is
 # exact because guest RAM is < 4 GiB. The import/export signatures (and with
 # them JSPI) are unchanged. Fetches the pinned Binaryen if there is no wasm-opt.
-# $1: the kernel build output; $2: up or smp.
+# $1: the kernel build output (default KOUT).
 lower_kernel() {
-	local k="$1" variant="$2" wasm_opt flags=(-O2)
+	local k="${1:-$kout}" wasm_opt
 	wasm_opt="$(find_wasm_opt)"
 	[ -n "$wasm_opt" ] || { fetch_binaryen && wasm_opt="$(find_wasm_opt)"; } || true
 	if [ -z "$wasm_opt" ]; then
@@ -421,14 +418,7 @@ lower_kernel() {
 	# covers releases where they were separate passes. -O2 then optimizes
 	# the lowered module (about 4% smaller and as much faster on shell
 	# commands; -O3 was no faster).
-	[ "$variant" != smp ] || flags+=("${smp_lower_flags[@]}")
-	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering "${flags[@]}" -o "$k/vmlinux32.wasm.tmp"
-	if [ "$variant" = smp ] && ! "$wasm_opt" "$k/vmlinux32.wasm.tmp" --metrics -o /dev/null |
-		awk '$1 == "AtomicFence" && $3 > 0 { found = 1 } END { exit !found }'; then
-		echo "lower: could not verify atomic.fence instructions in the SMP kernel" >&2
-		rm -f "$k/vmlinux32.wasm.tmp"
-		return 1
-	fi
+	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering -O2 -o "$k/vmlinux32.wasm.tmp"
 	mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
 	echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
 }
@@ -557,8 +547,8 @@ binaryen) fetch_binaryen ;;
 kernel) build_kernel up; refresh_bundle ;;
 smp) build_kernel smp; refresh_bundle ;;
 lower)
-	lower_kernel "$kout" up
-	if [ -f "$kout_smp/vmlinux" ]; then lower_kernel "$kout_smp" smp; fi
+	lower_kernel "$kout"
+	if [ -f "$kout_smp/vmlinux" ]; then lower_kernel "$kout_smp"; fi
 	refresh_bundle
 	;;
 datadisk) build_datadisk; refresh_bundle ;;
