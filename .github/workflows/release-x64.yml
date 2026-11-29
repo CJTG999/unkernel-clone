@@ -232,20 +232,29 @@ jobs:
       - name: Run abitest, abitest32, and kwtest (UP and SMP)
         run: |
           for cpus in 1 4; do
+            rc=0
             node js/cli.ts --timeout 300 --cpus "$cpus" --kernel vendor/build/bundle-x64/unkernel.wasm \
               --initrd vendor/build/initramfs-x64/base-test.cpio \
-              --append "console=hvc0 rdinit=/usr/bin/abitest" --exit 1 </dev/null | tee abitest.log
+              --append "console=hvc0 rdinit=/usr/bin/abitest" --exit 1 </dev/null > abitest.log 2>&1 || rc=$?
+            cat abitest.log
+            test "$rc" -eq 0 -o "$rc" -eq 253
             grep -q 'abitest x86_64: 0x00000000 failure(s)' abitest.log
             grep -q 'abitest32 i386: 0x00000000 failure(s)' abitest.log
+            grep -q 'exitcode=0x00000000' abitest.log
 
+            rc=0
             node js/cli.ts --timeout 300 --cpus "$cpus" --kernel vendor/build/bundle-x64/unkernel.wasm \
               --initrd vendor/build/initramfs-x64/base-test.cpio \
-              --append "console=hvc0 rdinit=/usr/bin/abitest32" --exit 1 </dev/null | tee abitest32.log
+              --append "console=hvc0 rdinit=/usr/bin/abitest32" --exit 1 </dev/null > abitest32.log 2>&1 || rc=$?
+            cat abitest32.log
+            test "$rc" -eq 0 -o "$rc" -eq 253
             grep -q 'abitest32 i386: 0x00000000 failure(s)' abitest32.log
+            grep -q 'exitcode=0x00000000' abitest32.log
 
             node js/cli.ts --timeout 600 --cpus "$cpus" --kernel vendor/build/bundle-x64/unkernel.wasm \
               --initrd vendor/build/initramfs-x64/base-test.cpio \
-              --append "console=hvc0 rdinit=/usr/bin/kwtest" --exit 1 </dev/null | tee kwtest.log
+              --append "console=hvc0 rdinit=/usr/bin/kwtest" --exit 1 </dev/null > kwtest.log 2>&1
+            cat kwtest.log
             grep -q 'kwtest: 0 failure(s)' kwtest.log
           done
 
