@@ -256,7 +256,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/traps.c                 |  258 +++++
  arch/wasm/kernel/vmlinux.lds.S           |   89 ++
  arch/wasm/kernel/wait.c                  |  268 +++++
- arch/wasm/kernel/wasi.c                  |  382 +++++++
+ arch/wasm/kernel/wasi.c                  |  402 ++++++++
  arch/wasm/lib/Makefile                   |    4 +
  arch/wasm/lib/delay.c                    |   20 +
  arch/wasm/lib/multi3.c                   |   25 +
@@ -269,7 +269,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10403 insertions(+)
+ 106 files changed, 10423 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -9766,7 +9766,7 @@ diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/wasi.c
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,402 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Host services through WASI preview 1: clocks, the console (fds 0-2), idle
@@ -9850,9 +9850,29 @@ new file mode 100644
 +	return READ_ONCE(wasi_time);
 +}
 +
++#ifdef CONFIG_SMP
++double wasm_monotonic_sample_ns(void) __unkernel_import(wasm_monotonic_sample_ns);
++
++/* Shared with the host's timer and snapshot reads. */
++s64 wasm_monotonic_ns ____cacheline_aligned;
++#endif
++
 +u64 notrace wasm_cpu_clock_get_monotonic(void)
 +{
++#ifdef CONFIG_SMP
++	s64 sample = __builtin_wasm_trunc_saturate_s_i64_f64(wasm_monotonic_sample_ns());
++	s64 latest = __atomic_load_n(&wasm_monotonic_ns, __ATOMIC_SEQ_CST);
++
++	/* A worker with a lagging clock must not move guest time backwards. */
++	while (sample > latest) {
++		if (__atomic_compare_exchange_n(&wasm_monotonic_ns, &latest, sample,
++						false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++			return sample;
++	}
++	return latest;
++#else
 +	return wasi_clock(WASI_CLOCK_MONOTONIC);
++#endif
 +}
 +
 +u64 wasm_clock_get_realtime(void)

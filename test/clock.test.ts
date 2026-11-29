@@ -29,6 +29,16 @@ test("a snapshot clock advance reaches all workers", () => {
 	assert.equal(readMonotonicNs(clock, -0.25, 3.25), 178_000_000);
 });
 
+test("host reads and advances the watermark restored in Wasm memory", () => {
+	const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+	const latest = new BigInt64Array(memory.buffer, 64, 1);
+	Atomics.store(latest, 0, 101_000_000n);
+	const clock = shareMonotonicClock(1000, 100, latest);
+	assert.equal(readMonotonicNs(clock, 0, 0.5), 101_000_000);
+	assert.equal(readMonotonicNs(clock, 0, 2), 102_000_000);
+	assert.equal(Atomics.load(latest, 0), 102_000_000n);
+});
+
 test("concurrent workers share one nondecreasing watermark", async () => {
 	const clock = shareMonotonicClock(1000, 0);
 	const barrier = new Int32Array(new SharedArrayBuffer(4));

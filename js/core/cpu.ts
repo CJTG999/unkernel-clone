@@ -18,7 +18,7 @@
 // this CPU: it ends the session.
 // Universal: no node: imports, no DOM.
 
-import { readMonotonicNs, type SharedMonotonicClock } from "./clock.ts";
+import { monotonicSampleNs, readMonotonicNs, type SharedMonotonicClock } from "./clock.ts";
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
 import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
@@ -265,6 +265,7 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 	});
 	const unkernel: Record<string, unknown> = {
+		wasm_monotonic_sample_ns: () => monotonicSampleNs(performance.now() + originDelta, clock.offset[0]!),
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs

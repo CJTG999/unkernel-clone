@@ -6,15 +6,19 @@ export interface SharedMonotonicClock {
 	readonly latest: BigInt64Array;
 }
 
-export function shareMonotonicClock(timeOrigin: number, offsetMs: number): SharedMonotonicClock {
-	const memory = new SharedArrayBuffer(16);
+export function shareMonotonicClock(timeOrigin: number, offsetMs: number, latest?: BigInt64Array): SharedMonotonicClock {
+	const memory = new SharedArrayBuffer(latest ? 8 : 16);
 	const offset = new Float64Array(memory, 0, 1);
 	offset[0] = offsetMs;
-	return { timeOrigin, offset, latest: new BigInt64Array(memory, 8, 1) };
+	return { timeOrigin, offset, latest: latest ?? new BigInt64Array(memory, 8, 1) };
+}
+
+export function monotonicSampleNs(nowMs: number, offsetMs: number): number {
+	return Math.round((nowMs + offsetMs) * 1e6);
 }
 
 export function readMonotonicNs(clock: SharedMonotonicClock, originDelta: number, now: number): number {
-	const sample = BigInt(Math.round((now + originDelta + clock.offset[0]!) * 1e6));
+	const sample = BigInt(monotonicSampleNs(now + originDelta, clock.offset[0]!));
 	// Worker origins can differ slightly. Publish a maximum so moving between
 	// CPUs cannot take the guest back in time.
 	let previous = Atomics.load(clock.latest, 0);

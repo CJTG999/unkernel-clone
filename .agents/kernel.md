@@ -250,7 +250,7 @@ instantiation fails; a standalone WASI runtime cannot run the kernel.
 
 **`wasi_snapshot_preview1`** (kernel `wasi.c`):
 
-- `clock_time_get` (monotonic for clocksource, sched_clock and timer;
+- `clock_time_get` (monotonic for UP clocksource, sched_clock and timer;
   realtime for the boot wall clock) and `random_get`.
 - `fd_write` (1 = console, 2 = panic text), `fd_read` (0 = console input),
   `poll_oneoff` (idle, and zero-timeout stdin checks; uvwasi answers those
@@ -269,7 +269,7 @@ instantiation fails; a standalone WASI runtime cannot run the kernel.
   the kernel image or the bounce buffer.
 
 **`unkernel`**: `wasm_switch_to`, `wasm_snapshot_point` (parking.md),
-`wasm_init_flag`, `wasm_cpu_count`, `wasm_cpu_start` (also from a
+`wasm_monotonic_sample_ns` (SMP clocksource, sched_clock and timer), `wasm_init_flag`, `wasm_cpu_count`, `wasm_cpu_start` (also from a
 restored snapshot's `__kw_resume()`, which the host answers with
 `kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
 `wasm_driver_console_size`, `wasm_dump_stacktrace`, the device imports (`wasm_driver_block_*`, `_net_*`, `_fb_*`, `_input_*`,
@@ -277,7 +277,10 @@ restored snapshot's `__kw_resume()`, which the host answers with
 `kw_host_jit_caps`/`compile`/`free` (host `js/core/jit.ts`). **`env`**
 holds only `memory`, fixed size, chosen by the host.
 
-The host writes kernel memory only for `wasm_host_irqs` (and with a
+The SMP kernel and host publish monotonic samples through the same
+`wasm_monotonic_ns` watermark, which is included in the snapshot memory.
+
+The host writes kernel memory for `wasm_monotonic_ns`, `wasm_host_irqs` (and with a
 profile the other CPUs' words, and `kw_prof`'s flags, period and ring
 tails), kwblk and kwnet data, kwinput events, kwvsock packets, kwshm
 requests, the pages of shmem files exported to it, and WASI results (and all of it for a restored

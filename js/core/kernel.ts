@@ -1056,6 +1056,7 @@ export class Kernel {
 			},
 			wasm_driver_console_size: (): number => k.consoleSize,
 			// SMP (CONFIG_SMP kernels import these).
+			wasm_monotonic_sample_ns: () => k.wasi.monotonicSampleNs(),
 			wasm_init_flag(): bigint {
 				const flag = k.exports?.__wasm_init_memory_flag;
 				return flag instanceof WebAssembly.Global ? BigInt(flag.value) : 0n;
@@ -1266,6 +1267,10 @@ export class Kernel {
 
 		this.retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as Kernel["retFromFork"];
 		if (restore) this.loadSnapshot(restore);
+		if (ex.wasm_monotonic_ns instanceof WebAssembly.Global) {
+			const latest = new BigInt64Array(this.memory.buffer, addr("wasm_monotonic_ns"), 1);
+			this.clock = shareMonotonicClock(performance.timeOrigin, this.wasi.monoOffset, latest);
+		}
 		// After a snapshot's memory: a saved kernel may have been sampling.
 		if (this.opts.profile) {
 			const p = new Profiler(this.opts.profile);
