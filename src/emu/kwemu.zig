@@ -19,10 +19,12 @@
 //! runs them, and implements the C ABI (src/a64/run.zig).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("../cpu/core.zig");
-const c = @import("kw_h"); // include/kw_emu.h via translate-c
+const c = @import("kw_h");
 
-pub const abi_version: u32 = 4;
+pub const is_x64 = @import("kwemu_options").is_x64;
+pub const abi_version: u32 = if (is_x64) 6 else 4;
 pub const cpu_size: usize = 9 << 20;
 
 pub const Event = extern struct {
@@ -134,8 +136,23 @@ const nmarks = 4096;
 const no_tgen = std.math.maxInt(u64);
 const mark_wild = std.math.maxInt(u64);
 
-const a64_state = @import("../a64/state.zig");
-const a64_tier = @import("../a64/tier.zig");
+const a64_state = if (!is_x64) @import("../a64/state.zig") else struct {
+    pub const Priv = extern struct {};
+};
+const x64_state = if (is_x64) @import("../x64/state.zig") else struct {
+    pub const Priv = extern struct {};
+};
+const a64_tier = if (!is_x64) @import("../a64/tier.zig") else struct {
+    pub fn axLost(_: *Cpu, _: *Block, _: bool) void {}
+    pub fn axReset(_: *Cpu) void {}
+    pub fn axTenReset(_: *Cpu) void {}
+    pub fn axTenEvict(_: *Cpu, _: *Block) void {}
+    pub fn axDecode(_: *Cpu, _: *Block, _: u64, _: u64) void {}
+};
+const x64_multi_cpu = is_x64 and (core.smp or builtin.is_test);
+var x64_code_pages: if (x64_multi_cpu) [4096]u64 else [0]u64 = @splat(0);
+pub var x64_code_epoch: if (x64_multi_cpu) extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } else extern struct {} = .{};
+pub var x64_mark_epoch: if (x64_multi_cpu) extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } else extern struct {} = .{};
 /// One slot of the op arena; the ISA views the arena as its own 16-byte
 /// op type (`opArena`).
 pub const Slot = extern struct { lo: u64, hi: u64 };
@@ -267,8 +284,8 @@ const Priv = extern struct {
     ops: [nops]Slot,
     /// JIT tier bookkeeping (-Dkwemu-jit); empty otherwise.
     jit: jc.State,
-    /// A64 (src/a64): exclusive-monitor extras, enabled features.
     a64: a64_state.Priv,
+    x64: x64_state.Priv,
 };
 
 inline fn hostLoad(comptime T: type, addr: u64) T {
@@ -288,7 +305,7 @@ inline fn chunkMask(off: u64, len: u64) u64 {
 /// code each pc shared its set with pc ^ 0x8000, and a third hot block in
 /// such a set made the three evict each other until the op arena reset).
 pub inline fn blockSet(pc: u64) usize {
-    return @intCast((((pc >> 1) ^ (pc >> 15)) & (nsets - 1)) * 2);
+    return @intCast((((pc >> 1) ^ (pc >> 15) ^ (if (is_x64) pc >> 63 else 0)) & (nsets - 1)) * 2);
 }
 
 pub const Cpu = extern struct {
@@ -467,7 +484,15 @@ pub const Cpu = extern struct {
         const add = host -% (vpn << page_shift);
         switch (access) {
             .read => self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = vpn, .add = add },
-            .write => self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add },
+            .write => {
+                const shared_marked = if (x64_multi_cpu) blk: {
+                    const pn = host >> page_shift;
+                    const idx: usize = @intCast((pn >> 6) & 4095);
+                    const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
+                    break :blk (@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0;
+                } else false;
+                self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = if (shared_marked or self.isMarked(host)) vpn | code_flag else vpn, .add = add };
+            },
             .exec => {
                 const x = self.priv.tlb_x[2 * i ..][0..2];
                 if (x[0].tag != invalid_tag) x[1] = x[0];
@@ -503,7 +528,8 @@ pub const Cpu = extern struct {
 
     /// Generation of the exec-TLB entry of pc's page (0 if it has none).
     pub fn execGenOf(self: *Cpu, pc: u64) u64 {
-        return self.execGen(pc);
+        const va = if (is_x64 and (pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
+        return self.execGen(va);
     }
 
     /// Host address of `va` for a write of `len` bytes that stays in the
@@ -533,6 +559,13 @@ pub const Cpu = extern struct {
 
     /// Record that `mask` chunks of `page` hold decoded code.
     fn markCode(self: *Cpu, page: u64, mask: u64) void {
+        if (x64_multi_cpu) {
+            const pn = page >> page_shift;
+            const idx: usize = @intCast((pn >> 6) & 4095);
+            const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
+            if ((@atomicRmw(u64, &x64_code_pages[idx], .Or, bit, .seq_cst) & bit) == 0)
+                _ = @atomicRmw(u64, &x64_mark_epoch.v, .Add, 1, .seq_cst);
+        }
         switch (self.markChunks(page, mask)) {
             .none => {},
             // Stores to this page must now take the slow path.
@@ -550,6 +583,20 @@ pub const Cpu = extern struct {
                         e.tag |= code_flag;
                 }
             },
+        }
+    }
+
+    pub fn syncX64WriteTlb(self: *Cpu) void {
+        if (!x64_multi_cpu) return;
+        for (&self.priv.tlb_w) |*e| {
+            if (e.tag != invalid_tag and e.tag & code_flag == 0) {
+                const host = (e.tag << page_shift) +% e.add;
+                const pn = host >> page_shift;
+                const idx: usize = @intCast((pn >> 6) & 4095);
+                const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
+                if ((@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0)
+                    e.tag |= code_flag;
+            }
         }
     }
 
@@ -594,24 +641,38 @@ pub const Cpu = extern struct {
     noinline fn codeStore(self: *Cpu, host: u64, len: u64) bool {
         const page = host & ~page_mask;
         const m = self.markSlot(page);
-        if (m.key != page | 1 and m.key != mark_wild) return false;
-        const bits = chunkMask(host & page_mask, len);
-        if (m.mask & bits != 0) {
-            m.mask &= ~bits;
-            for (&self.priv.tlb_x) |*e| {
-                if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
-                    e.gen = self.newGen();
+        var hit = false;
+        const local_marked = (m.key == page | 1 or m.key == mark_wild) and m.mask != 0;
+        if (local_marked) {
+            const bits = chunkMask(host & page_mask, len);
+            if (m.mask & bits != 0) {
+                m.mask &= ~bits;
+                for (&self.priv.tlb_x) |*e| {
+                    if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
+                        e.gen = self.newGen();
+                }
+                hit = true;
             }
-            self.priv.smc = 1;
         }
-        return m.mask != 0;
+        if (x64_multi_cpu) {
+            const pn = page >> page_shift;
+            const idx: usize = @intCast((pn >> 6) & 4095);
+            const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
+            if ((@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0) {
+                _ = @atomicRmw(u64, &x64_code_epoch.v, .Add, 1, .seq_cst);
+                hit = true;
+            }
+        }
+        if (hit) self.priv.smc = 1;
+        if (!local_marked and !x64_multi_cpu) return false;
+        return (local_marked and m.mask != 0) or x64_multi_cpu;
     }
 
     /// Drop every decoded block and all compiled code (kw_cpu_init,
     /// kw_set_isa, kw_host_reset, tests).
     pub fn resetCache(self: *Cpu) void {
         count(self, "resets", 1);
-        if (stats_on) for (&self.priv.blocks) |*b| a64_tier.axLost(self, b, true);
+        if (!is_x64 and stats_on) for (&self.priv.blocks) |*b| a64_tier.axLost(self, b, true);
         if (jc.enabled) jc.releaseAll(self);
         // Volatile stores: no memset import in the wasm object.
         const bs: [*]volatile Block = &self.priv.blocks;
@@ -640,7 +701,7 @@ pub const Cpu = extern struct {
     /// counting where it was instead of starting over.
     noinline fn resetNursery(self: *Cpu) void {
         count(self, "resets", 1);
-        if (stats_on) a64_tier.axReset(self);
+        if (!is_x64 and stats_on) a64_tier.axReset(self);
         // Code marks are rebuilt from the blocks whose ops stay: only
         // tenured blocks can still be valid.
         self.clearMarks();
@@ -667,7 +728,7 @@ pub const Cpu = extern struct {
     /// `resetNursery`); the numbering starts again. Their code marks stay
     /// until the next nursery reset (marks may cover more than decoded code).
     pub fn resetTenured(self: *Cpu) void {
-        if (stats_on) a64_tier.axTenReset(self);
+        if (!is_x64 and stats_on) a64_tier.axTenReset(self);
         if (jc.enabled) jc.releaseAll(self);
         const bs: [*]volatile Block = &self.priv.blocks;
         for (0..nblocks) |i| {
@@ -716,7 +777,7 @@ pub const Cpu = extern struct {
             if (r.block != no_block) {
                 const b = &self.priv.blocks[r.block];
                 if (b.op == self.priv.ten_tail + 1) {
-                    if (stats_on) a64_tier.axTenEvict(self, b);
+                    if (!is_x64 and stats_on) a64_tier.axTenEvict(self, b);
                     if (jc.enabled) jc.evict(self, b);
                     b.op = op_gone;
                     b.tgen = no_tgen;
@@ -811,6 +872,14 @@ pub const Cpu = extern struct {
         return hostLoad(u32, try self.execHost(va));
     }
 
+    pub inline fn fetchByte(self: *Cpu, va: u64) core.Error!u8 {
+        return hostLoad(u8, try self.execHost(va));
+    }
+
+    pub inline fn execHostOf(self: *Cpu, va: u64) core.Error!u64 {
+        return self.execHost(va);
+    }
+
     /// For an atomic load (a load-exclusive when CPUs share the memory):
     /// read permission, in-page.
     pub inline fn readPtr(self: *Cpu, comptime T: type, va: u64) core.Error!*allowzero align(1) T {
@@ -854,10 +923,8 @@ pub const Cpu = extern struct {
     /// The block at `pc`, decoded by `D` if no trusted copy is cached.
     pub inline fn lookupIn(self: *Cpu, comptime D: type, pc: u64) D.LookupError!*Block {
         const set = blockSet(pc);
-        // A generation is unique to one fill, so a block whose tgen equals
-        // either entry of pc's exec-TLB set was validated under that live
-        // fill of its own page.
-        const x = self.priv.tlb_x[2 * @as(usize, @intCast((pc >> page_shift) & (tlb_n - 1))) ..][0..2];
+        const va = if (is_x64 and (pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast((va >> page_shift) & (tlb_n - 1))) ..][0..2];
         const g0 = x[0].gen;
         const g1 = x[1].gen;
         const b0 = &self.priv.blocks[set];
@@ -870,8 +937,9 @@ pub const Cpu = extern struct {
     noinline fn lookupSlow(self: *Cpu, comptime D: type, set: usize, pc: u64) D.LookupError!*Block {
         count(self, "lookups_slow", 1);
         try D.check(pc);
-        const host = try self.execHost(pc);
-        const gen = self.execGen(pc);
+        const va = if (is_x64 and (pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
+        const host = try self.execHost(va);
+        const gen = self.execGen(va);
         for (self.priv.blocks[set..][0..2]) |*b| {
             if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
                 b.tgen = gen;
@@ -894,8 +962,8 @@ pub const Cpu = extern struct {
         // ops, or with new contents): it goes on counting towards the
         // compile threshold.
         const heat: u32 = if (jc.enabled and b.pc == pc and b.host == host and b.jx.st < jc.compiled) b.jx.st else jc.never;
-        if (stats_on) a64_tier.axDecode(self, b, pc, host);
-        if (stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
+        if (!is_x64 and stats_on) a64_tier.axDecode(self, b, pc, host);
+        if (!is_x64 and stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
         if (jc.enabled) jc.drop(self, b); // its code belongs to the old contents
         D.decode(self, b, pc, host);
         b.tgen = gen;
@@ -910,7 +978,6 @@ pub const Cpu = extern struct {
         comptime std.debug.assert(@sizeOf(T) == @sizeOf(Slot) and @alignOf(T) <= @alignOf(Slot));
         return @ptrCast(&self.priv.ops);
     }
-
 };
 
 comptime {

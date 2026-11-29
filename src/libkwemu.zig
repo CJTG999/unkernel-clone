@@ -4,10 +4,11 @@
 //! The contract is include/kw_emu.h (A64); the C ABI is exported from
 //! a64/run.zig, on top of the MMU in emu/kwemu.zig.
 
-const a64 = @import("a64/run.zig");
+const is_x64 = @import("kwemu_options").is_x64;
+const isa = if (is_x64) @import("x64/run.zig") else @import("a64/run.zig");
 
 comptime {
-    a64.exportAbi();
+    isa.exportAbi();
 }
 
 /// Safety checks are compiled out in release builds; anything that still

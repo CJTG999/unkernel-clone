@@ -1631,10 +1631,14 @@ pub fn Jit(comptime I: type) type {
 
             // epilogue: write back, pc, return (jl << 8) | code
             I.epilogue(&e, use);
-            e.get(l_x);
-            e.addr();
-            e.get(I.l_npc);
-            e.mem(W.i64_store, 3, 32 * 8);
+            if (@hasDecl(I, "storePc")) {
+                I.storePc(&e);
+            } else {
+                e.get(l_x);
+                e.addr();
+                e.get(I.l_npc);
+                e.mem(W.i64_store, 3, 32 * 8);
+            }
             if (rg != null) regionExit(&e);
             e.get(l_jl);
             e.k64(8);
@@ -1709,9 +1713,10 @@ pub fn Jit(comptime I: type) type {
         /// that does not fit the buffer drops cold members first.
         fn pageWarm(cpu: *Cpu, b: *const Block, rg: *Region, limit: usize) void {
             const min = cpu.priv.jit.threshold >> warm_shift;
+            const step: u64 = if (@hasDecl(I, "page_step")) I.page_step else 4;
             const base = b.pc & ~@as(u64, 0xfff);
             var pc = base;
-            while (pc < base + 4096 and rg.n < limit) : (pc += 4) {
+            while (pc < base + 4096 and rg.n < limit) : (pc += step) {
                 const i = candidate(cpu, b, pc) orelse continue;
                 if (heatOf(cpu, &cpu.priv.blocks[i]) >= min) addMember(rg, i);
             }
@@ -1765,6 +1770,7 @@ pub fn Jit(comptime I: type) type {
             e.uleb(2 * rg.n - 1);
             for (0..rg.n) |m| {
                 e.close();
+                I.beginMember(e, &.{});
                 checkedEntry(e, rg, m);
                 e.close();
                 emitMember(e, cpu, rg, m);
