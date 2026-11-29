@@ -12,7 +12,8 @@ reported separately.
 ## Specification and target
 
 The target remains the complete x86-64-v3 feature level, i386 user mode, and
-every additional feature in `src/x64/state.zig` and `include/kw_emu_x64.h`.
+every additional feature in `src/x64/state.zig` and `include/kw_emu.h`
+(`KW_X64_ISA_*`).
 No feature bits are removed. The JIT, SIMD optimization, and existing
 softfloat precision remain enabled. There is no external emulator backend.
 
@@ -76,7 +77,7 @@ Primary references:
 
 ## Reproducible coverage
 
-`zig build test -Dkwemu-arch=x64` builds the same guest sources for x86-64
+`zig build test-x64` builds the same guest sources for x86-64
 and i386. Each ELF runs directly on physical x86 hardware to establish its
 reference output, then runs through seven paths:
 
@@ -138,16 +139,20 @@ feature gating and the reported VTESTPS encoding.
 2026-11-29: `ssh desktop`, Intel Core Ultra 7 270K Plus, 24 CPUs, Zig 0.16.0,
 Node 24.21.0, Binaryen 133. Compilation/builds use that machine; source and
 results are transferred with `scp`. The source checkout is isolated from
-the existing desktop checkout.
+the existing desktop checkout. The results below were taken on the
+separate x86-only build of that time (`-Dkwemu-arch=x64`, `KW_ARCH=x64`,
+with i386 tasks); the same checks on the kernel that runs both ISAs
+(i386 not yet in it) are now:
 
 ```sh
-zig build test -j24 -Dkwemu-arch=x64
-zig build test -j24 -Dkwemu-arch=x64 -Dkwemu-atomics=true
+zig build test-x64 -j24
+zig build test-x64 -j24 -Dkwemu-atomics=true
 zig build test -j24
 zig build test -j24 -Dkwemu-atomics=true
-KW_ARCH=x64 JOBS=24 kernel/build.sh kernel
-KW_ARCH=x64 JOBS=24 kernel/build.sh smp
-KW_ARCH=x64 JOBS=24 kernel/build.sh base
+JOBS=24 kernel/build.sh kernel
+JOBS=24 kernel/build.sh smp
+JOBS=24 kernel/build.sh base
+zig build install-x64
 node test/x64-kernel-audit.mjs
 ```
 

@@ -123,21 +123,12 @@ BINARYEN_VERSION=133
 BINARYEN_SHA256_x86_64=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
 BINARYEN_SHA256_aarch64=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8
 
-export KW_ARCH="${KW_ARCH:-a64}"
-kw_arch="$KW_ARCH"
 ksrc="${KSRC:-$vendor/src/linux-wasm-kernel}"
-if [ "$kw_arch" = x64 ]; then
-	kout="${KOUT:-$build/kernel-x64}"
-	base_out="$(realpath -m "${KW_BASE_OUT:-$build/initramfs-x64}")"
-	distro_out="$(realpath -m "${KW_DISTRO_OUT:-$build/distro-x64}")"
-	kout_smp="${KOUT_SMP:-$build/kernel-x64-smp}"
-else
-	kout="${KOUT:-$build/kernel}"
-	# The base initramfs and its bundle (guest/lib/env.sh), the distro images.
-	base_out="$(realpath -m "${KW_BASE_OUT:-$build/initramfs}")"
-	distro_out="$(realpath -m "${KW_DISTRO_OUT:-$build/distro}")"
-	kout_smp="${KOUT_SMP:-$build/kernel-smp}"
-fi
+kout="${KOUT:-$build/kernel}"
+# The base initramfs and its bundle (guest/lib/env.sh), the distro images.
+base_out="$(realpath -m "${KW_BASE_OUT:-$build/initramfs}")"
+distro_out="$(realpath -m "${KW_DISTRO_OUT:-$build/distro}")"
+kout_smp="${KOUT_SMP:-$build/kernel-smp}"
 toolchain="$vendor/toolchain/bin"
 
 need_clang() {
@@ -208,31 +199,6 @@ prepare_kernel_tree() {
 		git_am "$ksrc" $(sed "s|^|$root/kernel/patches/linux/|" "$root/kernel/patches/linux/series")
 		git -C "$ksrc" checkout -q -b kw-arm64-user
 	fi
-	if [ "$kw_arch" = x64 ]; then
-		if ! git -C "$ksrc" rev-parse -q --verify kw-x64-user >/dev/null; then
-			git -C "$ksrc" checkout -q -b kw-x64-user kw-arm64-user
-			if compgen -G "$root/kernel/patches/linux-x64/*.patch" >/dev/null; then
-				git_am "$ksrc" "$root"/kernel/patches/linux-x64/*.patch
-			fi
-		else
-			git -C "$ksrc" checkout -q kw-x64-user
-		fi
-		local npatch ncommit npatch_base npatch_x64
-		npatch_base=$(compgen -G "$root/kernel/patches/linux/*.patch" | wc -l || true)
-		npatch_x64=$(compgen -G "$root/kernel/patches/linux-x64/*.patch" | wc -l || true)
-		npatch=$((npatch_base + npatch_x64))
-		ncommit=$(git -C "$ksrc" rev-list --count "$LINUX_BASE..HEAD" 2>/dev/null || echo "?")
-		if [ "$npatch" != "$ncommit" ]; then
-			echo "warning: $ksrc has $ncommit commits on $LINUX_BASE, patches have $npatch;" >&2
-		fi
-		if ! cmp -s "$root/include/kw_emu_x64.h" "$ksrc/arch/wasm/include/asm/kw_emu.h"; then
-			echo "warning: include/kw_emu_x64.h differs from the kernel tree's arch/wasm/include/asm/kw_emu.h; copying it" >&2
-			cp "$root/include/kw_emu_x64.h" "$ksrc/arch/wasm/include/asm/kw_emu.h"
-		fi
-		return 0
-	else
-		git -C "$ksrc" checkout -q kw-arm64-user
-	fi
 	# An existing branch is never re-applied: say so when what is checked
 	# out (kw-arm64-user, or the branch of a KSRC worktree) no longer
 	# matches the series (an older series, or commits not yet exported).
@@ -265,25 +231,13 @@ kwemu_jit_flag() {
 # its own prefix, as a stats library is, so zig-out keeps the normal one.
 kwemu_obj() {
 	local prefix="$root/zig-out" flags=() k="${KWEMU:-}"
-	if [ "$kw_arch" = x64 ]; then
-		prefix="$build/kwemu-x64"
-		flags+=(-Dkwemu-arch=x64)
-	fi
 	if [ "$1" = smp ]; then
-		if [ "$kw_arch" = x64 ]; then
-			prefix="$build/kwemu-x64-smp"
-		else
-			prefix="$build/kwemu-smp"
-		fi
-		flags+=(-Dkwemu-atomics=true)
+		prefix="$build/kwemu-smp"
+		flags=(-Dkwemu-atomics=true)
 		k="${KWEMU_SMP:-}"
 	elif [ "${KWEMU_STATS:-0}" = 1 ]; then
-		if [ "$kw_arch" = x64 ]; then
-			prefix="$build/kwemu-x64-stats"
-		else
-			prefix="$build/kwemu-stats"
-		fi
-		flags+=(-Dkwemu-stats=true)
+		prefix="$build/kwemu-stats"
+		flags=(-Dkwemu-stats=true)
 	fi
 	if [ "$k" = none ]; then
 		echo ""
@@ -495,10 +449,6 @@ smp_bundle_args() {
 # stats bundle, gets no SMP patch and no web/kernel/ copy).
 bundle_base() {
 	local name="${1:-unkernel.wasm}" out="$build/bundle" cpio="$base_out/base.cpio" web=1
-	if [ "$kw_arch" = x64 ]; then
-		out="$build/bundle-x64"
-		web=
-	fi
 	if [ -n "${KW_BASE_OUT:-}" ]; then
 		out="$base_out" web=
 	fi
@@ -606,11 +556,7 @@ base) "$root/guest/build.sh" base; bundle_base; refresh_index ;;
 distro) shift; "$root/guest/build.sh" distro "$@" ;;   # <name>.{erofs,ext4,id}, distros.json
 stats)
 	KWEMU_STATS=1
-	if [ "$kw_arch" = x64 ]; then
-		kout="${KOUT:-$build/kernel-x64-stats}"
-	else
-		kout="${KOUT:-$build/kernel-stats}"
-	fi
+	kout="${KOUT:-$build/kernel-stats}"
 	build_kernel up
 	bundle_base unkernel-stats.wasm
 	;;

@@ -24,13 +24,8 @@ va_headers "$work/inc"
 case "$mode" in
 guest)
 	[ -n "$zig" ] || { echo "va: no zig on PATH" >&2; exit 1; }
-	if [ "${KW_ARCH:-a64}" = x64 ]; then
-		out="$build/va-x64"
-		cc=("$zig" cc -target x86_64-linux-gnu.2.36 -mcpu=x86_64_v3 "-ffile-prefix-map=$root/=")
-	else
-		out="$build/va"
-		cc=("$zig" cc -target aarch64-linux-gnu.2.36 -mcpu=generic "-ffile-prefix-map=$root/=")
-	fi
+	out="$build/va"
+	cc=("$zig" cc -target aarch64-linux-gnu.2.36 -mcpu=generic "-ffile-prefix-map=$root/=")
 	strip=(-s)
 	;;
 native)

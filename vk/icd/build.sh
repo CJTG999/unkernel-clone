@@ -34,13 +34,8 @@ trap 'rm -rf "$work"' EXIT
 vk_headers "$work/inc"
 case "$mode" in
 guest)
-	if [ "${KW_ARCH:-a64}" = x64 ]; then
-		out="$build/vk-x64"
-		cc=("$zig" cc -target x86_64-linux-gnu.2.36 -mcpu=x86_64_v3 "-ffile-prefix-map=$root/=")
-	else
-		out="$build/vk"
-		cc=("$zig" cc -target aarch64-linux-gnu.2.36 -mcpu=generic "-ffile-prefix-map=$root/=")
-	fi
+	out="$build/vk"
+	cc=("$zig" cc -target aarch64-linux-gnu.2.36 -mcpu=generic "-ffile-prefix-map=$root/=")
 	libpath=/usr/lib/kw/libvulkan_kw.so
 	;;
 native)

@@ -1,5 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Jeremy Su
 #include <stdint.h>
 #include <stddef.h>
+
+/* This program's own path (it re-executes itself): /usr/bin/abitest-x86_64
+ * beside the arm64 abitest in a dual kernel's base-test.cpio. */
+#ifndef ABITEST_SELF
+#define ABITEST_SELF "/usr/bin/abitest-x86_64"
+#endif
 
 #define SYS_read 0
 #define SYS_write 1
@@ -643,7 +651,7 @@ __attribute__((used)) void abitest_main(uint64_t *sp, uint64_t init_flags, uint6
 	long ep_clean = sc0(SYS_fork);
 	int clean_rc = -1;
 	if (ep_clean == 0) {
-		const char *argv_c[3] = { "/usr/bin/abitest", "--check-clean-regs", NULL };
+		const char *argv_c[3] = { ABITEST_SELF, "--check-clean-regs", NULL };
 		const char *envp_c[2] = { "PATH=/usr/bin", NULL };
 		__asm__ volatile(
 			"movq $0x1111111111111111, %%rbx\n\t"
@@ -654,7 +662,7 @@ __attribute__((used)) void abitest_main(uint64_t *sp, uint64_t init_flags, uint6
 			"movq $0x6666666666666666, %%r15\n\t"
 			"syscall\n\t"
 			:
-			: "a"(SYS_execve), "D"("/usr/bin/abitest"), "S"(argv_c), "d"(envp_c)
+			: "a"(SYS_execve), "D"(ABITEST_SELF), "S"(argv_c), "d"(envp_c)
 			: "rcx", "r11", "rbx", "r12", "r13", "r14", "r15", "memory"
 		);
 		sc1(SYS_exit_group, 127);
@@ -664,8 +672,12 @@ __attribute__((used)) void abitest_main(uint64_t *sp, uint64_t init_flags, uint6
 		clean_rc = (cstat >> 8) & 0xff;
 	check(clean_rc == 0, "dirty execve clears registers");
 
-	int rc32 = run_child_self("/usr/bin/abitest32", "--from64");
-	check(rc32 == 0, "64-bit -> 32-bit cross-mode execve (/usr/bin/abitest32)");
+	/* Only where there is an i386 build (and ABI) to run. */
+	struct x64_stat st32;
+	if (sc2(SYS_newstat, (long)"/usr/bin/abitest32", (long)&st32) == 0) {
+		int rc32 = run_child_self("/usr/bin/abitest32", "--from64");
+		check(rc32 == 0, "64-bit -> 32-bit cross-mode execve (/usr/bin/abitest32)");
+	}
 
 	writes("abitest x86_64: ");
 	write_hex((uint64_t)failures);

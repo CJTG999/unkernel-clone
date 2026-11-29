@@ -136,6 +136,21 @@ build command. Boot it like kwtest with `rdinit=/usr/bin/abitest`
 (`abitest: 0 failure(s)`, exit 0). The release workflow runs it on 1 and 2
 CPUs.
 
+## x86-64 builds (`kwtest-x86_64`, `abitest-x86_64`)
+
+For the kernel's x86-64 tasks (kernel.md, x86-64 user ABI) base-test.cpio
+also has kwtest built for x86-64 (`kwtest.c` has x86 variants of its
+arch checks: CPUID and XCR0, x87 and MXCSR, the signal frame's YMM state,
+x86's regsets and core notes) and `guest/src/test/abitest_x64.c`, a
+freestanding x86-64 ABI test (stat and epoll_event layouts, uname, auxv
+and the vDSO, arch_prctl and %fs, MAP_32BIT, the vsyscall page, signal
+frames with and without SA_RESTORER, restarts, clone with CLONE_SETTLS,
+traps, the registers exec leaves). Boot them with
+`rdinit=/usr/bin/kwtest-x86_64` (`kwtest: 0 failure(s)`, exit 0) and
+`rdinit=/usr/bin/abitest-x86_64` (`abitest x86_64: 0x0000000000000000
+failure(s)`; it exits as PID 1, so the kernel panics with exit code 0 and
+the CLI returns 253).
+
 ## Others
 
 - kwbench (`rdinit=/usr/bin/kwbench`, `--stats` for the JIT counters):
