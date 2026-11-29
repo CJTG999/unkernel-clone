@@ -49,5 +49,39 @@ int main(void) {
                      : : "r"(xbuf), "m"(test_y), "m"(rest_y) : "rax", "rdx", "ymm3", "memory");
     printf("xsave_ymm3=%016llx:%016llx:%016llx:%016llx\n",
            (unsigned long long)rest_y[0], (unsigned long long)rest_y[1], (unsigned long long)rest_y[2], (unsigned long long)rest_y[3]);
+
+    int16_t __attribute__((aligned(32))) vpw_a[16] = { -10, 0, 127, 255, 256, -300, 1, 2, 300, -1, 42, 128, 99, -50, 255, 500 };
+    int16_t __attribute__((aligned(32))) vpw_b[16] = { 10, 20, 300, -5, 127, 128, -129, 0, 254, 255, 256, -32768, 32767, 7, 8, 9 };
+    uint64_t __attribute__((aligned(32))) vpk_out[4] = { 0 };
+    __asm__ volatile("vmovdqa %1, %%ymm0; vmovdqa %2, %%ymm1; vpackuswb %%ymm1, %%ymm0, %%ymm2; vmovdqa %%ymm2, %0; vzeroupper"
+                     : "=m"(vpk_out) : "m"(vpw_a), "m"(vpw_b) : "ymm0", "ymm1", "ymm2");
+    printf("vpackuswb=%016llx:%016llx:%016llx:%016llx\n",
+           (unsigned long long)vpk_out[0], (unsigned long long)vpk_out[1], (unsigned long long)vpk_out[2], (unsigned long long)vpk_out[3]);
+
+    __asm__ volatile("vmovdqa %1, %%ymm0; vmovdqa %2, %%ymm1; vpacksswb %%ymm1, %%ymm0, %%ymm2; vmovdqa %%ymm2, %0; vzeroupper"
+                     : "=m"(vpk_out) : "m"(vpw_a), "m"(vpw_b) : "ymm0", "ymm1", "ymm2");
+    printf("vpacksswb=%016llx:%016llx:%016llx:%016llx\n",
+           (unsigned long long)vpk_out[0], (unsigned long long)vpk_out[1], (unsigned long long)vpk_out[2], (unsigned long long)vpk_out[3]);
+
+    int32_t __attribute__((aligned(32))) vpd_a[8] = { -40000, -32768, 0, 40000, 10, -20, 32767, 80000 };
+    int32_t __attribute__((aligned(32))) vpd_b[8] = { 5, 65536, -1, 100000, -70000, 123, 456, 70000 };
+    __asm__ volatile("vmovdqa %1, %%ymm0; vmovdqa %2, %%ymm1; vpackssdw %%ymm1, %%ymm0, %%ymm2; vmovdqa %%ymm2, %0; vzeroupper"
+                     : "=m"(vpk_out) : "m"(vpd_a), "m"(vpd_b) : "ymm0", "ymm1", "ymm2");
+    printf("vpackssdw=%016llx:%016llx:%016llx:%016llx\n",
+           (unsigned long long)vpk_out[0], (unsigned long long)vpk_out[1], (unsigned long long)vpk_out[2], (unsigned long long)vpk_out[3]);
+
+    __asm__ volatile("vmovdqa %1, %%ymm0; vmovdqa %2, %%ymm1; vpackusdw %%ymm1, %%ymm0, %%ymm2; vmovdqa %%ymm2, %0; vzeroupper"
+                     : "=m"(vpk_out) : "m"(vpd_a), "m"(vpd_b) : "ymm0", "ymm1", "ymm2");
+    printf("vpackusdw=%016llx:%016llx:%016llx:%016llx\n",
+           (unsigned long long)vpk_out[0], (unsigned long long)vpk_out[1], (unsigned long long)vpk_out[2], (unsigned long long)vpk_out[3]);
+
+    uint8_t br_buf[19] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    uint64_t __attribute__((aligned(32))) br_i[4] = { 0 };
+    uint64_t __attribute__((aligned(32))) br_f[4] = { 0 };
+    __asm__ volatile("vbroadcasti128 3(%2), %%ymm0; vmovdqu %%ymm0, %0; vbroadcastf128 3(%2), %%ymm1; vmovdqu %%ymm1, %1; vzeroupper"
+                     : "=m"(br_i), "=m"(br_f) : "r"(br_buf) : "ymm0", "ymm1");
+    printf("vbroadcast128=%016llx:%016llx:%016llx:%016llx|%016llx:%016llx:%016llx:%016llx\n",
+           (unsigned long long)br_i[0], (unsigned long long)br_i[1], (unsigned long long)br_i[2], (unsigned long long)br_i[3],
+           (unsigned long long)br_f[0], (unsigned long long)br_f[1], (unsigned long long)br_f[2], (unsigned long long)br_f[3]);
     return 0;
 }

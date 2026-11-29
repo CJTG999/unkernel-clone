@@ -248,17 +248,15 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
             return out;
         },
         0x63 => {
-            const nw = nbytes / 2;
-            const half = nw / 2;
-            for (0..half) |i| {
-                const src_l = if (i < 4) i else i + 4;
-                const dst_l = if (i < 4) i else i + 8;
-                const va: i16 = @bitCast(getLane16(a, src_l));
-                const vb: i16 = @bitCast(getLane16(b, src_l));
-                const ca: u8 = @intCast(@as(i16, std.math.clamp(va, -128, 127)) & 0xff);
-                const cb: u8 = @intCast(@as(i16, std.math.clamp(vb, -128, 127)) & 0xff);
-                setLane8(&out, dst_l, ca);
-                setLane8(&out, dst_l + half, cb);
+            for (0..nbytes / 16) |l128| {
+                for (0..8) |i| {
+                    const va: i16 = @bitCast(getLane16(a, l128 * 8 + i));
+                    const vb: i16 = @bitCast(getLane16(b, l128 * 8 + i));
+                    const ca: u8 = @intCast(@as(i16, std.math.clamp(va, -128, 127)) & 0xff);
+                    const cb: u8 = @intCast(@as(i16, std.math.clamp(vb, -128, 127)) & 0xff);
+                    setLane8(&out, l128 * 16 + i, ca);
+                    setLane8(&out, l128 * 16 + 8 + i, cb);
+                }
             }
             return out;
         },
@@ -287,17 +285,15 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
             return out;
         },
         0x67 => {
-            const nw = nbytes / 2;
-            const half = nw / 2;
-            for (0..half) |i| {
-                const src_l = if (i < 4) i else i + 4;
-                const dst_l = if (i < 4) i else i + 8;
-                const va: i16 = @bitCast(getLane16(a, src_l));
-                const vb: i16 = @bitCast(getLane16(b, src_l));
-                const ca: u8 = @intCast(std.math.clamp(va, 0, 255));
-                const cb: u8 = @intCast(std.math.clamp(vb, 0, 255));
-                setLane8(&out, dst_l, ca);
-                setLane8(&out, dst_l + half, cb);
+            for (0..nbytes / 16) |l128| {
+                for (0..8) |i| {
+                    const va: i16 = @bitCast(getLane16(a, l128 * 8 + i));
+                    const vb: i16 = @bitCast(getLane16(b, l128 * 8 + i));
+                    const ca: u8 = @intCast(std.math.clamp(va, 0, 255));
+                    const cb: u8 = @intCast(std.math.clamp(vb, 0, 255));
+                    setLane8(&out, l128 * 16 + i, ca);
+                    setLane8(&out, l128 * 16 + 8 + i, cb);
+                }
             }
             return out;
         },
@@ -332,17 +328,15 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
             return out;
         },
         0x6b => {
-            const nd = nbytes / 4;
-            const half = nd / 2;
-            for (0..half) |i| {
-                const src_l = if (i < 2) i else i + 2;
-                const dst_l = if (i < 2) i else i + 4;
-                const va: i32 = @bitCast(getLane32(a, src_l));
-                const vb: i32 = @bitCast(getLane32(b, src_l));
-                const ca: u16 = @intCast(@as(i32, std.math.clamp(va, -32768, 32767)) & 0xffff);
-                const cb: u16 = @intCast(@as(i32, std.math.clamp(vb, -32768, 32767)) & 0xffff);
-                setLane16(&out, dst_l, ca);
-                setLane16(&out, dst_l + half, cb);
+            for (0..nbytes / 16) |l128| {
+                for (0..4) |i| {
+                    const va: i32 = @bitCast(getLane32(a, l128 * 4 + i));
+                    const vb: i32 = @bitCast(getLane32(b, l128 * 4 + i));
+                    const ca: u16 = @intCast(@as(i32, std.math.clamp(va, -32768, 32767)) & 0xffff);
+                    const cb: u16 = @intCast(@as(i32, std.math.clamp(vb, -32768, 32767)) & 0xffff);
+                    setLane16(&out, l128 * 8 + i, ca);
+                    setLane16(&out, l128 * 8 + 4 + i, cb);
+                }
             }
             return out;
         },
@@ -1226,34 +1220,32 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             0x71, 0x72, 0x73 => {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
                 const src = try readVecRm(s, insn, next_rip, is_256);
-                const sh_imm: u6 = @truncate(insn.imm);
+                const sh_imm: u8 = @truncate(insn.imm);
                 const target = if (is_vex) vvvv else insn.rmField();
                 var out: [4]u64 = .{ 0, 0, 0, 0 };
                 if (insn.op == 0x71 and (sub == 2 or sub == 4 or sub == 6)) {
-                    const sh: u4 = @truncate(@min(sh_imm, 16));
                     for (0..nbytes / 2) |i| {
                         const x = getLane16(src, i);
                         const rv: u16 = switch (sub) {
-                            2 => if (sh_imm >= 16) 0 else x >> sh,
-                            4 => if (sh_imm >= 16) (@as(u16, @bitCast(@as(i16, @bitCast(x)) >> 15))) else @bitCast(@as(i16, @bitCast(x)) >> sh),
-                            else => if (sh_imm >= 16) 0 else x << sh,
+                            2 => if (sh_imm >= 16) 0 else x >> @as(u4, @intCast(sh_imm)),
+                            4 => if (sh_imm >= 16) (@as(u16, @bitCast(@as(i16, @bitCast(x)) >> 15))) else @bitCast(@as(i16, @bitCast(x)) >> @as(u4, @intCast(sh_imm))),
+                            else => if (sh_imm >= 16) 0 else x << @as(u4, @intCast(sh_imm)),
                         };
                         setLane16(&out, i, rv);
                     }
                 } else if (insn.op == 0x72 and (sub == 2 or sub == 4 or sub == 6)) {
-                    const sh: u5 = @truncate(@min(sh_imm, 32));
                     for (0..nlanes32) |i| {
                         const x = getLane32(src, i);
                         const rv: u32 = switch (sub) {
-                            2 => if (sh_imm >= 32) 0 else x >> sh,
-                            4 => if (sh_imm >= 32) (@as(u32, @bitCast(@as(i32, @bitCast(x)) >> 31))) else @bitCast(@as(i32, @bitCast(x)) >> sh),
-                            else => if (sh_imm >= 32) 0 else x << sh,
+                            2 => if (sh_imm >= 32) 0 else x >> @as(u5, @intCast(sh_imm)),
+                            4 => if (sh_imm >= 32) (@as(u32, @bitCast(@as(i32, @bitCast(x)) >> 31))) else @bitCast(@as(i32, @bitCast(x)) >> @as(u5, @intCast(sh_imm))),
+                            else => if (sh_imm >= 32) 0 else x << @as(u5, @intCast(sh_imm)),
                         };
                         setLane32(&out, i, rv);
                     }
                 } else if (insn.op == 0x73) {
                     if (sub == 3 or sub == 7) {
-                        const byte_sh: usize = @min(@as(usize, @truncate(insn.imm)), 16);
+                        const byte_sh: usize = @min(@as(usize, sh_imm), 16);
                         for (0..(if (is_256) @as(usize, 2) else @as(usize, 1))) |l128| {
                             const base = l128 * 16;
                             for (0..16) |i| {
@@ -1262,7 +1254,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                             }
                         }
                     } else if (sub == 2 or sub == 6) {
-                        for (0..nlanes64) |i| out[i] = if (sh_imm >= 64) 0 else if (sub == 2) src[i] >> sh_imm else src[i] << sh_imm;
+                        for (0..nlanes64) |i| out[i] = if (sh_imm >= 64) 0 else if (sub == 2) src[i] >> @as(u6, @intCast(sh_imm)) else src[i] << @as(u6, @intCast(sh_imm));
                     } else return c.ill(s, insn.rawWord());
                 } else return c.ill(s, insn.rawWord());
                 writeVec(r, target, is_vex, l, out);
@@ -1518,7 +1510,7 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             r.rflags = f;
             return .next;
         },
-        0x18, 0x19, 0x1a, 0x58, 0x59, 0x78, 0x79 => {
+        0x18, 0x19, 0x1a, 0x58, 0x59, 0x5a, 0x78, 0x79 => {
             if (!is_vex) return c.ill(s, insn.rawWord());
             var out: [4]u64 = .{ 0, 0, 0, 0 };
             if (insn.op == 0x18 or insn.op == 0x58) {
@@ -1527,7 +1519,8 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             } else if (insn.op == 0x19 or insn.op == 0x59) {
                 const v: u64 = if (insn.isReg()) c.getYmm(r, insn.rmField())[0] else try c.readMem(s, u64, try d.effectiveAddress(s, insn, next_rip));
                 for (0..nlanes64) |i| out[i] = v;
-            } else if (insn.op == 0x1a) {
+            } else if (insn.op == 0x1a or insn.op == 0x5a) {
+                if (!is_256 or insn.isReg() or (insn.op == 0x5a and !c.has(s, .avx2))) return c.ill(s, insn.rawWord());
                 const v = try c.readMem128(s, try d.effectiveAddress(s, insn, next_rip));
                 out = .{ v[0], v[1], v[0], v[1] };
             } else if (insn.op == 0x78) {
