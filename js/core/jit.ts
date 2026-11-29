@@ -12,7 +12,8 @@
 //                                    shared memory, bit 4 the kernel's table
 //                                    is offered as env.table
 //                                    (always, here), bit 5 the engine
-//                                    compiles fixed-width SIMD (v128)
+//                                    compiles fixed-width SIMD (v128),
+//                                    bit 6 the engine compiles wide multiply
 //   kw_host_jit_compile(ptr, len, slot, flags) -> i32
 //                                    compile the module at ptr (it imports
 //                                    env.memory and maybe env.table, exports
@@ -162,6 +163,8 @@ const CAP_SHARED = 8;
 const CAP_TABLE = 16;
 /** The engine compiles fixed-width SIMD: kwemu may emit v128 code. */
 const CAP_SIMD = 32;
+/** The engine compiles both i64.mul_wide_s and i64.mul_wide_u. */
+const CAP_WIDE_MUL = 64;
 /**
  * A module whose function returns i8x16.popcnt(i8x16.splat(0)): engines
  * without SIMD (V8 on an x86-64 without SSE4.1) do not validate it.
@@ -171,6 +174,24 @@ const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 
 export function jitSimd(): boolean {
 	try {
 		return WebAssembly.validate(SIMD_PROBE);
+	} catch {
+		return false;
+	}
+}
+
+// A function that uses both wide multiplies and drops both results of each.
+const WIDE_MUL_PROBE = new Uint8Array([
+	0, 97, 115, 109, 1, 0, 0, 0,
+	1, 4, 1, 96, 0, 0,
+	3, 2, 1, 0,
+	10, 20, 1, 18, 0,
+	66, 0, 66, 0, 0xfc, 0x15, 26, 26,
+	66, 0, 66, 0, 0xfc, 0x16, 26, 26, 11,
+]);
+
+export function jitWideMul(): boolean {
+	try {
+		return WebAssembly.validate(WIDE_MUL_PROBE);
 	} catch {
 		return false;
 	}
@@ -223,8 +244,9 @@ export class JitHost {
 	/** -Dkwemu-stats kernels: the stats-only exports, and the emit buffer of the first compile. */
 	#debugStats: ((cpu: bigint, out: bigint) => void) | undefined;
 	#cpuOfBuf: ((buf: bigint) => bigint) | undefined;
-	/** The engine compiles SIMD (asked once, at the first kw_host_jit_caps). */
+	/** Optional engine features (asked once, at the first enabled kw_host_jit_caps). */
 	#simd: boolean | undefined;
+	#wideMul: boolean | undefined;
 	#buf: number | undefined;
 
 	constructor(opts: JitHostOptions) {
@@ -305,7 +327,9 @@ export class JitHost {
 		}
 		const shared = typeof SharedArrayBuffer !== "undefined" && this.#opts.memory().buffer instanceof SharedArrayBuffer;
 		this.#simd ??= jitSimd();
-		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0);
+		this.#wideMul ??= jitWideMul();
+		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) |
+			CAP_TABLE | (this.#simd ? CAP_SIMD : 0) | (this.#wideMul ? CAP_WIDE_MUL : 0);
 	}
 
 	compile(ptr: bigint | number, len: bigint | number, slot: number, flags = 0): number {

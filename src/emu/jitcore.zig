@@ -21,7 +21,8 @@
 //!       bit 3: the memory is shared (the generated code declares its
 //!       import shared, with the largest maximum of its type); bit 4: the
 //!       host also offers the kernel's function table as env.table, which a
-//!       module may import to call kwemu functions (`Emit.callTable`).
+//!       module may import to call kwemu functions (`Emit.callTable`);
+//!       bit 5: Wasm SIMD; bit 6: signed and unsigned Wasm wide multiply.
 //!       Called by kw_cpu_init (and kw_host_reset).
 //!   kw_host_jit_compile(ptr, len, slot: u32, flags: u32) -> i32
 //!       Compile the `len` bytes at `ptr` (a module importing env.memory,
@@ -94,6 +95,8 @@ pub const cap_table: u32 = 16;
 /// crypto translated inline). A host sets it only after validating a module
 /// with SIMD instructions (V8 on x86-64 needs SSE4.1).
 pub const cap_simd: u32 = 32;
+/// The engine compiles both WebAssembly wide multiply instructions.
+pub const cap_wide_mul: u32 = 64;
 
 /// The host offers env.table (cap_table), so the ISA may translate ops into
 /// calls of kwemu functions (A64: `generic` ops). Set by every CPU's
@@ -940,6 +943,8 @@ pub fn Jit(comptime I: type) type {
             table: bool = false,
             /// The engine compiles SIMD (cap_simd).
             simd: bool = false,
+            /// The engine compiles wide multiply (cap_wide_mul).
+            wide_mul: bool = false,
             /// The module's register usage (what its prologue loads), from
             /// before the prologue on.
             use: ?*const Use = null,
@@ -1556,7 +1561,14 @@ pub fn Jit(comptime I: type) type {
             const self_loop = rg == null and full and I.selfLoop(all[all.len - 1], b);
 
             const caps = cpu.priv.jit.caps;
-            var e: Emit = .{ .buf = &cpu.priv.jit.buf, .mem32 = caps & cap_mem32 != 0, .shared = caps & cap_shared != 0, .table = caps & cap_table != 0, .simd = caps & cap_simd != 0 };
+            var e: Emit = .{
+                .buf = &cpu.priv.jit.buf,
+                .mem32 = caps & cap_mem32 != 0,
+                .shared = caps & cap_shared != 0,
+                .table = caps & cap_table != 0,
+                .simd = caps & cap_simd != 0,
+                .wide_mul = caps & cap_wide_mul != 0,
+            };
             e.rg = rg;
             // b's per-member state (a region's members set their own).
             I.beginMember(&e, all[0..u]);

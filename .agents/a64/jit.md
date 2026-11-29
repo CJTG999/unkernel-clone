@@ -8,9 +8,9 @@ jc.Jit(@This())`). `tier.run` enters the compiled code. Built with
 `-Dkwemu-jit` (wasm64 only), which kernel/build.sh passes by default
 (`KWEMU_JIT=0` leaves it out). The emitted code depends only on the
 decoded ops, pc and cpu-relative offsets, uses MVP instructions plus
-memory64 and, where the host compiles it (`kw_host_jit_caps` bit 5,
-`jc.cap_simd`), fixed-width SIMD; every module starts with the `cpu == 0`
-early return of the compile window.
+memory64 and, where the host offers them, fixed-width SIMD (caps bit 5)
+and wide multiply for UMULH and SMULH (caps bit 6). Every module starts
+with the `cpu == 0` early return of the compile window.
 
 What is translated:
 
