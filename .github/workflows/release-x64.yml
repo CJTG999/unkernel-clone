@@ -238,7 +238,7 @@ jobs:
               --append "console=hvc0 rdinit=/usr/bin/abitest" --exit 1 </dev/null > abitest.log 2>&1 || rc=$?
             cat abitest.log
             test "$rc" -eq 0 -o "$rc" -eq 253
-            grep -q 'abitest x86_64: 0x00000000 failure(s)' abitest.log
+            grep -q 'abitest x86_64: 0x0000000000000000 failure(s)' abitest.log
             grep -q 'abitest32 i386: 0x00000000 failure(s)' abitest.log
             grep -q 'exitcode=0x00000000' abitest.log
 
