@@ -18,6 +18,14 @@ pub const Result = struct {
     left: u64,
 };
 
+inline fn accessError(s: c.St, err: c.Error, op: [*]const Op, left: u64) Result {
+    if (err != error.PageFault) {
+        _ = c.accessTrap(s, err);
+        return .{ .next = .trap, .op = op, .left = left };
+    }
+    return .{ .next = .fault, .op = op, .left = left };
+}
+
 const RawReader = struct {
     ptr: [*]const u8,
     pos: usize = 0,
@@ -85,7 +93,8 @@ inline fn writeGprSized(r: *Regs, idx: u8, size: u8, val: u64) void {
     }
 }
 
-inline fn calcEa(r: *const Regs, op: Op) u64 {
+inline fn calcEa(s: c.St, op: Op) u64 {
+    const r = s.r;
     const base_code: u8 = op.e & 0x1f;
     const scale: u6 = @truncate((op.e >> 5) & 3);
     const addr32 = (op.e & 0x80) != 0;
@@ -102,14 +111,17 @@ inline fn calcEa(r: *const Regs, op: Op) u64 {
     }
     addr +%= op.imm;
     if (addr32) addr &= 0xffff_ffff;
-    if (fs_seg) addr +%= r.fs_base;
-    return addr;
+    const segment: u8 = if (op.h == .lea_m) 0 else if (fs_seg) 5 else if (base_code == 4 or base_code == 5 or base_code == 12 or base_code == 13) 3 else 4;
+    return c.segmentAddress(s, segment, addr);
 }
 
 inline fn execShiftOp(r: *Regs, op_d: u8, kind: u8, size: u8, raw_cnt: u64) void {
     const mask_cnt: u64 = if (size == 64) 63 else 31;
     const count: u8 = @intCast(raw_cnt & mask_cnt);
-    if (count == 0) return;
+    if (count == 0) {
+        if (size == 32) r.gpr[op_d] &= 0xffff_ffff;
+        return;
+    }
     const m = widthMask(size);
     const sb = signBit(size);
     var v = r.gpr[op_d] & m;
@@ -579,6 +591,7 @@ pub fn runOps(
     const block_key = block_pc | (@as(u64, @intFromBool(is_compat)) << 63);
 
     while (true) {
+        c.beginInstruction(s);
         switch (o[0].h) {
             .nop => {},
             .mov_rr => {
@@ -655,44 +668,44 @@ pub fn runOps(
                 execBit(r, o[0]);
             },
             .lea_m => {
-                const ea = calcEa(r, o[0]);
+                const ea = calcEa(s, o[0]);
                 writeGprSized(r, o[0].d, o[0].sz, ea);
             },
             .load_u => {
-                const raw_va = calcEa(r, o[0]);
-                const va = c.checkAccessVa(s, raw_va) catch return .{ .next = .fault, .op = o, .left = cap };
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const wlog: u2 = @truncate(o[0].aux >> 6);
                 const val: u64 = switch (wlog) {
-                    0 => c.readMem(s, u8, va) catch return .{ .next = .fault, .op = o, .left = cap },
-                    1 => c.readMem(s, u16, va) catch return .{ .next = .fault, .op = o, .left = cap },
-                    2 => c.readMem(s, u32, va) catch return .{ .next = .fault, .op = o, .left = cap },
-                    3 => c.readMem(s, u64, va) catch return .{ .next = .fault, .op = o, .left = cap },
+                    0 => c.readMem(s, u8, va) catch |err| return accessError(s, err, o, cap),
+                    1 => c.readMem(s, u16, va) catch |err| return accessError(s, err, o, cap),
+                    2 => c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap),
+                    3 => c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap),
                 };
                 writeGprSized(r, o[0].d, o[0].sz, val);
             },
             .load_s => {
-                const raw_va = calcEa(r, o[0]);
-                const va = c.checkAccessVa(s, raw_va) catch return .{ .next = .fault, .op = o, .left = cap };
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const wlog: u2 = @truncate(o[0].aux >> 6);
                 const raw: u64 = switch (wlog) {
-                    0 => c.readMem(s, u8, va) catch return .{ .next = .fault, .op = o, .left = cap },
-                    1 => c.readMem(s, u16, va) catch return .{ .next = .fault, .op = o, .left = cap },
-                    2 => c.readMem(s, u32, va) catch return .{ .next = .fault, .op = o, .left = cap },
-                    3 => c.readMem(s, u64, va) catch return .{ .next = .fault, .op = o, .left = cap },
+                    0 => c.readMem(s, u8, va) catch |err| return accessError(s, err, o, cap),
+                    1 => c.readMem(s, u16, va) catch |err| return accessError(s, err, o, cap),
+                    2 => c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap),
+                    3 => c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap),
                 };
                 const bits: u8 = @as(u8, 8) << wlog;
                 writeGprSized(r, o[0].d, o[0].sz, sextVal(raw, bits));
             },
             .store_r => {
-                const raw_va = calcEa(r, o[0]);
-                const va = c.checkAccessVa(s, raw_va) catch return .{ .next = .fault, .op = o, .left = cap };
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const wlog: u2 = @truncate(o[0].aux >> 6);
                 const v = readGprCode(r, o[0].d);
                 switch (wlog) {
-                    0 => c.writeMem(s, u8, va, @truncate(v)) catch return .{ .next = .fault, .op = o, .left = cap },
-                    1 => c.writeMem(s, u16, va, @truncate(v)) catch return .{ .next = .fault, .op = o, .left = cap },
-                    2 => c.writeMem(s, u32, va, @truncate(v)) catch return .{ .next = .fault, .op = o, .left = cap },
-                    3 => c.writeMem(s, u64, va, v) catch return .{ .next = .fault, .op = o, .left = cap },
+                    0 => c.writeMem(s, u8, va, @truncate(v)) catch |err| return accessError(s, err, o, cap),
+                    1 => c.writeMem(s, u16, va, @truncate(v)) catch |err| return accessError(s, err, o, cap),
+                    2 => c.writeMem(s, u32, va, @truncate(v)) catch |err| return accessError(s, err, o, cap),
+                    3 => c.writeMem(s, u64, va, v) catch |err| return accessError(s, err, o, cap),
                 }
                 if (cpu.priv.smc != 0) {
                     r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
@@ -703,10 +716,10 @@ pub fn runOps(
                 const step: u64 = o[0].sz >> 3;
                 const new_sp = c.maskVa(r, r.gpr[c.RSP] -% step);
                 if (o[0].sz == 32) {
-                    c.writeMem(s, u32, new_sp, @truncate(r.gpr[o[0].d])) catch return .{ .next = .fault, .op = o, .left = cap };
+                    c.writeMem(s, u32, c.segmentAddress(s, 3, new_sp), @truncate(r.gpr[o[0].d])) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = new_sp & 0xffff_ffff;
                 } else {
-                    c.writeMem(s, u64, new_sp, r.gpr[o[0].d]) catch return .{ .next = .fault, .op = o, .left = cap };
+                    c.writeMem(s, u64, c.segmentAddress(s, 3, new_sp), r.gpr[o[0].d]) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = new_sp;
                 }
                 if (cpu.priv.smc != 0) {
@@ -718,18 +731,18 @@ pub fn runOps(
                 const step: u64 = o[0].sz >> 3;
                 const sp = c.maskVa(r, r.gpr[c.RSP]);
                 if (o[0].sz == 32) {
-                    const v = c.readMem(s, u32, sp) catch return .{ .next = .fault, .op = o, .left = cap };
+                    const v = c.readMem(s, u32, c.segmentAddress(s, 3, sp)) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = (sp +% step) & 0xffff_ffff;
                     r.gpr[o[0].d] = v;
                 } else {
-                    const v = c.readMem(s, u64, sp) catch return .{ .next = .fault, .op = o, .left = cap };
+                    const v = c.readMem(s, u64, c.segmentAddress(s, 3, sp)) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = sp +% step;
                     r.gpr[o[0].d] = v;
                 }
             },
             .load_v => {
-                const raw_va = calcEa(r, o[0]);
-                const va = c.checkAccessVa(s, raw_va) catch return .{ .next = .fault, .op = o, .left = cap };
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const is_vex = (o[0].sz & 0x80) != 0;
                 const is_256 = (o[0].sz & 0x3f) == 32;
                 const aligned = (o[0].aux & 0x80) != 0;
@@ -738,16 +751,16 @@ pub fn runOps(
                     return .{ .next = .trap, .op = o, .left = cap };
                 }
                 const v = if (is_256)
-                    (c.readMem256(s, va) catch return .{ .next = .fault, .op = o, .left = cap })
+                    (c.readMem256(s, va) catch |err| return accessError(s, err, o, cap))
                 else blk: {
-                    const x = c.readMem128(s, va) catch return .{ .next = .fault, .op = o, .left = cap };
+                    const x = c.readMem128(s, va) catch |err| return accessError(s, err, o, cap);
                     break :blk [4]u64{ x[0], x[1], 0, 0 };
                 };
                 writeVecOut(r, @truncate(o[0].d), is_vex, is_256, v);
             },
             .store_v => {
-                const raw_va = calcEa(r, o[0]);
-                const va = c.checkAccessVa(s, raw_va) catch return .{ .next = .fault, .op = o, .left = cap };
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const is_256 = (o[0].sz & 0x3f) == 32;
                 const aligned = (o[0].aux & 0x80) != 0;
                 if (aligned and (va & (if (is_256) @as(u64, 31) else @as(u64, 15))) != 0) {
@@ -756,9 +769,9 @@ pub fn runOps(
                 }
                 const v = r.ymm[@truncate(o[0].d)];
                 if (is_256) {
-                    c.writeMem256(s, va, v) catch return .{ .next = .fault, .op = o, .left = cap };
+                    c.writeMem256(s, va, v) catch |err| return accessError(s, err, o, cap);
                 } else {
-                    c.writeMem128(s, va, .{ v[0], v[1] }) catch return .{ .next = .fault, .op = o, .left = cap };
+                    c.writeMem128(s, va, .{ v[0], v[1] }) catch |err| return accessError(s, err, o, cap);
                 }
                 if (cpu.priv.smc != 0) {
                     r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
@@ -771,6 +784,7 @@ pub fn runOps(
             .jcc_exit => {
                 if (c.evalCc(r.rflags, @truncate(o[0].d))) {
                     const tgt = o[0].imm;
+                    if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                     const tgt_key = tgt | (@as(u64, @intFromBool(is_compat)) << 63);
                     if (tgt_key == block_key and cap >= ninsn and tier.quiet(cpu)) {
                         cap -= ninsn;
@@ -785,12 +799,14 @@ pub fn runOps(
             },
             .jcc_side => {
                 if (c.evalCc(r.rflags, @truncate(o[0].d))) {
+                    if (!c.validBranchTarget(r, o[0].imm)) return accessError(s, error.GeneralProtection, o, cap);
                     r.rip = o[0].imm;
                     return .{ .next = .side, .op = o, .left = cap };
                 }
             },
             .jmp_f => {
                 const tgt = o[0].imm;
+                if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                 const tgt_key = tgt | (@as(u64, @intFromBool(is_compat)) << 63);
                 if (tgt_key == block_key and cap >= ninsn and tier.quiet(cpu)) {
                     cap -= ninsn;
@@ -801,21 +817,24 @@ pub fn runOps(
                 return .{ .next = .done, .op = o, .left = cap };
             },
             .call_f => {
+                if (!c.validBranchTarget(r, o[0].imm)) return accessError(s, error.GeneralProtection, o, cap);
                 const step: u64 = o[0].sz >> 3;
                 const ret_pc = c.maskVa(r, vpage + o[0].off + o[0].len);
                 const new_sp = c.maskVa(r, r.gpr[c.RSP] -% step);
                 if (o[0].sz == 32) {
-                    c.writeMem(s, u32, new_sp, @truncate(ret_pc)) catch return .{ .next = .fault, .op = o, .left = cap };
+                    c.writeMem(s, u32, c.segmentAddress(s, 3, new_sp), @truncate(ret_pc)) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = new_sp & 0xffff_ffff;
                 } else {
-                    c.writeMem(s, u64, new_sp, ret_pc) catch return .{ .next = .fault, .op = o, .left = cap };
+                    c.writeMem(s, u64, c.segmentAddress(s, 3, new_sp), ret_pc) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = new_sp;
                 }
                 if (cpu.priv.smc != 0) {
+                    if (!c.validBranchTarget(r, o[0].imm)) return accessError(s, error.GeneralProtection, o, cap);
                     r.rip = o[0].imm;
                     return .{ .next = .side, .op = o, .left = cap };
                 }
                 const tgt = o[0].imm;
+                if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                 const tgt_key = tgt | (@as(u64, @intFromBool(is_compat)) << 63);
                 if (tgt_key == block_key and cap >= ninsn and tier.quiet(cpu)) {
                     cap -= ninsn;
@@ -829,11 +848,13 @@ pub fn runOps(
                 const step: u64 = o[0].sz >> 3;
                 const sp = c.maskVa(r, r.gpr[c.RSP]);
                 if (o[0].sz == 32) {
-                    const tgt = c.readMem(s, u32, sp) catch return .{ .next = .fault, .op = o, .left = cap };
+                    const tgt = c.readMem(s, u32, c.segmentAddress(s, 3, sp)) catch |err| return accessError(s, err, o, cap);
+                    if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                     r.gpr[c.RSP] = (sp +% step) & 0xffff_ffff;
                     r.rip = tgt;
                 } else {
-                    const tgt = c.readMem(s, u64, sp) catch return .{ .next = .fault, .op = o, .left = cap };
+                    const tgt = c.readMem(s, u64, c.segmentAddress(s, 3, sp)) catch |err| return accessError(s, err, o, cap);
+                    if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                     r.gpr[c.RSP] = sp +% step;
                     r.rip = tgt;
                 }
@@ -841,6 +862,7 @@ pub fn runOps(
             },
             .jmp_r => {
                 const tgt = c.maskVa(r, r.gpr[o[0].d]);
+                if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                 const tgt_key = tgt | (@as(u64, @intFromBool(is_compat)) << 63);
                 if (tgt_key == block_key and cap >= ninsn and tier.quiet(cpu)) {
                     cap -= ninsn;
@@ -853,13 +875,14 @@ pub fn runOps(
             .call_r => {
                 const step: u64 = o[0].sz >> 3;
                 const tgt = c.maskVa(r, r.gpr[o[0].d]);
+                if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                 const ret_pc = c.maskVa(r, vpage + o[0].off + o[0].len);
                 const new_sp = c.maskVa(r, r.gpr[c.RSP] -% step);
                 if (o[0].sz == 32) {
-                    c.writeMem(s, u32, new_sp, @truncate(ret_pc)) catch return .{ .next = .fault, .op = o, .left = cap };
+                    c.writeMem(s, u32, c.segmentAddress(s, 3, new_sp), @truncate(ret_pc)) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = new_sp & 0xffff_ffff;
                 } else {
-                    c.writeMem(s, u64, new_sp, ret_pc) catch return .{ .next = .fault, .op = o, .left = cap };
+                    c.writeMem(s, u64, c.segmentAddress(s, 3, new_sp), ret_pc) catch |err| return accessError(s, err, o, cap);
                     r.gpr[c.RSP] = new_sp;
                 }
                 if (cpu.priv.smc != 0) {
@@ -883,10 +906,10 @@ pub fn runOps(
                     _ = c.ill(s, 0);
                     return .{ .next = .trap, .op = o, .left = cap };
                 };
-                const ex = d.execInsn(s, insn, next_va) catch return .{ .next = .fault, .op = o, .left = cap };
+                const ex = d.execInsn(s, insn, next_va) catch |err| return accessError(s, err, o, cap);
                 switch (ex) {
                     .next => {
-                        if (cpu.priv.smc != 0) {
+                        if (cpu.priv.smc != 0 or cpu.priv.x64.debug_changed or r.interrupt_shadow != 0) {
                             r.rip = next_va;
                             return .{ .next = .side, .op = o, .left = cap };
                         }
@@ -903,7 +926,11 @@ pub fn runOps(
                 return .{ .next = .cross, .op = o, .left = cap };
             },
             .trap_ill => {
-                _ = c.ill(s, o[0].imm);
+                if (o[0].aux != 0) {
+                    _ = c.gpf(s);
+                } else {
+                    _ = c.ill(s, o[0].imm);
+                }
                 return .{ .next = .trap, .op = o, .left = cap };
             },
             .goto => {
@@ -948,7 +975,11 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     };
     switch (ex) {
         .next => {
-            if (cpu.priv.smc != 0) {
+            if (r.interrupt_shadow != 0) {
+                r.rip = next_va;
+                return 3;
+            }
+            if (cpu.priv.smc != 0 or cpu.priv.x64.debug_changed) {
                 cpu.priv.smc = 0;
                 return 2;
             }

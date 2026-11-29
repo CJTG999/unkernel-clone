@@ -22,11 +22,21 @@ inline fn writeVec(r: *c.Regs, dst: u4, is_vex: bool, l: u1, v: [4]u64) void {
 }
 
 fn readVecRm(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool) c.Error![4]u64 {
+    return readVecBytes(s, insn, next_rip, if (is_256) 32 else 16);
+}
+
+fn readVecBytes(s: c.St, insn: d.Insn, next_rip: u64, nbytes: u8) c.Error![4]u64 {
     if (insn.isReg()) return c.getYmm(s.r, insn.rmField());
     const va = try d.effectiveAddress(s, insn, next_rip);
-    if (is_256) return c.readMem256(s, va);
+    if (nbytes == 4) return .{ try c.readMem(s, u32, va), 0, 0, 0 };
+    if (nbytes == 8) return .{ try c.readMem(s, u64, va), 0, 0, 0 };
+    if (nbytes == 32) return c.readMem256(s, va);
     const x = try c.readMem128(s, va);
     return .{ x[0], x[1], 0, 0 };
+}
+
+fn readFpRm(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool, pp: u2) c.Error![4]u64 {
+    return readVecBytes(s, insn, next_rip, if (pp == 2) 4 else if (pp == 3) 8 else if (is_256) 32 else 16);
 }
 
 fn readScalar32(s: c.St, insn: d.Insn, next_rip: u64) c.Error!u32 {
@@ -75,7 +85,16 @@ pub fn execLegacy(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (pp == 0 and insn.map == .of and isMmxOpcode(insn.op)) {
         return execMmx(s, insn, next_rip);
     }
-    return execSimd(s, insn, next_rip, false, 0, pp, insn.regField(), false);
+    if (pp == 0 and ((insn.map == .of38 and (insn.op <= 0x0b or (insn.op >= 0x1c and insn.op <= 0x1e))) or (insn.map == .of3a and insn.op == 0x0f))) {
+        if (!c.has(s, .ssse3)) return c.ill(s, insn.rawWord());
+        const dst: u3 = @truncate(insn.regField());
+        const a: [4]u64 = .{ x87.getMm(s.r, dst), 0, 0, 0 };
+        const b: [4]u64 = .{ if (insn.isReg()) x87.getMm(s.r, @truncate(insn.rmField())) else try c.readMem(s, u64, try d.effectiveAddress(s, insn, next_rip)), 0, 0, 0 };
+        const out = if (insn.map == .of38) execSsse3(insn.op, a, b, 8) orelse return c.ill(s, insn.rawWord()) else alignRight(a, b, 8, @truncate(insn.imm));
+        x87.setMm(s.r, dst, out[0]);
+        return .next;
+    }
+    return execSimdChecked(s, insn, next_rip, false, 0, pp, insn.regField(), false);
 }
 
 pub fn execVex(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
@@ -88,17 +107,66 @@ pub fn execVex(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         }
         return .next;
     }
-    return execSimd(s, insn, next_rip, true, insn.vex_l, insn.vex_pp, insn.vex_vvvv, insn.vex_w == 1);
+    return execSimdChecked(s, insn, next_rip, true, insn.vex_l, insn.vex_pp, insn.vex_vvvv, insn.vex_w == 1);
+}
+
+fn hasFpEffects(insn: d.Insn) bool {
+    return switch (insn.map) {
+        .of => switch (insn.op) {
+            0x2a...0x2f, 0x51...0x53, 0x58...0x5f, 0x7c, 0x7d, 0xc2, 0xd0, 0xe6 => true,
+            else => false,
+        },
+        .of38 => insn.op == 0x13 or (insn.op >= 0x96 and insn.op <= 0xbf),
+        .of3a => (insn.op >= 0x08 and insn.op <= 0x0b) or insn.op == 0x1d or insn.op == 0x40 or insn.op == 0x41,
+        else => false,
+    };
+}
+
+fn simdSignalCode(mxcsr: u32) u64 {
+    // Linux x86 fpu__exception_code(): report the highest-priority unmasked
+    // sticky condition, including conditions already set before this insn.
+    const raised = mxcsr & ~(mxcsr >> 7) & 0x3f;
+    if ((raised & 1) != 0) return 7; // FPE_FLTINV
+    if ((raised & 4) != 0) return 3; // FPE_FLTDIV
+    if ((raised & 8) != 0) return 4; // FPE_FLTOVF
+    if ((raised & 0x12) != 0) return 5; // FPE_FLTUND
+    return 6; // FPE_FLTRES
+}
+
+fn execSimdChecked(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, vvvv: u4, w: bool) c.Error!c.Exit {
+    if ((s.r.mxcsr & 0x1f80) == 0x1f80 or !hasFpEffects(insn)) return execSimd(s, insn, next_rip, is_vex, l, pp, vvvv, w);
+    var regs = s.r.*;
+    const old_flags = regs.mxcsr & 0x3f;
+    regs.mxcsr &= ~@as(u32, 0x3f);
+    const st: c.St = .{ .r = &regs, .h = s.h, .m = s.m };
+    const result = try execSimd(st, insn, next_rip, is_vex, l, pp, vvvv, w);
+    // Unmasked pre-computation conditions stop the instruction before
+    // overflow/underflow/precision processing, across all packed lanes.
+    if (((regs.mxcsr & 7) & ~(regs.mxcsr >> 7)) != 0) regs.mxcsr &= ~@as(u32, 0x38);
+    s.r.mxcsr |= regs.mxcsr & 0x3f;
+    if (((regs.mxcsr & 0x3f) & ~(regs.mxcsr >> 7)) != 0) return c.fpe(s, simdSignalCode(s.r.mxcsr));
+    regs.mxcsr |= old_flags;
+    s.r.* = regs;
+    return result;
 }
 
 fn isMmxOpcode(op: u8) bool {
     return switch (op) {
-        0x60...0x6f, 0x70, 0x71...0x76, 0x7e, 0x7f, 0xd1...0xd5, 0xd7...0xdf, 0xe0...0xef, 0xf1...0xff => true,
+        0x60...0x6f, 0x70, 0x71...0x76, 0x7e, 0x7f, 0xc4, 0xc5, 0xd1...0xd5, 0xd7...0xdf, 0xe0...0xef, 0xf1...0xff => true,
         else => false,
     };
 }
 
 fn execMmx(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
+    const result = try execMmxInner(s, insn, next_rip);
+    if (result == .next) {
+        s.r.fpu_tw = 0;
+        c.x87SetTop(s.r, 0);
+    }
+    return result;
+}
+
+fn execMmxInner(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const r = s.r;
     const dst_idx: u3 = @truncate(insn.regField() & 7);
     const src_idx: u3 = @truncate(insn.rmField() & 7);
@@ -110,6 +178,25 @@ fn execMmx(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     }.f;
 
     switch (insn.op) {
+        0x6c, 0x6d => return c.ill(s, insn.rawWord()),
+        0xc4 => {
+            const value: u16 = @truncate(try alu.readRm(s, insn, next_rip, if (insn.isReg()) 32 else 16));
+            const sh: u6 = @intCast((insn.imm & 3) * 16);
+            const old = x87.getMm(r, dst_idx);
+            x87.setMm(r, dst_idx, (old & ~(@as(u64, 0xffff) << sh)) | (@as(u64, value) << sh));
+            return .next;
+        },
+        0xc5 => {
+            if (!insn.isReg()) return c.ill(s, insn.rawWord());
+            const sh: u6 = @intCast((insn.imm & 3) * 16);
+            c.setGpr(r, insn.regField(), 32, true, (x87.getMm(r, src_idx) >> sh) & 0xffff);
+            return .next;
+        },
+        0xe7 => {
+            if (insn.isReg()) return c.ill(s, insn.rawWord());
+            try c.writeMem(s, u64, try d.effectiveAddress(s, insn, next_rip), x87.getMm(r, dst_idx));
+            return .next;
+        },
         0x6e => {
             const v: u64 = if (insn.rexW())
                 try alu.readRm(s, insn, next_rip, 64)
@@ -136,7 +223,7 @@ fn execMmx(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         },
         0x71, 0x72, 0x73 => {
             const sub: u3 = @truncate((insn.modrm >> 3) & 7);
-            const sh_imm: u6 = @truncate(insn.imm);
+            const sh_imm: u8 = @truncate(insn.imm);
             const a = x87.getMm(r, src_idx);
             var v4: [4]u64 = .{ a, 0, 0, 0 };
             if (insn.op == 0x71 and (sub == 2 or sub == 4 or sub == 6)) {
@@ -162,7 +249,7 @@ fn execMmx(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
                     setLane32(&v4, i, res);
                 }
             } else if (insn.op == 0x73 and (sub == 2 or sub == 6)) {
-                v4[0] = if (sh_imm >= 64) 0 else if (sub == 2) a >> sh_imm else a << sh_imm;
+                v4[0] = if (sh_imm >= 64) 0 else if (sub == 2) a >> @intCast(sh_imm) else a << @intCast(sh_imm);
             } else return c.ill(s, insn.rawWord());
             x87.setMm(r, src_idx, v4[0]);
             return .next;
@@ -193,7 +280,7 @@ fn execMmx(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             if (!insn.isReg()) return c.ill(s, insn.rawWord());
             const a = x87.getMm(r, dst_idx);
             const b = x87.getMm(r, src_idx);
-            const va = r.gpr[c.RDI] +% c.segBase(r, insn.seg);
+            const va = c.segmentAddress(s, d.dataSegment(insn), c.getAddrReg(r, c.RDI, insn.addr_size));
             for (0..8) |i| {
                 const byte_b: u8 = @truncate(b >> @intCast(i * 8));
                 if ((byte_b & 0x80) != 0) {
@@ -212,8 +299,101 @@ fn execMmx(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     }
 }
 
+fn alignRight(a: [4]u64, b: [4]u64, nbytes: usize, imm: u8) [4]u64 {
+    var out: [4]u64 = @splat(0);
+    const lane_bytes: usize = @min(nbytes, 16);
+    for (0..nbytes / lane_bytes) |lane| {
+        const base = lane * lane_bytes;
+        for (0..lane_bytes) |i| {
+            const idx = i + @as(usize, imm);
+            setLane8(&out, base + i, if (idx < lane_bytes) getLane8(b, base + idx) else if (idx < 2 * lane_bytes) getLane8(a, base + idx - lane_bytes) else 0);
+        }
+    }
+    return out;
+}
+
+test "x64 alignRight concatenates the whole source lane" {
+    const out = alignRight(.{ 0xffffffffffffffff, 0, 0, 0 }, .{ 0, 0x8000000000000000, 0, 0 }, 16, 7);
+    try std.testing.expectEqual(@as(u64, 0xffffffffffffff80), out[1]);
+}
+
+fn execSsse3(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
+    var out: [4]u64 = @splat(0);
+    const lane_bytes: usize = @min(nbytes, 16);
+    switch (op) {
+        0x00 => for (0..nbytes) |i| {
+            const ctrl = getLane8(b, i);
+            const base = i / lane_bytes * lane_bytes;
+            setLane8(&out, i, if ((ctrl & 0x80) != 0) 0 else getLane8(a, base + (ctrl & (lane_bytes - 1))));
+        },
+        0x01, 0x02, 0x03, 0x05, 0x06, 0x07 => {
+            const sub = op >= 0x05;
+            const dwords = op == 0x02 or op == 0x06;
+            const half = lane_bytes / (if (dwords) @as(usize, 8) else 4);
+            for (0..nbytes / lane_bytes) |lane| {
+                const base = lane * half * 2;
+                for (0..half * 2) |i| {
+                    const v = if (i < half) a else b;
+                    const idx = base + (i % half) * 2;
+                    if (dwords) {
+                        const x = getLane32(v, idx);
+                        const y = getLane32(v, idx + 1);
+                        setLane32(&out, base + i, if (sub) x -% y else x +% y);
+                    } else {
+                        const x: i32 = @as(i16, @bitCast(getLane16(v, idx)));
+                        const y: i32 = @as(i16, @bitCast(getLane16(v, idx + 1)));
+                        const res = if (sub) x - y else x + y;
+                        const val = if (op == 0x03 or op == 0x07) std.math.clamp(res, -32768, 32767) else res;
+                        setLane16(&out, base + i, @truncate(@as(u32, @bitCast(val))));
+                    }
+                }
+            }
+        },
+        0x04 => for (0..nbytes / 2) |i| {
+            const p0 = @as(i32, getLane8(a, 2 * i)) * @as(i32, @as(i8, @bitCast(getLane8(b, 2 * i))));
+            const p1 = @as(i32, getLane8(a, 2 * i + 1)) * @as(i32, @as(i8, @bitCast(getLane8(b, 2 * i + 1))));
+            setLane16(&out, i, @truncate(@as(u32, @bitCast(std.math.clamp(p0 + p1, -32768, 32767)))));
+        },
+        0x08 => for (0..nbytes) |i| {
+            const x: i8 = @bitCast(getLane8(a, i));
+            const y: i8 = @bitCast(getLane8(b, i));
+            setLane8(&out, i, @bitCast(if (y < 0) -%x else if (y == 0) @as(i8, 0) else x));
+        },
+        0x09 => for (0..nbytes / 2) |i| {
+            const x: i16 = @bitCast(getLane16(a, i));
+            const y: i16 = @bitCast(getLane16(b, i));
+            setLane16(&out, i, @bitCast(if (y < 0) -%x else if (y == 0) @as(i16, 0) else x));
+        },
+        0x0a => for (0..nbytes / 4) |i| {
+            const x: i32 = @bitCast(getLane32(a, i));
+            const y: i32 = @bitCast(getLane32(b, i));
+            setLane32(&out, i, @bitCast(if (y < 0) -%x else if (y == 0) @as(i32, 0) else x));
+        },
+        0x0b => for (0..nbytes / 2) |i| {
+            const x: i32 = @as(i16, @bitCast(getLane16(a, i)));
+            const y: i32 = @as(i16, @bitCast(getLane16(b, i)));
+            setLane16(&out, i, @truncate(@as(u32, @bitCast(((x * y >> 14) + 1) >> 1))));
+        },
+        0x1c => for (0..nbytes) |i| {
+            const x: i8 = @bitCast(getLane8(b, i));
+            setLane8(&out, i, @bitCast(if (x < 0) -%x else x));
+        },
+        0x1d => for (0..nbytes / 2) |i| {
+            const x: i16 = @bitCast(getLane16(b, i));
+            setLane16(&out, i, @bitCast(if (x < 0) -%x else x));
+        },
+        0x1e => for (0..nbytes / 4) |i| {
+            const x: i32 = @bitCast(getLane32(b, i));
+            setLane32(&out, i, @bitCast(if (x < 0) -%x else x));
+        },
+        else => return null,
+    }
+    return out;
+}
+
 fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
     var out: [4]u64 = .{ 0, 0, 0, 0 };
+    const lane_bytes: usize = @min(nbytes, 16);
     switch (op) {
         0x60 => {
             const half = nbytes / 2;
@@ -248,14 +428,14 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
             return out;
         },
         0x63 => {
-            for (0..nbytes / 16) |l128| {
-                for (0..8) |i| {
-                    const va: i16 = @bitCast(getLane16(a, l128 * 8 + i));
-                    const vb: i16 = @bitCast(getLane16(b, l128 * 8 + i));
+            for (0..nbytes / lane_bytes) |l128| {
+                for (0..lane_bytes / 2) |i| {
+                    const va: i16 = @bitCast(getLane16(a, l128 * lane_bytes / 2 + i));
+                    const vb: i16 = @bitCast(getLane16(b, l128 * lane_bytes / 2 + i));
                     const ca: u8 = @intCast(@as(i16, std.math.clamp(va, -128, 127)) & 0xff);
                     const cb: u8 = @intCast(@as(i16, std.math.clamp(vb, -128, 127)) & 0xff);
-                    setLane8(&out, l128 * 16 + i, ca);
-                    setLane8(&out, l128 * 16 + 8 + i, cb);
+                    setLane8(&out, l128 * lane_bytes + i, ca);
+                    setLane8(&out, l128 * lane_bytes + lane_bytes / 2 + i, cb);
                 }
             }
             return out;
@@ -285,14 +465,14 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
             return out;
         },
         0x67 => {
-            for (0..nbytes / 16) |l128| {
-                for (0..8) |i| {
-                    const va: i16 = @bitCast(getLane16(a, l128 * 8 + i));
-                    const vb: i16 = @bitCast(getLane16(b, l128 * 8 + i));
+            for (0..nbytes / lane_bytes) |l128| {
+                for (0..lane_bytes / 2) |i| {
+                    const va: i16 = @bitCast(getLane16(a, l128 * lane_bytes / 2 + i));
+                    const vb: i16 = @bitCast(getLane16(b, l128 * lane_bytes / 2 + i));
                     const ca: u8 = @intCast(std.math.clamp(va, 0, 255));
                     const cb: u8 = @intCast(std.math.clamp(vb, 0, 255));
-                    setLane8(&out, l128 * 16 + i, ca);
-                    setLane8(&out, l128 * 16 + 8 + i, cb);
+                    setLane8(&out, l128 * lane_bytes + i, ca);
+                    setLane8(&out, l128 * lane_bytes + lane_bytes / 2 + i, cb);
                 }
             }
             return out;
@@ -300,7 +480,7 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
         0x68 => {
             const half = nbytes / 2;
             for (0..half) |i| {
-                const lane = if (i < 8) i + 8 else i + 16;
+                const lane = (i / (lane_bytes / 2)) * lane_bytes + lane_bytes / 2 + i % (lane_bytes / 2);
                 const dst_i = if (i < 8) i * 2 else (i - 8) * 2 + 16;
                 setLane8(&out, dst_i, getLane8(a, lane));
                 setLane8(&out, dst_i + 1, getLane8(b, lane));
@@ -310,7 +490,7 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
         0x69 => {
             const half = (nbytes / 2) / 2;
             for (0..half) |i| {
-                const lane = if (i < 4) i + 4 else i + 8;
+                const lane = (i / (lane_bytes / 4)) * (lane_bytes / 2) + lane_bytes / 4 + i % (lane_bytes / 4);
                 const dst_i = if (i < 4) i * 2 else (i - 4) * 2 + 8;
                 setLane16(&out, dst_i, getLane16(a, lane));
                 setLane16(&out, dst_i + 1, getLane16(b, lane));
@@ -320,7 +500,7 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
         0x6a => {
             const half = (nbytes / 4) / 2;
             for (0..half) |i| {
-                const lane = if (i < 2) i + 2 else i + 4;
+                const lane = (i / (lane_bytes / 8)) * (lane_bytes / 4) + lane_bytes / 8 + i % (lane_bytes / 8);
                 const dst_i = if (i < 2) i * 2 else (i - 2) * 2 + 4;
                 setLane32(&out, dst_i, getLane32(a, lane));
                 setLane32(&out, dst_i + 1, getLane32(b, lane));
@@ -328,14 +508,14 @@ fn execIntAluVec(op: u8, a: [4]u64, b: [4]u64, nbytes: usize) ?[4]u64 {
             return out;
         },
         0x6b => {
-            for (0..nbytes / 16) |l128| {
-                for (0..4) |i| {
-                    const va: i32 = @bitCast(getLane32(a, l128 * 4 + i));
-                    const vb: i32 = @bitCast(getLane32(b, l128 * 4 + i));
+            for (0..nbytes / lane_bytes) |l128| {
+                for (0..lane_bytes / 4) |i| {
+                    const va: i32 = @bitCast(getLane32(a, l128 * lane_bytes / 4 + i));
+                    const vb: i32 = @bitCast(getLane32(b, l128 * lane_bytes / 4 + i));
                     const ca: u16 = @intCast(@as(i32, std.math.clamp(va, -32768, 32767)) & 0xffff);
                     const cb: u16 = @intCast(@as(i32, std.math.clamp(vb, -32768, 32767)) & 0xffff);
-                    setLane16(&out, l128 * 8 + i, ca);
-                    setLane16(&out, l128 * 8 + 4 + i, cb);
+                    setLane16(&out, l128 * lane_bytes / 2 + i, ca);
+                    setLane16(&out, l128 * lane_bytes / 2 + lane_bytes / 4 + i, cb);
                 }
             }
             return out;
@@ -652,7 +832,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                     if (is_store) {
                         const v = c.getYmm(r, dst);
                         if (insn.isReg()) {
-                            var out = c.getYmm(r, insn.rmField());
+                            var out = if (is_vex) va_reg else c.getYmm(r, insn.rmField());
                             if (pp == 2) {
                                 out[0] = (out[0] & ~@as(u64, 0xffff_ffff)) | (v[0] & 0xffff_ffff);
                                 if (is_vex) out[0] = (va_reg[0] & ~@as(u64, 0xffff_ffff)) | (v[0] & 0xffff_ffff);
@@ -697,6 +877,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 return .next;
             },
             0x12, 0x13, 0x16, 0x17 => {
+                if (!is_vex and !c.has(s, .sse3) and ((insn.op == 0x12 and pp >= 2) or (insn.op == 0x16 and pp == 2))) return c.ill(s, insn.rawWord());
                 const va_reg = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
                 if (insn.op == 0x13 or insn.op == 0x17) {
                     if (insn.isReg()) return c.ill(s, insn.rawWord());
@@ -705,7 +886,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                     try c.writeMem(s, u64, va, if (insn.op == 0x13) v[0] else v[1]);
                 } else if (insn.op == 0x12) {
                     if (pp == 3) {
-                        const v = try readVecRm(s, insn, next_rip, is_256);
+                        const v = try readVecBytes(s, insn, next_rip, if (is_256) 32 else 8);
                         writeVec(r, dst, is_vex, l, .{ v[0], v[0], v[2], v[2] });
                     } else if (pp == 2) {
                         const v = try readVecRm(s, insn, next_rip, is_256);
@@ -820,6 +1001,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 if (insn.isReg()) return c.ill(s, insn.rawWord());
                 const v = c.getYmm(r, dst);
                 const va = try d.effectiveAddress(s, insn, next_rip);
+                if ((va & (if (is_256) @as(u64, 31) else 15)) != 0) return c.gpf(s);
                 if (is_256) try c.writeMem256(s, va, v) else try c.writeMem128(s, va, .{ v[0], v[1] });
                 return .next;
             },
@@ -844,7 +1026,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 return .next;
             },
             0x2e, 0x2f => {
-                const sig = insn.op == 0x2e;
+                const sig = insn.op == 0x2f;
                 var unord = false;
                 var lt = false;
                 var eq = false;
@@ -855,8 +1037,8 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                         unord = true;
                         if (sig or c.fpu.F32.isSnan(a) or c.fpu.F32.isSnan(b)) r.mxcsr |= 1;
                     } else {
-                        const fa: f32 = @bitCast(a);
-                        const fb: f32 = @bitCast(b);
+                        const fa: f32 = @bitCast(so.input32(r, a));
+                        const fb: f32 = @bitCast(so.input32(r, b));
                         eq = fa == fb;
                         lt = fa < fb;
                     }
@@ -867,8 +1049,8 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                         unord = true;
                         if (sig or c.fpu.F64.isSnan(a) or c.fpu.F64.isSnan(b)) r.mxcsr |= 1;
                     } else {
-                        const fa: f64 = @bitCast(a);
-                        const fb: f64 = @bitCast(b);
+                        const fa: f64 = @bitCast(so.input64(r, a));
+                        const fb: f64 = @bitCast(so.input64(r, b));
                         eq = fa == fb;
                         lt = fa < fb;
                     }
@@ -895,7 +1077,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 return .next;
             },
             0x51 => {
-                const src = try readVecRm(s, insn, next_rip, is_256);
+                const src = try readFpRm(s, insn, next_rip, is_256, pp);
                 var out: [4]u64 = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
                 switch (pp) {
                     0 => for (0..nlanes32) |i| setLane32(&out, i, so.f32Sqrt(r, getLane32(src, i))),
@@ -910,13 +1092,23 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             },
             0x52, 0x53 => {
                 const is_rcp = insn.op == 0x53;
-                const src = try readVecRm(s, insn, next_rip, is_256);
+                const src = try readFpRm(s, insn, next_rip, is_256, pp);
                 var out: [4]u64 = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
                 const approx = struct {
                     fn f(v: u32, rcp: bool) u32 {
+                        const sign = v & 0x8000_0000;
+                        const mag = v & 0x7fff_ffff;
+                        if (mag > 0x7f80_0000) return v | 0x0040_0000;
+                        // These approximate instructions treat denormal inputs
+                        // as signed zero and flush tiny results, independently
+                        // of DAZ/FTZ. They never update SIMD exception flags.
+                        if (mag < 0x0080_0000) return sign | 0x7f80_0000;
+                        if (!rcp and sign != 0) return 0xffc0_0000;
+                        if (mag == 0x7f80_0000) return sign;
                         const fv: f32 = @bitCast(v);
                         const res: f32 = if (rcp) 1.0 / fv else 1.0 / @sqrt(fv);
-                        return @bitCast(res);
+                        const bits: u32 = @bitCast(res);
+                        return if ((bits & 0x7fff_ffff) < 0x0080_0000) sign else bits;
                     }
                 }.f;
                 if (pp == 2) {
@@ -945,7 +1137,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             },
             0x58, 0x59, 0x5c, 0x5e => {
                 const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
-                const b = try readVecRm(s, insn, next_rip, is_256);
+                const b = try readFpRm(s, insn, next_rip, is_256, pp);
                 var out = a;
                 const opk = switch (insn.op) {
                     0x58 => @as(u2, 0),
@@ -995,7 +1187,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 return .next;
             },
             0x5a => {
-                const src = try readVecRm(s, insn, next_rip, is_256);
+                const src = try readVecBytes(s, insn, next_rip, if (pp == 0) (if (is_256) @as(u8, 16) else 8) else if (pp == 2) 4 else if (pp == 3) 8 else if (is_256) 32 else 16);
                 var out: [4]u64 = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
                 var fl: u32 = 0;
                 const rm = so.mxcsrRm(r.mxcsr);
@@ -1049,10 +1241,37 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 writeVec(r, dst, is_vex, l, out);
                 return .next;
             },
+            0xe6 => {
+                const src = try readVecBytes(s, insn, next_rip, if (pp == 2) (if (is_256) @as(u8, 16) else 8) else if (is_256) 32 else 16);
+                var out: [4]u64 = @splat(0);
+                if (pp == 2) {
+                    var fl: u32 = 0;
+                    for (0..nlanes64) |i| {
+                        const x: i32 = @bitCast(getLane32(src, i));
+                        const mag: u64 = if (x < 0) 0 -% @as(u64, @bitCast(@as(i64, x))) else @intCast(x);
+                        out[i] = c.fpu.F64.fromInt(x < 0, mag, so.mxcsrRm(r.mxcsr), &fl);
+                    }
+                    so.mergeMxcsr(r, fl);
+                    writeVec(r, dst, is_vex, l, out);
+                } else if (pp == 1 or pp == 3) {
+                    const rm = if (pp == 1) c.fpu.RTZ else so.mxcsrRm(r.mxcsr);
+                    for (0..nlanes64) |i| setLane32(&out, i, @truncate(so.f64ToInt(r, src[i], rm, 32)));
+                    writeVec(r, dst, is_vex, 0, out);
+                } else return c.ill(s, insn.rawWord());
+                return .next;
+            },
+            0xe7 => {
+                if (insn.isReg() or pp != 1) return c.ill(s, insn.rawWord());
+                const va = try d.effectiveAddress(s, insn, next_rip);
+                if ((va & (if (is_256) @as(u64, 31) else 15)) != 0) return c.gpf(s);
+                const v = c.getYmm(r, dst);
+                if (is_256) try c.writeMem256(s, va, v) else try c.writeMem128(s, va, .{ v[0], v[1] });
+                return .next;
+            },
             0x5d, 0x5f => {
                 const is_max = insn.op == 0x5f;
                 const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
-                const b = try readVecRm(s, insn, next_rip, is_256);
+                const b = try readFpRm(s, insn, next_rip, is_256, pp);
                 var out = a;
                 switch (pp) {
                     0 => for (0..nlanes32) |i| setLane32(&out, i, so.f32MinMax(r, getLane32(a, i), getLane32(b, i), is_max)),
@@ -1067,7 +1286,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             },
             0xc2 => {
                 const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
-                const b = try readVecRm(s, insn, next_rip, is_256);
+                const b = try readFpRm(s, insn, next_rip, is_256, pp);
                 const pred: u5 = @truncate(insn.imm & (if (is_vex) @as(u64, 31) else @as(u64, 7)));
                 var out = a;
                 switch (pp) {
@@ -1281,7 +1500,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 if (!insn.isReg()) return c.ill(s, insn.rawWord());
                 const a = c.getYmm(r, dst);
                 const b = c.getYmm(r, insn.rmField());
-                const va = c.maskVa(r, c.getAddrReg(r, c.RDI, insn.addr_size) +% c.segBase(r, insn.seg));
+                const va = c.segmentAddress(s, d.dataSegment(insn), c.getAddrReg(r, c.RDI, insn.addr_size));
                 for (0..16) |i| {
                     if ((getLane8(b, i) & 0x80) != 0) try c.writeMem(s, u8, va +% i, getLane8(a, i));
                 }
@@ -1302,7 +1521,6 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
 }
 
 fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, vvvv: u4, w: bool) c.Error!c.Exit {
-    _ = pp;
     const r = s.r;
     const dst = insn.regField();
     const is_256 = is_vex and l == 1;
@@ -1320,110 +1538,28 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
     }
 
     switch (insn.op) {
+        0x0e, 0x0f => {
+            if (!is_vex or pp != 1 or vvvv != 0 or w) return c.ill(s, insn.rawWord());
+            const a = c.getYmm(r, dst);
+            const b = try readVecRm(s, insn, next_rip, is_256);
+            // VTEST uses only each FP element's sign bit; PTEST tests all bits.
+            const mask: u64 = if (insn.op == 0x0e) 0x8000_0000_8000_0000 else 0x8000_0000_0000_0000;
+            var and_bits: u64 = 0;
+            var andn_bits: u64 = 0;
+            for (0..nlanes64) |i| {
+                and_bits |= a[i] & b[i] & mask;
+                andn_bits |= ~a[i] & b[i] & mask;
+            }
+            r.rflags = (r.rflags & ~(c.ZF | c.CF | c.OF | c.SF | c.AF | c.PF)) |
+                (if (and_bits == 0) c.ZF else @as(u64, 0)) |
+                (if (andn_bits == 0) c.CF else @as(u64, 0));
+            return .next;
+        },
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x1c, 0x1d, 0x1e => {
             if (!is_vex and !c.has(s, .ssse3)) return c.ill(s, insn.rawWord());
             const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
             const b = try readVecRm(s, insn, next_rip, is_256);
-            var out: [4]u64 = .{ 0, 0, 0, 0 };
-            switch (insn.op) {
-                0x00 => {
-                    for (0..(if (is_256) @as(usize, 2) else @as(usize, 1))) |l128| {
-                        const base = l128 * 16;
-                        for (0..16) |i| {
-                            const ctrl = getLane8(b, base + i);
-                            setLane8(&out, base + i, if ((ctrl & 0x80) != 0) 0 else getLane8(a, base + (ctrl & 15)));
-                        }
-                    }
-                },
-                else => {},
-            }
-            if (insn.op == 0x01 or insn.op == 0x02 or insn.op == 0x03 or insn.op == 0x05 or insn.op == 0x06 or insn.op == 0x07) {
-                out = .{ 0, 0, 0, 0 };
-                for (0..(if (is_256) @as(usize, 2) else @as(usize, 1))) |l128| {
-                    if (insn.op == 0x01 or insn.op == 0x03 or insn.op == 0x05 or insn.op == 0x07) {
-                        const base = l128 * 8;
-                        for (0..4) |i| {
-                            const x: i32 = @as(i16, @bitCast(getLane16(a, base + i * 2)));
-                            const y: i32 = @as(i16, @bitCast(getLane16(a, base + i * 2 + 1)));
-                            const z: i32 = @as(i16, @bitCast(getLane16(b, base + i * 2)));
-                            const t: i32 = @as(i16, @bitCast(getLane16(b, base + i * 2 + 1)));
-                            const r1 = switch (insn.op) {
-                                0x01 => (x +% y) & 0xffff,
-                                0x03 => std.math.clamp(x + y, -32768, 32767) & 0xffff,
-                                0x05 => (x -% y) & 0xffff,
-                                else => std.math.clamp(x - y, -32768, 32767) & 0xffff,
-                            };
-                            const r2 = switch (insn.op) {
-                                0x01 => (z +% t) & 0xffff,
-                                0x03 => std.math.clamp(z + t, -32768, 32767) & 0xffff,
-                                0x05 => (z -% t) & 0xffff,
-                                else => std.math.clamp(z - t, -32768, 32767) & 0xffff,
-                            };
-                            setLane16(&out, base + i, @intCast(r1));
-                            setLane16(&out, base + 4 + i, @intCast(r2));
-                        }
-                    } else {
-                        const base = l128 * 4;
-                        for (0..2) |i| {
-                            const x: i32 = @bitCast(getLane32(a, base + i * 2));
-                            const y: i32 = @bitCast(getLane32(a, base + i * 2 + 1));
-                            const z: i32 = @bitCast(getLane32(b, base + i * 2));
-                            const t: i32 = @bitCast(getLane32(b, base + i * 2 + 1));
-                            setLane32(&out, base + i, @bitCast(if (insn.op == 0x02) x +% y else x -% y));
-                            setLane32(&out, base + 2 + i, @bitCast(if (insn.op == 0x02) z +% t else z -% t));
-                        }
-                    }
-                }
-            } else if (insn.op == 0x04) {
-                for (0..nbytes / 2) |i| {
-                    const p0: i32 = @as(i32, getLane8(a, i * 2)) * @as(i32, @as(i8, @bitCast(getLane8(b, i * 2))));
-                    const p1: i32 = @as(i32, getLane8(a, i * 2 + 1)) * @as(i32, @as(i8, @bitCast(getLane8(b, i * 2 + 1))));
-                    setLane16(&out, i, @intCast(std.math.clamp(p0 + p1, -32768, 32767) & 0xffff));
-                }
-            } else if (insn.op == 0x08) {
-                for (0..nbytes) |i| {
-                    const va: i8 = @bitCast(getLane8(a, i));
-                    const vb: i8 = @bitCast(getLane8(b, i));
-                    const res: i8 = if (vb < 0) -%va else if (vb == 0) 0 else va;
-                    setLane8(&out, i, @bitCast(res));
-                }
-            } else if (insn.op == 0x09) {
-                for (0..nbytes / 2) |i| {
-                    const va: i16 = @bitCast(getLane16(a, i));
-                    const vb: i16 = @bitCast(getLane16(b, i));
-                    const res: i16 = if (vb < 0) -%va else if (vb == 0) 0 else va;
-                    setLane16(&out, i, @bitCast(res));
-                }
-            } else if (insn.op == 0x0a) {
-                for (0..nlanes32) |i| {
-                    const va: i32 = @bitCast(getLane32(a, i));
-                    const vb: i32 = @bitCast(getLane32(b, i));
-                    const res: i32 = if (vb < 0) -%va else if (vb == 0) 0 else va;
-                    setLane32(&out, i, @bitCast(res));
-                }
-            } else if (insn.op == 0x0b) {
-                for (0..nbytes / 2) |i| {
-                    const va: i32 = @as(i16, @bitCast(getLane16(a, i)));
-                    const vb: i32 = @as(i16, @bitCast(getLane16(b, i)));
-                    const prod = ((va * vb) >> 14) + 1;
-                    setLane16(&out, i, @truncate(@as(u32, @bitCast(prod >> 1))));
-                }
-            } else if (insn.op == 0x1c) {
-                for (0..nbytes) |i| {
-                    const v: i8 = @bitCast(getLane8(b, i));
-                    setLane8(&out, i, if (v < 0) @bitCast(-%v) else @bitCast(v));
-                }
-            } else if (insn.op == 0x1d) {
-                for (0..nbytes / 2) |i| {
-                    const v: i16 = @bitCast(getLane16(b, i));
-                    setLane16(&out, i, if (v < 0) @bitCast(-%v) else @bitCast(v));
-                }
-            } else if (insn.op == 0x1e) {
-                for (0..nlanes32) |i| {
-                    const v: i32 = @bitCast(getLane32(b, i));
-                    setLane32(&out, i, if (v < 0) @bitCast(-%v) else @bitCast(v));
-                }
-            }
+            const out = execSsse3(insn.op, a, b, nbytes).?;
             writeVec(r, dst, is_vex, l, out);
             return .next;
         },
@@ -1454,7 +1590,7 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                     const x = try c.readMem128(s, va);
                     src = .{ x[0], x[1], 0, 0 };
                 } else {
-                    src = .{ try c.readMem(s, u64, va), 0, 0, 0 };
+                    src = .{ try c.readMemNoAlign(s, u64, va), 0, 0, 0 };
                 }
             }
             var out: [4]u64 = .{ 0, 0, 0, 0 };
@@ -1649,6 +1785,21 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             writeVec(r, dst, is_vex, l, out);
             return .next;
         },
+        0x41 => {
+            if (pp != 1 or (is_vex and (l != 0 or vvvv != 0)) or (!is_vex and !c.has(s, .sse4_1))) return c.ill(s, insn.rawWord());
+            const b = try readVecRm(s, insn, next_rip, false);
+            var min: u16 = 0xffff;
+            var pos: u64 = 0;
+            for (0..8) |i| {
+                const val = getLane16(b, i);
+                if (val < min) {
+                    min = val;
+                    pos = i;
+                }
+            }
+            writeVec(r, dst, is_vex, 0, .{ @as(u64, min) | (pos << 16), 0, 0, 0 });
+            return .next;
+        },
         0x45, 0x46, 0x47 => {
             if (!is_vex or !c.has(s, .avx2)) return c.ill(s, insn.rawWord());
             const a = c.getYmm(r, vvvv);
@@ -1677,16 +1828,17 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
         0x8c, 0x8e => {
             if (!is_vex or !c.has(s, .avx2) or insn.isReg()) return c.ill(s, insn.rawWord());
             const mask = c.getYmm(r, vvvv);
-            const va = try d.effectiveAddress(s, insn, next_rip);
+            s.priv().mem_segment = d.effectiveSegment(insn);
+            const va = d.effectiveAddressRaw(r, insn, next_rip);
             if (insn.op == 0x8c) {
                 var out: [4]u64 = .{ 0, 0, 0, 0 };
                 if (w) {
                     for (0..nlanes64) |i| {
-                        if ((mask[i] >> 63) != 0) out[i] = try c.readMem(s, u64, va +% i * 8);
+                        if ((mask[i] >> 63) != 0) out[i] = try c.readMemNoAlign(s, u64, va +% i * 8);
                     }
                 } else {
                     for (0..nlanes32) |i| {
-                        if ((getLane32(mask, i) >> 31) != 0) setLane32(&out, i, try c.readMem(s, u32, va +% i * 4));
+                        if ((getLane32(mask, i) >> 31) != 0) setLane32(&out, i, try c.readMemNoAlign(s, u32, va +% i * 4));
                     }
                 }
                 writeVec(r, dst, true, l, out);
@@ -1694,11 +1846,11 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 const v = c.getYmm(r, dst);
                 if (w) {
                     for (0..nlanes64) |i| {
-                        if ((mask[i] >> 63) != 0) try c.writeMem(s, u64, va +% i * 8, v[i]);
+                        if ((mask[i] >> 63) != 0) try c.writeMemNoAlign(s, u64, va +% i * 8, v[i]);
                     }
                 } else {
                     for (0..nlanes32) |i| {
-                        if ((getLane32(mask, i) >> 31) != 0) try c.writeMem(s, u32, va +% i * 4, getLane32(v, i));
+                        if ((getLane32(mask, i) >> 31) != 0) try c.writeMemNoAlign(s, u32, va +% i * 4, getLane32(v, i));
                     }
                 }
             }
@@ -1707,18 +1859,19 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
         0x2c, 0x2d, 0x2e, 0x2f => {
             if (!is_vex or insn.isReg()) return c.ill(s, insn.rawWord());
             const mask = c.getYmm(r, vvvv);
-            const va = try d.effectiveAddress(s, insn, next_rip);
+            s.priv().mem_segment = d.effectiveSegment(insn);
+            const va = d.effectiveAddressRaw(r, insn, next_rip);
             const is_store = insn.op >= 0x2e;
             const is_pd = (insn.op & 1) != 0;
             if (!is_store) {
                 var out: [4]u64 = .{ 0, 0, 0, 0 };
                 if (is_pd) {
                     for (0..nlanes64) |i| {
-                        if ((mask[i] >> 63) != 0) out[i] = try c.readMem(s, u64, va +% i * 8);
+                        if ((mask[i] >> 63) != 0) out[i] = try c.readMemNoAlign(s, u64, va +% i * 8);
                     }
                 } else {
                     for (0..nlanes32) |i| {
-                        if ((getLane32(mask, i) >> 31) != 0) setLane32(&out, i, try c.readMem(s, u32, va +% i * 4));
+                        if ((getLane32(mask, i) >> 31) != 0) setLane32(&out, i, try c.readMemNoAlign(s, u32, va +% i * 4));
                     }
                 }
                 writeVec(r, dst, true, l, out);
@@ -1726,11 +1879,11 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 const v = c.getYmm(r, dst);
                 if (is_pd) {
                     for (0..nlanes64) |i| {
-                        if ((mask[i] >> 63) != 0) try c.writeMem(s, u64, va +% i * 8, v[i]);
+                        if ((mask[i] >> 63) != 0) try c.writeMemNoAlign(s, u64, va +% i * 8, v[i]);
                     }
                 } else {
                     for (0..nlanes32) |i| {
-                        if ((getLane32(mask, i) >> 31) != 0) try c.writeMem(s, u32, va +% i * 4, getLane32(v, i));
+                        if ((getLane32(mask, i) >> 31) != 0) try c.writeMemNoAlign(s, u32, va +% i * 4, getLane32(v, i));
                     }
                 }
             }
@@ -1775,7 +1928,6 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
 }
 
 fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, vvvv: u4, w: bool) c.Error!c.Exit {
-    _ = pp;
     const r = s.r;
     const dst = insn.regField();
     const is_256 = is_vex and l == 1;
@@ -1864,34 +2016,24 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 else => c.fpu.RTZ,
             };
             const nx = (imm & 8) == 0;
-            const src = try readVecRm(s, insn, next_rip, is_256);
+            const src = try readVecBytes(s, insn, next_rip, if (insn.op == 0x0a) 4 else if (insn.op == 0x0b) 8 else if (is_256) 32 else 16);
             var out: [4]u64 = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
-            var fl: u32 = 0;
             switch (insn.op) {
-                0x08 => for (0..(if (is_256) @as(usize, 8) else @as(usize, 4))) |i| setLane32(&out, i, c.fpu.F32.roundInt(getLane32(src, i), rm, nx, &fl)),
+                0x08 => for (0..(if (is_256) @as(usize, 8) else @as(usize, 4))) |i| setLane32(&out, i, so.round32(r, getLane32(src, i), rm, nx)),
                 0x09 => for (0..(if (is_256) @as(usize, 4) else @as(usize, 2))) |i| {
-                    out[i] = c.fpu.F64.roundInt(src[i], rm, nx, &fl);
+                    out[i] = so.round64(r, src[i], rm, nx);
                 },
-                0x0a => setLane32(&out, 0, c.fpu.F32.roundInt(getLane32(src, 0), rm, nx, &fl)),
-                0x0b => out[0] = c.fpu.F64.roundInt(src[0], rm, nx, &fl),
+                0x0a => setLane32(&out, 0, so.round32(r, getLane32(src, 0), rm, nx)),
+                0x0b => out[0] = so.round64(r, src[0], rm, nx),
                 else => unreachable,
             }
-            so.mergeMxcsr(r, fl);
             writeVec(r, dst, is_vex, l, out);
             return .next;
         },
         0x0f => {
             const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
             const b = try readVecRm(s, insn, next_rip, is_256);
-            var out: [4]u64 = .{ 0, 0, 0, 0 };
-            for (0..(if (is_256) @as(usize, 2) else @as(usize, 1))) |l128| {
-                const base = l128 * 16;
-                for (0..16) |i| {
-                    const idx = i + @as(usize, imm);
-                    const val: u8 = if (idx < 16) getLane8(b, base + idx) else if (idx < 32) getLane8(a, base + idx - 16) else 0;
-                    setLane8(&out, base + i, val);
-                }
-            }
+            const out = alignRight(a, b, nbytes, imm);
             writeVec(r, dst, is_vex, l, out);
             return .next;
         },
@@ -1899,10 +2041,10 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             const src = c.getYmm(r, dst);
             if (insn.op == 0x14) {
                 const v = getLane8(src, @truncate(imm & 15));
-                if (insn.isReg()) c.setGpr(r, insn.rmField(), 32, true, v) else try c.writeMem(s, u8, try d.effectiveAddress(s, insn, next_rip), v);
+                if (insn.isReg()) c.setGpr(r, insn.rmField(), 32, true, v) else try c.writeMemNoAlign(s, u8, try d.effectiveAddress(s, insn, next_rip), v);
             } else if (insn.op == 0x15) {
                 const v = getLane16(src, @truncate(imm & 7));
-                if (insn.isReg()) c.setGpr(r, insn.rmField(), 32, true, v) else try c.writeMem(s, u16, try d.effectiveAddress(s, insn, next_rip), v);
+                if (insn.isReg()) c.setGpr(r, insn.rmField(), 32, true, v) else try c.writeMemNoAlign(s, u16, try d.effectiveAddress(s, insn, next_rip), v);
             } else if (insn.op == 0x16) {
                 if (w or insn.rexW()) {
                     const v = src[@intCast(imm & 1)];
@@ -1948,7 +2090,8 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 writeVec(r, insn.rmField(), true, 0, .{ out[0], out[1], 0, 0 });
             } else {
                 const va = try d.effectiveAddress(s, insn, next_rip);
-                if (is_256) try c.writeMem128(s, va, .{ out[0], out[1] }) else try c.writeMem(s, u64, va, out[0]);
+                if (((r.mxcsr & 0x3f) & ~(r.mxcsr >> 7)) != 0) return c.fpe(s, simdSignalCode(r.mxcsr));
+                if (is_256) try c.writeMem128(s, va, .{ out[0], out[1] }) else try c.writeMemNoAlign(s, u64, va, out[0]);
             }
             return .next;
         },
@@ -1958,7 +2101,7 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 const v: u8 = @truncate(try alu.readRm(s, insn, next_rip, if (insn.isReg()) 32 else 8));
                 setLane8(&out, @truncate(imm & 15), v);
             } else if (insn.op == 0x21) {
-                const v = try readScalar32(s, insn, next_rip);
+                const v = if (insn.isReg()) getLane32(c.getYmm(r, insn.rmField()), (imm >> 6) & 3) else try readScalar32(s, insn, next_rip);
                 setLane32(&out, @truncate((imm >> 4) & 3), v);
                 const zero_mask = imm & 0xf;
                 for (0..4) |i| {
@@ -1972,6 +2115,52 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 setLane32(&out, @truncate(imm & 3), v);
             }
             writeVec(r, dst, is_vex, 0, out);
+            return .next;
+        },
+        0x40, 0x41 => {
+            if (pp != 1 or (!is_vex and !c.has(s, .sse4_1)) or (insn.op == 0x41 and is_256)) return c.ill(s, insn.rawWord());
+            const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
+            const b = try readVecRm(s, insn, next_rip, is_256);
+            var out: [4]u64 = @splat(0);
+            for (0..nbytes / 16) |lane| {
+                if (insn.op == 0x40) {
+                    var prod: [4]u32 = @splat(0);
+                    for (0..4) |i| {
+                        if ((imm & (@as(u8, 0x10) << @intCast(i))) != 0) prod[i] = so.f32Op(r, getLane32(a, lane * 4 + i), getLane32(b, lane * 4 + i), .mul);
+                    }
+                    const sum = so.f32Op(r, so.f32Op(r, prod[0], prod[1], .add), so.f32Op(r, prod[2], prod[3], .add), .add);
+                    for (0..4) |i| setLane32(&out, lane * 4 + i, if ((imm & (@as(u8, 1) << @intCast(i))) != 0) sum else 0);
+                } else {
+                    const p0 = if ((imm & 0x10) != 0) so.f64Op(r, a[0], b[0], .mul) else @as(u64, 0);
+                    const p1 = if ((imm & 0x20) != 0) so.f64Op(r, a[1], b[1], .mul) else @as(u64, 0);
+                    const sum = so.f64Op(r, p0, p1, .add);
+                    out[0] = if ((imm & 1) != 0) sum else 0;
+                    out[1] = if ((imm & 2) != 0) sum else 0;
+                }
+            }
+            writeVec(r, dst, is_vex, l, out);
+            return .next;
+        },
+        0x42 => {
+            if (pp != 1 or (!is_vex and !c.has(s, .sse4_1)) or (is_256 and !c.has(s, .avx2))) return c.ill(s, insn.rawWord());
+            const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
+            const b = try readVecRm(s, insn, next_rip, is_256);
+            var out: [4]u64 = @splat(0);
+            for (0..nbytes / 16) |lane| {
+                const ctrl = imm >> @as(u3, @intCast(lane * 3));
+                const ao = lane * 16 + ((ctrl >> 2) & 1) * 4;
+                const bo = lane * 16 + (ctrl & 3) * 4;
+                for (0..8) |i| {
+                    var sum: u16 = 0;
+                    for (0..4) |j| {
+                        const x = getLane8(a, ao + i + j);
+                        const y = getLane8(b, bo + j);
+                        sum += @max(x, y) - @min(x, y);
+                    }
+                    setLane16(&out, lane * 8 + i, sum);
+                }
+            }
+            writeVec(r, dst, is_vex, l, out);
             return .next;
         },
         0x44 => {
@@ -2003,6 +2192,7 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             const a = c.getXmm(r, dst);
             const bf = try readVecRm(s, insn, next_rip, false);
             so.pcmpStr(r, a, .{ bf[0], bf[1] }, imm, insn.op <= 0x61, (insn.op & 1) == 0, insn);
+            if (is_vex and (insn.op & 1) == 0) c.zeroYmmHi(r, 0);
             return .next;
         },
         0xcc => {
@@ -2025,7 +2215,7 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
 
 fn execGather(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool, vvvv: u4, w: bool) c.Error!c.Exit {
     _ = next_rip;
-    if (insn.isReg() or !insn.has_sib) return c.ill(s, insn.rawWord());
+    if (insn.isReg() or !insn.has_sib or insn.addr_size == 16) return c.ill(s, insn.rawWord());
     const dst = insn.regField();
     const vidx_reg: u4 = (@as(u4, insn.rexX()) << 3) | @as(u4, @truncate((insn.sib >> 3) & 7));
     if (dst == vvvv or dst == vidx_reg or vvvv == vidx_reg) return c.ill(s, insn.rawWord());
@@ -2034,7 +2224,7 @@ fn execGather(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool, vvvv: u4, w: b
     const base_va: u64 = if (has_base) c.getAddrReg(s.r, base_reg, insn.addr_size) else 0;
     const scale: u6 = @truncate(insn.sib >> 6);
     const disp: u64 = @bitCast(insn.disp);
-    const seg_base = c.segBase(s.r, insn.seg);
+    const segment = d.effectiveSegment(insn);
 
     const idx_vec = c.getYmm(s.r, vidx_reg);
     var dst_vec = c.getYmm(s.r, dst);
@@ -2043,20 +2233,39 @@ fn execGather(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool, vvvv: u4, w: b
     const elem_64 = w;
     const count: usize = if (!idx_64 and !elem_64) (if (is_256) 8 else 4) else if (idx_64 and !elem_64) (if (is_256) 4 else 2) else if (!idx_64 and elem_64) (if (is_256) 4 else 2) else (if (is_256) 4 else 2);
 
+    // Normalize the mask before the first access, then commit each completed
+    // element. A fault must leave the gather restartable with partial progress.
+    for (0..count) |i| {
+        if (elem_64) {
+            mask_vec[i] = if ((mask_vec[i] >> 63) != 0) std.math.maxInt(u64) else 0;
+        } else {
+            setLane32(&mask_vec, i, if ((getLane32(mask_vec, i) >> 31) != 0) std.math.maxInt(u32) else 0);
+        }
+    }
+    if (idx_64 and !elem_64 and !is_256) {
+        dst_vec[1] = 0;
+        mask_vec[1] = 0;
+    }
+    const out_l: u1 = if (is_256 and !(idx_64 and !elem_64)) 1 else 0;
+    writeVec(s.r, dst, true, out_l, dst_vec);
+    writeVec(s.r, vvvv, true, out_l, mask_vec);
+
     for (0..count) |i| {
         const mbit = if (elem_64) (mask_vec[i] >> 63) != 0 else (getLane32(mask_vec, i) >> 31) != 0;
         if (!mbit) continue;
         const raw_idx: i64 = if (idx_64) @bitCast(idx_vec[i]) else @as(i32, @bitCast(getLane32(idx_vec, i)));
-        var va = base_va +% (@as(u64, @bitCast(raw_idx)) << scale) +% disp +% seg_base;
+        var va = base_va +% (@as(u64, @bitCast(raw_idx)) << scale) +% disp;
         if (insn.addr_size == 32) va &= 0xffff_ffff;
-        va = try c.checkAccessVa(s, va);
+        va = try c.checkAccessVa(s, c.segmentAddress(s, segment, va));
         if (elem_64) {
-            dst_vec[i] = try c.readMem(s, u64, va);
+            dst_vec[i] = try c.readMemNoAlign(s, u64, va);
             mask_vec[i] = 0;
         } else {
-            setLane32(&dst_vec, i, try c.readMem(s, u32, va));
+            setLane32(&dst_vec, i, try c.readMemNoAlign(s, u32, va));
             setLane32(&mask_vec, i, 0);
         }
+        writeVec(s.r, dst, true, out_l, dst_vec);
+        writeVec(s.r, vvvv, true, out_l, mask_vec);
     }
     if (is_256 and idx_64 and !elem_64) {
         dst_vec[2] = 0;
@@ -2064,7 +2273,6 @@ fn execGather(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool, vvvv: u4, w: b
         mask_vec[2] = 0;
         mask_vec[3] = 0;
     }
-    const out_l: u1 = if (is_256 and !(idx_64 and !elem_64)) 1 else 0;
     writeVec(s.r, dst, true, out_l, dst_vec);
     writeVec(s.r, vvvv, true, out_l, mask_vec);
     return .next;
@@ -2078,7 +2286,7 @@ fn execFma(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool, l: u1, vvvv: u4, 
     const is_scalar = !is_alt and (low & 1) != 0;
     const d_v = c.getYmm(r, dst);
     const v_v = c.getYmm(r, vvvv);
-    const m_v = try readVecRm(s, insn, next_rip, is_256 and !is_scalar);
+    const m_v = try readVecBytes(s, insn, next_rip, if (is_scalar) (if (w) @as(u8, 8) else 4) else if (is_256) 32 else 16);
 
     const sel_ops = switch (insn.op & 0xf0) {
         0x90 => .{ d_v, m_v, v_v },
@@ -2097,14 +2305,14 @@ fn execFma(s: c.St, insn: d.Insn, next_rip: u64, is_256: bool, l: u1, vvvv: u4, 
     for (0..count) |i| {
         const neg_c = if (is_alt) (if (low == 0x06) (i & 1) == 0 else (i & 1) != 0) else base_c_neg;
         if (w) {
-            const x = if (prod_neg) oa[i] ^ 0x8000_0000_0000_0000 else oa[i];
+            const x = if (prod_neg and !c.fpu.F64.isNan(oa[i])) oa[i] ^ 0x8000_0000_0000_0000 else oa[i];
             const y = ob[i];
-            const z = if (neg_c) oc[i] ^ 0x8000_0000_0000_0000 else oc[i];
+            const z = if (neg_c and !c.fpu.F64.isNan(oc[i])) oc[i] ^ 0x8000_0000_0000_0000 else oc[i];
             out[i] = so.f64Fma(r, x, y, z);
         } else {
-            const x = if (prod_neg) getLane32(oa, i) ^ 0x8000_0000 else getLane32(oa, i);
+            const x = if (prod_neg and !c.fpu.F32.isNan(getLane32(oa, i))) getLane32(oa, i) ^ 0x8000_0000 else getLane32(oa, i);
             const y = getLane32(ob, i);
-            const z = if (neg_c) getLane32(oc, i) ^ 0x8000_0000 else getLane32(oc, i);
+            const z = if (neg_c and !c.fpu.F32.isNan(getLane32(oc, i))) getLane32(oc, i) ^ 0x8000_0000 else getLane32(oc, i);
             setLane32(&out, i, so.f32Fma(r, x, y, z));
         }
     }

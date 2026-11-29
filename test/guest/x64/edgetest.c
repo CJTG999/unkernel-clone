@@ -16,6 +16,21 @@ static int check_cpuid_v3(void) {
     return 1;
 }
 
+#define STACK_OVERRIDE(name, setup, insn, readback) \
+__attribute__((noinline)) static void name(void) { \
+    int64_t delta; uint64_t value; \
+    __asm__ volatile("mov %%rsp, %%r11; sub $128, %%rsp; " \
+        "movq $0, -8(%%rsp); movq $0, (%%rsp); movq $0, 8(%%rsp); " \
+        "movabs $0x1122334455667788, %%rax; " setup \
+        "mov %%rsp, %%r10; " insn "; mov %%rsp, %0; sub %%r10, %0; " readback \
+        "; mov %%r11, %%rsp" : "=&r"(delta), "=&r"(value) : : "rax", "r10", "r11", "cc", "memory"); \
+    printf(#name " delta=%lld value=%016llx\n", (long long)delta, (unsigned long long)value); \
+}
+STACK_OVERRIDE(push_imm66_rexw, "", ".byte 0x66,0x48,0x68; .long 0x12345678", "mov (%%rsp), %1")
+STACK_OVERRIDE(push_reg66_rexw, "", ".byte 0x66,0x48,0x50", "mov (%%rsp), %1")
+STACK_OVERRIDE(pop_reg66_rexw, "push %%rax; ", ".byte 0x66,0x48,0x58", "mov %%rax, %1")
+STACK_OVERRIDE(pushf66_rexw, "pushq $0x202; popfq; ", ".byte 0x66,0x48,0x9c", "mov (%%rsp), %1")
+
 int main(void) {
     uint32_t xeax, xedx;
     __asm__ volatile("xgetbv" : "=a"(xeax), "=d"(xedx) : "c"(0));
@@ -46,5 +61,13 @@ int main(void) {
     smc[1] = 0x02;
     uint32_t r2 = fn_smc();
     printf("smc=%u,%u\n", r1, r2);
+    uint64_t before_call, in_call, return_pc, expected_pc;
+    __asm__ volatile("mov %%rsp, %0; .byte 0x66; call 1f; 2: jmp 3f; "
+                     "1: mov %%rsp, %1; mov (%%rsp), %2; ret; "
+                     "3: lea 2b(%%rip), %3"
+                     : "=&r"(before_call), "=&r"(in_call), "=&r"(return_pc), "=&r"(expected_pc)
+                     : : "memory");
+    printf("call66_stack=%llu return_pc=%u\n", (unsigned long long)(before_call - in_call), return_pc == expected_pc);
+    push_imm66_rexw(); push_reg66_rexw(); pop_reg66_rexw(); pushf66_rexw();
     return 0;
 }

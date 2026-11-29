@@ -288,7 +288,8 @@ pub fn decode(reader: anytype, is_compat: bool) DecodeError!Insn {
         insn.modrm = try readByte(reader, &insn);
         const m = insn.mod();
         const rm = insn.modrm & 7;
-        if (m != 3) {
+        // MOV CR/DR always names a register; ModR/M.mod is ignored.
+        if (m != 3 and !(insn.map == .of and insn.op >= 0x20 and insn.op <= 0x23)) {
             if (insn.addr_size == 16) {
                 if (m == 0 and rm == 6) {
                     insn.disp = @as(i16, @bitCast(try readN(reader, &insn, u16)));
@@ -358,16 +359,20 @@ pub fn decode(reader: anytype, is_compat: bool) DecodeError!Insn {
 fn computeOpSize(insn: *const Insn) u8 {
     if (insn.is_vex) return if (insn.vex_w == 1) 64 else 32;
     if (insn.map == .one) {
+        if (!insn.is_compat and (insn.op == 0xe8 or insn.op == 0xe9)) return 64;
         switch (insn.op) {
             0x68, 0x6a, 0x8f, 0x50...0x5f, 0x9c, 0x9d, 0xc2, 0xc3, 0xe8, 0xe9, 0xeb, 0xe0...0xe3 => {
+                if (!insn.is_compat and insn.rexW()) return 64;
                 if (insn.p_66) return 16;
                 return if (insn.is_compat) 32 else 64;
             },
             else => {},
         }
     } else if (insn.map == .of) {
+        if (!insn.is_compat and insn.op >= 0x80 and insn.op <= 0x8f) return 64;
         switch (insn.op) {
             0xa0, 0xa1, 0xa8, 0xa9, 0x80...0x8f => {
+                if (!insn.is_compat and insn.rexW()) return 64;
                 if (insn.p_66) return 16;
                 return if (insn.is_compat) 32 else 64;
             },
@@ -391,27 +396,11 @@ fn hasModrm(insn: *const Insn) bool {
     }
     return switch (insn.map) {
         .one => switch (insn.op) {
-            0x00...0x03, 0x08...0x0b, 0x10...0x13, 0x18...0x1b,
-            0x20...0x23, 0x28...0x2b, 0x30...0x33, 0x38...0x3b,
-            0x62, 0x63, 0x69, 0x6b,
-            0x80...0x8f,
-            0xc0, 0xc1, 0xc4, 0xc5, 0xc6, 0xc7,
-            0xd0...0xd3,
-            0xd8...0xdf,
-            0xf6, 0xf7, 0xfe, 0xff => true,
+            0x00...0x03, 0x08...0x0b, 0x10...0x13, 0x18...0x1b, 0x20...0x23, 0x28...0x2b, 0x30...0x33, 0x38...0x3b, 0x62, 0x63, 0x69, 0x6b, 0x80...0x8f, 0xc0, 0xc1, 0xc4, 0xc5, 0xc6, 0xc7, 0xd0...0xd3, 0xd8...0xdf, 0xf6, 0xf7, 0xfe, 0xff => true,
             else => false,
         },
         .of => switch (insn.op) {
-            0x00...0x03, 0x0d, 0x10...0x1f,
-            0x20...0x23, 0x28...0x2f,
-            0x38, 0x3a,
-            0x40...0x4f,
-            0x50...0x76,
-            0x78...0x7f,
-            0x90...0x9f,
-            0xa3, 0xa4, 0xa5, 0xab, 0xac, 0xad, 0xae, 0xaf,
-            0xb0...0xc7,
-            0xd0...0xff => true,
+            0x00...0x03, 0x0d, 0x10...0x1f, 0x20...0x23, 0x28...0x2f, 0x38, 0x3a, 0x40...0x4f, 0x50...0x76, 0x78...0x7f, 0x90...0x9f, 0xa3, 0xa4, 0xa5, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0...0xc7, 0xd0...0xfe => true,
             else => false,
         },
         .of38, .of3a => true,
@@ -436,17 +425,8 @@ fn immKind(insn: *const Insn) ImmKind {
     }
     return switch (insn.map) {
         .one => switch (insn.op) {
-            0x04, 0x0c, 0x14, 0x1c, 0x24, 0x2c, 0x34, 0x3c,
-            0x6a, 0x6b,
-            0x70...0x7f,
-            0x80, 0x82, 0x83,
-            0xa8,
-            0xb0...0xb7,
-            0xc0, 0xc1, 0xc6, 0xcd,
-            0xd4, 0xd5,
-            0xe0...0xe7, 0xeb => .i8,
-            0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d,
-            0x68, 0x69, 0x81, 0xa9, 0xc7, 0xe8, 0xe9 => .iz,
+            0x04, 0x0c, 0x14, 0x1c, 0x24, 0x2c, 0x34, 0x3c, 0x6a, 0x6b, 0x70...0x7f, 0x80, 0x82, 0x83, 0xa8, 0xb0...0xb7, 0xc0, 0xc1, 0xc6, 0xcd, 0xd4, 0xd5, 0xe0...0xe7, 0xeb => .i8,
+            0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d, 0x68, 0x69, 0x81, 0xa9, 0xc7, 0xe8, 0xe9 => .iz,
             0xb8...0xbf => .iv,
             0xa0...0xa3 => .moffs,
             0xc2, 0xca => .i16,
@@ -466,6 +446,23 @@ fn immKind(insn: *const Insn) ImmKind {
     };
 }
 
+pub fn dataSegment(insn: Insn) u8 {
+    return if (insn.seg >= 5 or (insn.is_compat and insn.seg != 0)) insn.seg else 4;
+}
+
+pub fn effectiveSegment(insn: Insn) u8 {
+    if (insn.map == .one and insn.op == 0x8d) return 0; // LEA never uses a segment.
+    if (insn.seg >= 5 or (insn.is_compat and insn.seg != 0)) return insn.seg;
+    if (!insn.has_modrm) return 4;
+    if (insn.addr_size == 16) {
+        const rm = insn.modrm & 7;
+        return if (rm == 2 or rm == 3 or (rm == 6 and insn.mod() != 0)) 3 else 4;
+    }
+    const base = if (insn.has_sib) (insn.sib & 7) else (insn.modrm & 7);
+    if (base == 5 and insn.mod() == 0) return 4;
+    return if (base == 4 or base == 5) 3 else 4;
+}
+
 pub fn effectiveAddressRaw(r: *const c.Regs, insn: Insn, next_rip: u64) u64 {
     var base: u64 = 0;
     if (insn.addr_size == 16) {
@@ -483,7 +480,7 @@ pub fn effectiveAddressRaw(r: *const c.Regs, insn: Insn, next_rip: u64) u64 {
             else => unreachable,
         };
         const off: u64 = (base +% @as(u64, @bitCast(insn.disp))) & 0xffff;
-        return off +% c.segBase(r, insn.seg);
+        return off +% c.segBase(r, effectiveSegment(insn));
     }
     const m = insn.mod();
     const rm = insn.modrm & 7;
@@ -509,21 +506,25 @@ pub fn effectiveAddressRaw(r: *const c.Regs, insn: Insn, next_rip: u64) u64 {
         addr = c.getAddrReg(r, insn.rmField(), insn.addr_size) +% @as(u64, @bitCast(insn.disp));
     }
     if (insn.addr_size == 32) addr &= 0xffff_ffff;
-    return addr +% c.segBase(r, insn.seg);
+    return addr +% c.segBase(r, effectiveSegment(insn));
 }
 
 pub fn effectiveAddress(s: c.St, insn: Insn, next_rip: u64) c.Error!u64 {
+    s.priv().mem_segment = effectiveSegment(insn);
     const va = effectiveAddressRaw(s.r, insn, next_rip);
     return c.checkAccessVa(s, va);
 }
 
 pub fn step(s: c.St) c.Error!c.Exit {
+    c.beginInstruction(s);
     const start_rip = c.maskVa(s.r, s.r.rip);
+    _ = try c.checkAccessVa(s, start_rip);
     var reader: CpuReader = .{ .cpu = s.m, .pc = start_rip, .is_compat = s.r.is_compat != 0 };
     const insn = decode(&reader, s.r.is_compat != 0) catch |e| switch (e) {
         error.PageFault => return error.PageFault,
-        error.TooLong, error.InvalidVex => return c.ill(s, 0),
-        error.CrossPage => unreachable,
+        error.TooLong => return c.gpf(s),
+        error.InvalidVex => return c.ill(s, 0),
+        error.CrossPage, error.GeneralProtection, error.StackSegment, error.AlignmentCheck => unreachable,
     };
     const next_rip = c.maskVa(s.r, start_rip +% insn.len);
     const ex = try execInsn(s, insn, next_rip);
@@ -532,6 +533,18 @@ pub fn step(s: c.St) c.Error!c.Exit {
 }
 
 pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
+    c.beginInstruction(s);
+    const old_flags = s.r.rflags;
+    defer if (((old_flags ^ s.r.rflags) & 0x100) != 0) {
+        s.priv().debug_changed = true;
+    };
+    // REP compares retain flags from completed iterations. Other faulting
+    // instructions must not expose arithmetic flags calculated before a store.
+    const string = insn.map == .one and (insn.op >= 0xa4 and insn.op <= 0xaf) and insn.op != 0xa8 and insn.op != 0xa9;
+    errdefer if (!string) {
+        s.r.rflags = old_flags;
+    };
+    if (!validEncoding(insn)) return c.ill(s, insn.rawWord());
     if (insn.is_vex) {
         if (insn.map == .of38) {
             switch (insn.op) {
@@ -541,6 +554,7 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
         } else if (insn.map == .of3a and insn.op == 0xf0) {
             return alu.execVexRorx(s, insn, next_rip);
         } else if (insn.map == .of and insn.op == 0xae) {
+            if (!c.has(s, .avx) or (s.r.xcr0 & 6) != 6) return c.ill(s, insn.rawWord());
             return ctrl.execGrp15(s, insn, next_rip);
         }
         return sse_avx.execVex(s, insn, next_rip);
@@ -548,11 +562,11 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
 
     switch (insn.map) {
         .one => switch (insn.op) {
-            0x00...0x05, 0x08...0x0d, 0x10...0x15, 0x18...0x1d,
-            0x20...0x25, 0x28...0x2d, 0x30...0x35, 0x38...0x3d => return alu.execAlu(s, insn, next_rip),
+            0x00...0x05, 0x08...0x0d, 0x10...0x15, 0x18...0x1d, 0x20...0x25, 0x28...0x2d, 0x30...0x35, 0x38...0x3d => return alu.execAlu(s, insn, next_rip),
             0x27, 0x2f, 0x37, 0x3f => return alu.execBcd(s, insn),
             0x40...0x4f => return alu.execIncDec32(s, insn),
             0x50...0x5f => return ctrl.execPushPopReg(s, insn),
+            0x06, 0x07, 0x0e, 0x16, 0x17, 0x1e, 0x1f => return ctrl.execPushPopSeg(s, insn),
             0x60, 0x61 => return alu.execPushaPopa(s, insn),
             0x62 => return alu.execBound(s, insn, next_rip),
             0x63 => return if (insn.is_compat) alu.execArpl(s, insn, next_rip) else alu.execMovsxd(s, insn, next_rip),
@@ -568,6 +582,7 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
             0x8f => return ctrl.execPopRm(s, insn, next_rip),
             0x90...0x97 => return alu.execXchgAcc(s, insn),
             0x98, 0x99 => return alu.execSignExt(s, insn),
+            0x9a, 0xea => return ctrl.execFarBranch(s, insn, next_rip),
             0x9b => return x87.execWait(s),
             0x9c, 0x9d => return ctrl.execFlagsStack(s, insn),
             0x9e, 0x9f => return alu.execSahfLahf(s, insn),
@@ -577,16 +592,19 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
             0xb0...0xbf => return alu.execMovImm(s, insn),
             0xc0, 0xc1 => return alu.execShift(s, insn, next_rip),
             0xc2, 0xc3 => return ctrl.execRet(s, insn),
+            0xca, 0xcb, 0xcf => return ctrl.execFarReturn(s, insn),
             0xc4, 0xc5 => return ctrl.execLesLds(s, insn, next_rip),
             0xc6, 0xc7 => return alu.execMovRmImm(s, insn, next_rip),
             0xc8, 0xc9 => return alu.execEnterLeave(s, insn),
-            0xcc => return c.bp(s),
+            0xcc, 0xf1 => return c.bp(s, next_rip, insn.op),
             0xcd => return ctrl.execInt(s, insn, next_rip),
+            0xce => return if (!insn.is_compat) c.ill(s, insn.rawWord()) else if ((s.r.rflags & c.OF) != 0) c.exception(s, 4, 0, next_rip) else .next,
             0xd0...0xd3 => return alu.execShift(s, insn, next_rip),
             0xd4, 0xd5 => return alu.execAamAad(s, insn),
             0xd6 => return alu.execSalc(s, insn),
             0xd7 => return alu.execXlat(s, insn),
             0xd8...0xdf => return x87.exec(s, insn, next_rip),
+            0x6c...0x6f, 0xe4...0xe7, 0xec...0xef, 0xf4 => return c.gpf(s),
             0xe0...0xe3 => return ctrl.execLoopJcxz(s, insn, next_rip),
             0xe8, 0xe9, 0xeb => return ctrl.execBranchRel(s, insn, next_rip),
             0xf5, 0xf8...0xfd => return alu.execFlagBit(s, insn),
@@ -597,10 +615,15 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
         },
         .of => switch (insn.op) {
             0x05 => return ctrl.execSyscall(s, insn, next_rip),
+            0x06, 0x08, 0x09, 0x30, 0x32, 0x33, 0x35 => return c.gpf(s),
+            0x07 => return if (insn.is_compat) c.ill(s, insn.rawWord()) else c.gpf(s),
+            0x20...0x23 => return ctrl.execMovSystem(s, insn),
+            0x00 => return ctrl.execGrp6(s, insn, next_rip),
+            0x02, 0x03 => return ctrl.execDescriptorQuery(s, insn, next_rip),
             0x0b, 0xb9, 0xff => return c.ill(s, insn.rawWord()),
             0x0d, 0x18 => return .next,
             0x10...0x17, 0x28...0x2f, 0x50...0x76, 0x77, 0x78...0x7f, 0xc2, 0xc4...0xc6, 0xd0...0xfe => return sse_avx.execLegacy(s, insn, next_rip),
-            0x1c...0x1f => return .next,
+            0x19...0x1f => return .next,
             0x31 => return ctrl.execRdtsc(s, false),
             0x34 => return ctrl.execSysenter(s, insn, next_rip),
             0x40...0x4f => return alu.execCmovcc(s, insn, next_rip),
@@ -631,4 +654,39 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
         },
         .of3a => return sse_avx.execLegacy(s, insn, next_rip),
     }
+}
+
+// Constraints shared by the reference executor and decoded/JIT specialization.
+// An optimized handler must not turn an architecturally invalid form into an op.
+pub fn validEncoding(insn: Insn) bool {
+    if (insn.p_lock) {
+        if (!insn.has_modrm or insn.isReg()) return false;
+        const sub = (insn.modrm >> 3) & 7;
+        return switch (insn.map) {
+            .one => switch (insn.op) {
+                0x00, 0x01, 0x08, 0x09, 0x10, 0x11, 0x18, 0x19, 0x20, 0x21, 0x28, 0x29, 0x30, 0x31, 0x86, 0x87 => true,
+                0x80...0x83 => sub != 7,
+                0xf6, 0xf7 => sub == 2 or sub == 3,
+                0xfe, 0xff => sub <= 1,
+                else => false,
+            },
+            .of => switch (insn.op) {
+                0xab, 0xb0, 0xb1, 0xb3, 0xbb, 0xc0, 0xc1 => true,
+                0xba => sub >= 5,
+                0xc7 => sub == 1,
+                else => false,
+            },
+            else => false,
+        };
+    }
+    if (insn.is_vex) {
+        if (insn.map == .of and insn.op == 0xae) {
+            const sub = (insn.modrm >> 3) & 7;
+            return !insn.isReg() and (sub == 2 or sub == 3) and insn.vex_pp == 0 and insn.vex_l == 0 and insn.vex_vvvv == 0;
+        }
+        if (insn.map == .of and insn.op == 0x77) return insn.vex_pp == 0 and insn.vex_vvvv == 0;
+        if (insn.map == .of38 and (insn.op == 0x0e or insn.op == 0x0f)) return insn.vex_pp == 1 and insn.vex_vvvv == 0 and insn.vex_w == 0;
+        if (insn.map == .of3a and (insn.op == 0x20 or insn.op == 0x21 or insn.op == 0x22)) return insn.vex_pp == 1 and insn.vex_l == 0;
+    }
+    return true;
 }

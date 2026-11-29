@@ -218,6 +218,10 @@ fn vecOpEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecKind, imm: 
 }
 
 pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
+    if (!d.validEncoding(insn)) return .{
+        .op = .{ .h = .generic, .sz = if (insn.is_compat) 1 else 0, .len = insn.len, .off = off, .imm = raw_off },
+        .ends = true,
+    };
     const next_raw = if (insn.is_compat) (pc +% insn.len) & 0xffff_ffff else (pc +% insn.len);
 
     if (!insn.is_vex and insn.map == .one) {
@@ -240,11 +244,11 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = false,
                 };
             },
-            0x50...0x57 => if (!insn.p_66) {
-                return .{ .op = .{ .h = .push_r, .d = insn.opReg(), .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .off = off }, .ends = false };
+            0x50...0x57 => if (insn.op_size != 16) {
+                return .{ .op = .{ .h = .push_r, .d = insn.opReg(), .sz = insn.op_size, .len = insn.len, .off = off }, .ends = false };
             },
-            0x58...0x5f => if (!insn.p_66) {
-                return .{ .op = .{ .h = .pop_r, .d = insn.opReg(), .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .off = off }, .ends = false };
+            0x58...0x5f => if (insn.op_size != 16) {
+                return .{ .op = .{ .h = .pop_r, .d = insn.opReg(), .sz = insn.op_size, .len = insn.len, .off = off }, .ends = false };
             },
             0x63 => if (!insn.is_compat and (insn.op_size == 32 or insn.op_size == 64)) {
                 if (insn.isReg()) {
@@ -302,7 +306,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .target = tgt,
                 };
             },
-            0xe9, 0xeb => if (!insn.p_66) {
+            0xe9, 0xeb => if (!insn.p_66 or !insn.is_compat) {
                 const rel = if (insn.op == 0xeb) sextVal(insn.imm, 8) else sextVal(insn.imm, 32);
                 const tgt = if (insn.is_compat) (next_raw +% rel) & 0xffff_ffff else (next_raw +% rel);
                 return .{
@@ -311,7 +315,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .target = tgt,
                 };
             },
-            0xe8 => if (!insn.p_66) {
+            0xe8 => if (!insn.p_66 or !insn.is_compat) {
                 const rel = sextVal(insn.imm, 32);
                 const tgt = if (insn.is_compat) (next_raw +% rel) & 0xffff_ffff else (next_raw +% rel);
                 return .{
@@ -423,7 +427,10 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     const raw_cnt: u8 = if (insn.op == 0xd1) 1 else @truncate(insn.imm);
                     const cnt = raw_cnt & (if (insn.op_size == 64) @as(u8, 63) else @as(u8, 31));
                     if (cnt == 0) {
-                        return .{ .op = .{ .h = .nop, .len = insn.len, .off = off }, .ends = false };
+                        return .{ .op = if (insn.op_size == 32)
+                            .{ .h = .mov_rr, .d = insn.rmField(), .e = insn.rmField(), .sz = 32, .len = insn.len, .off = off }
+                        else
+                            .{ .h = .nop, .len = insn.len, .off = off }, .ends = false };
                     }
                     return .{
                         .op = .{ .h = .shift_ri, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = kind, .off = off, .imm = cnt },
@@ -452,20 +459,34 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         .op = .{ .h = .inc_dec_r, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = sub, .off = off },
                         .ends = false,
                     };
-                } else if (sub == 2 and !insn.p_66) {
+                } else if (sub == 2 and (!insn.p_66 or !insn.is_compat)) {
                     return .{
                         .op = .{ .h = .call_r, .d = insn.rmField(), .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .off = off },
                         .ends = true,
                     };
-                } else if (sub == 4 and !insn.p_66) {
+                } else if (sub == 4 and (!insn.p_66 or !insn.is_compat)) {
                     return .{
                         .op = .{ .h = .jmp_r, .d = insn.rmField(), .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .off = off },
                         .ends = true,
                     };
                 }
             },
-            0x01, 0x03, 0x09, 0x0b, 0x11, 0x13, 0x19, 0x1b,
-            0x21, 0x23, 0x29, 0x2b, 0x31, 0x33, 0x39, 0x3b,
+            0x01,
+            0x03,
+            0x09,
+            0x0b,
+            0x11,
+            0x13,
+            0x19,
+            0x1b,
+            0x21,
+            0x23,
+            0x29,
+            0x2b,
+            0x31,
+            0x33,
+            0x39,
+            0x3b,
             => if (insn.isReg() and !insn.p_lock and (insn.op_size == 32 or insn.op_size == 64)) {
                 const opk: u8 = @truncate((insn.op >> 3) & 7);
                 const to_reg = (insn.op & 2) != 0;
@@ -505,7 +526,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = false,
                 };
             },
-            0x80...0x8f => if (!insn.p_66) {
+            0x80...0x8f => if (!insn.p_66 or !insn.is_compat) {
                 const rel = sextVal(insn.imm, 32);
                 const tgt = if (insn.is_compat) (next_raw +% rel) & 0xffff_ffff else (next_raw +% rel);
                 return .{

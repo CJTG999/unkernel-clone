@@ -175,8 +175,16 @@ fn generic(e: *Emit, o: Op, at: At, raw_off: u16) void {
     e.op(W.i64_eq);
     e.open(W.@"if", W.void_t);
     const nxt_key = nextPc(o, at.pc);
-    if (e.rg) |rg| {
-        e.regionSide(rg, nxt_key, at.k, at.b);
+    if (e.rg != null) {
+        const refund = at.b.ninsn - (at.k + 1);
+        if (refund > 0) {
+            e.get(jc.l_jl);
+            e.k64(refund);
+            e.op(W.i64_add);
+            e.set(jc.l_jl);
+        }
+        e.exit(nxt_key, jc.code_done_side);
+        e.brExit();
     } else {
         e.exit(nxt_key, jc.code_side + at.k);
         e.brExit();
@@ -227,7 +235,7 @@ fn spill(e: *Emit, u: Use) void {
 }
 
 fn reload(e: *Emit) void {
-    prologue(e, e.use.?.*);
+    loadRegs(e, e.use.?.*);
 }
 
 pub const l_npc = cm.l_npc;
@@ -332,7 +340,7 @@ fn store(e: *Emit, opc: u8, alignment: u8, byte_off: u64, l: u32) void {
     e.mem(opc, alignment, byte_off);
 }
 
-pub fn prologue(e: *Emit, use: Use) void {
+fn loadRegs(e: *Emit, use: Use) void {
     const live = use.read | use.write;
     for (0..16) |s| {
         if (live & (@as(u16, 1) << @intCast(s)) != 0) load(e, W.i64_load, 3, cm.gprOff(@intCast(s)), cm.localGpr(@intCast(s)));
@@ -345,6 +353,25 @@ pub fn prologue(e: *Emit, use: Use) void {
     }
     if (use.fs_read) load(e, W.i64_load, 3, cm.fsbase_off, cm.l_fsbase);
     if (use.flags_read or use.flags_write) load(e, W.i64_load, 3, cm.rflags_off, cm.l_rflags);
+}
+
+pub fn prologue(e: *Emit, use: Use) void {
+    e.get(jc.l_x);
+    e.addr();
+    e.k64(0);
+    e.mem(W.i64_store, 3, @offsetOf(state.Regs, "interrupt_shadow"));
+    // RF only inhibits the resumed instruction. No specialized op sets RF;
+    // IRET executes through the generic control-transfer path.
+    e.get(jc.l_x);
+    e.addr();
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load, 3, cm.rflags_off);
+    e.k64(~@as(u64, 0x10000));
+    e.op(W.i64_and);
+    e.mem(W.i64_store, 3, cm.rflags_off);
+
+    loadRegs(e, use);
 }
 
 pub fn epilogue(e: *Emit, use: Use) void {

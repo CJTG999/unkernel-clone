@@ -382,7 +382,7 @@ pub fn execMovRmImm(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
 
 pub fn execMovMoffs(s: c.St, insn: d.Insn) c.Error!c.Exit {
     const size: u8 = if ((insn.op & 1) == 0) 8 else insn.op_size;
-    const va = try c.checkAccessVa(s, insn.imm +% c.segBase(s.r, insn.seg));
+    const va = try c.checkAccessVa(s, c.segmentAddress(s, d.effectiveSegment(insn), insn.imm));
     if (insn.op <= 0xa1) {
         const v: u64 = switch (size) {
             8 => try c.readMem(s, u8, va),
@@ -507,7 +507,8 @@ pub fn execShift(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const count = raw_cnt & mask_cnt;
     const kind: u3 = @truncate((insn.modrm >> 3) & 7);
     const old_val = try readRm(s, insn, next_rip, size);
-    if (count == 0 and !((kind == 2 or kind == 3) and (raw_cnt & mask_cnt) == 0)) {
+    if (count == 0) {
+        try writeRm(s, insn, next_rip, size, old_val);
         return .next;
     }
     const m = widthMask(size);
@@ -516,9 +517,6 @@ pub fn execShift(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     var v = old_val & m;
     var cf = (s.r.rflags & c.CF) != 0;
     var of = (s.r.rflags & c.OF) != 0;
-    if (count == 0) {
-        return .next;
-    }
     switch (kind) {
         0 => {
             const c_mod = count % size;
@@ -623,7 +621,10 @@ pub fn execShldShrd(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const raw_cnt: u8 = if (is_cl) @truncate(s.r.gpr[c.RCX] & 0xff) else @truncate(insn.imm);
     const count = raw_cnt & (if (size == 64) @as(u8, 63) else @as(u8, 31));
     const dst = try readRm(s, insn, next_rip, size);
-    if (count == 0) return .next;
+    if (count == 0) {
+        try writeRm(s, insn, next_rip, size, dst);
+        return .next;
+    }
     const src = c.getGpr(s.r, insn.regField(), size, insn.has_rex);
     const m = widthMask(size);
     const sb = signBit(size);
@@ -1363,8 +1364,9 @@ pub fn execSalc(s: c.St, insn: d.Insn) c.Exit {
 }
 
 pub fn execXlat(s: c.St, insn: d.Insn) c.Error!c.Exit {
-    const base = c.getAddrReg(s.r, c.RBX, insn.addr_size) +% (s.r.gpr[c.RAX] & 0xff) +% c.segBase(s.r, insn.seg);
-    const va = try c.checkAccessVa(s, if (insn.addr_size == 32) base & 0xffff_ffff else if (insn.addr_size == 16) base & 0xffff else base);
+    const offset = c.getAddrReg(s.r, c.RBX, insn.addr_size) +% (s.r.gpr[c.RAX] & 0xff);
+    const masked = if (insn.addr_size == 32) offset & 0xffff_ffff else if (insn.addr_size == 16) offset & 0xffff else offset;
+    const va = try c.checkAccessVa(s, c.segmentAddress(s, d.effectiveSegment(insn), masked));
     const b = try c.readMem(s, u8, va);
     c.setGpr(s.r, c.RAX, 8, false, b);
     return .next;
@@ -1376,20 +1378,22 @@ pub fn execPushaPopa(s: c.St, insn: d.Insn) c.Error!c.Exit {
     const step: u64 = sz >> 3;
     var sp = s.r.gpr[c.RSP] & 0xffff_ffff;
     if (insn.op == 0x60) {
-        try s.m.probe(sp -% 8 * step, .write);
-        try s.m.probe(sp -% step, .write);
+        const start = c.segmentAddress(s, 3, c.maskVa(s.r, sp -% 8 * step));
+        try c.checkSegmentAccess(s, start, 8 * step, true);
+        try s.m.probe(start, .write);
+        try s.m.probe(c.maskVa(s.r, start +% (8 * step - 1)), .write);
         const orig_sp = sp;
         for (0..8) |i| {
             sp -%= step;
             const v = if (i == 4) orig_sp else c.getGpr(s.r, @intCast(i), sz, false);
-            if (sz == 16) try c.writeMem(s, u16, sp, @truncate(v)) else try c.writeMem(s, u32, sp, @truncate(v));
+            if (sz == 16) try c.writeMem(s, u16, c.segmentAddress(s, 3, sp), @truncate(v)) else try c.writeMem(s, u32, c.segmentAddress(s, 3, sp), @truncate(v));
         }
         c.setGpr(s.r, c.RSP, 32, false, sp);
     } else {
         var vals: [8]u64 = undefined;
         for (0..8) |idx| {
             const r_i = 7 - idx;
-            vals[r_i] = if (sz == 16) try c.readMem(s, u16, sp) else try c.readMem(s, u32, sp);
+            vals[r_i] = if (sz == 16) try c.readMem(s, u16, c.segmentAddress(s, 3, sp)) else try c.readMem(s, u32, c.segmentAddress(s, 3, sp));
             sp +%= step;
         }
         for (0..8) |i| {
@@ -1410,7 +1414,7 @@ pub fn execBound(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     const si: i64 = @bitCast(idx);
     const slo: i64 = @bitCast(lo);
     const shi: i64 = @bitCast(hi);
-    if (si < slo or si > shi) return c.fpe(s, 2);
+    if (si < slo or si > shi) return c.exception(s, 5, 0, null);
     return .next;
 }
 
@@ -1432,9 +1436,9 @@ pub fn execEnterLeave(s: c.St, insn: d.Insn) c.Error!c.Exit {
     if (insn.op == 0xc9) {
         const bp = if (insn.is_compat) s.r.gpr[c.RBP] & 0xffff_ffff else s.r.gpr[c.RBP];
         const v: u64 = switch (sz) {
-            16 => try c.readMem(s, u16, bp),
-            32 => try c.readMem(s, u32, bp),
-            else => try c.readMem(s, u64, bp),
+            16 => try c.readMem(s, u16, c.segmentAddress(s, 3, bp)),
+            32 => try c.readMem(s, u32, c.segmentAddress(s, 3, bp)),
+            else => try c.readMem(s, u64, c.segmentAddress(s, 3, bp)),
         };
         c.setGpr(s.r, c.RBP, sz, false, v);
         c.setGpr(s.r, c.RSP, if (insn.is_compat) 32 else 64, false, bp +% step);
@@ -1445,9 +1449,9 @@ pub fn execEnterLeave(s: c.St, insn: d.Insn) c.Error!c.Exit {
         sp -%= step;
         const old_bp = c.getGpr(s.r, c.RBP, sz, false);
         switch (sz) {
-            16 => try c.writeMem(s, u16, sp, @truncate(old_bp)),
-            32 => try c.writeMem(s, u32, sp, @truncate(old_bp)),
-            else => try c.writeMem(s, u64, sp, old_bp),
+            16 => try c.writeMem(s, u16, c.segmentAddress(s, 3, sp), @truncate(old_bp)),
+            32 => try c.writeMem(s, u32, c.segmentAddress(s, 3, sp), @truncate(old_bp)),
+            else => try c.writeMem(s, u64, c.segmentAddress(s, 3, sp), old_bp),
         }
         const frame_tmp = sp;
         if (nest > 0) {
@@ -1456,22 +1460,22 @@ pub fn execEnterLeave(s: c.St, insn: d.Insn) c.Error!c.Exit {
             while (k < nest) : (k += 1) {
                 bp -%= step;
                 const fv: u64 = switch (sz) {
-                    16 => try c.readMem(s, u16, bp),
-                    32 => try c.readMem(s, u32, bp),
-                    else => try c.readMem(s, u64, bp),
+                    16 => try c.readMem(s, u16, c.segmentAddress(s, 3, bp)),
+                    32 => try c.readMem(s, u32, c.segmentAddress(s, 3, bp)),
+                    else => try c.readMem(s, u64, c.segmentAddress(s, 3, bp)),
                 };
                 sp -%= step;
                 switch (sz) {
-                    16 => try c.writeMem(s, u16, sp, @truncate(fv)),
-                    32 => try c.writeMem(s, u32, sp, @truncate(fv)),
-                    else => try c.writeMem(s, u64, sp, fv),
+                    16 => try c.writeMem(s, u16, c.segmentAddress(s, 3, sp), @truncate(fv)),
+                    32 => try c.writeMem(s, u32, c.segmentAddress(s, 3, sp), @truncate(fv)),
+                    else => try c.writeMem(s, u64, c.segmentAddress(s, 3, sp), fv),
                 }
             }
             sp -%= step;
             switch (sz) {
-                16 => try c.writeMem(s, u16, sp, @truncate(frame_tmp)),
-                32 => try c.writeMem(s, u32, sp, @truncate(frame_tmp)),
-                else => try c.writeMem(s, u64, sp, frame_tmp),
+                16 => try c.writeMem(s, u16, c.segmentAddress(s, 3, sp), @truncate(frame_tmp)),
+                32 => try c.writeMem(s, u32, c.segmentAddress(s, 3, sp), @truncate(frame_tmp)),
+                else => try c.writeMem(s, u64, c.segmentAddress(s, 3, sp), frame_tmp),
             }
         }
         c.setGpr(s.r, c.RBP, sz, false, frame_tmp);

@@ -727,6 +727,12 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
     }
 
     exactNow(e);
+    if (is_32) {
+        e.get(cm.localGpr(dst_reg));
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+        e.set(cm.localGpr(dst_reg));
+    }
     e.get(cm.localGpr(state.RCX));
     e.k64(sh_mask);
     e.op(W.i64_and);

@@ -24,7 +24,7 @@ const core = @import("../cpu/core.zig");
 const c = @import("kw_h");
 
 pub const is_x64 = @import("kwemu_options").is_x64;
-pub const abi_version: u32 = if (is_x64) 5 else 4;
+pub const abi_version: u32 = if (is_x64) 6 else 4;
 pub const cpu_size: usize = 9 << 20;
 
 pub const Event = extern struct {
@@ -978,7 +978,6 @@ pub const Cpu = extern struct {
         comptime std.debug.assert(@sizeOf(T) == @sizeOf(Slot) and @alignOf(T) <= @alignOf(Slot));
         return @ptrCast(&self.priv.ops);
     }
-
 };
 
 comptime {

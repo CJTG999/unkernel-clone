@@ -451,8 +451,8 @@ __attribute__((used)) void abitest32_main(uint32_t *sp, uint32_t init_flags, uin
 	ud.base_addr = (uint32_t)(uintptr_t)&tls_val;
 	ud.limit = 0xfffffU;
 	ud.flags = 0x51U;
-	check(sc80_1(NR_set_thread_area, (uint32_t)(uintptr_t)&ud) == 0 && ud.entry_number >= 6 && ud.entry_number <= 8,
-	      "set_thread_area assigns GDT slot 6..8");
+	check(sc80_1(NR_set_thread_area, (uint32_t)(uintptr_t)&ud) == 0 && ud.entry_number >= 12 && ud.entry_number <= 14,
+	      "set_thread_area assigns GDT slot 12..14");
 	struct user_desc32 ud_get = { ud.entry_number, 0, 0, 0 };
 	check(sc80_1(NR_get_thread_area, (uint32_t)(uintptr_t)&ud_get) == 0 && ud_get.base_addr == ud.base_addr,
 	      "get_thread_area reads GDT base");

@@ -43,7 +43,7 @@ const PTE_U: u64 = 1 << 4;
 const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
 
-const Machine = struct {
+pub const Machine = struct {
     gpa: std.mem.Allocator,
     mem: []align(4096) u8,
     next: u64 = 0,
@@ -51,7 +51,7 @@ const Machine = struct {
     cpu: *Cpu,
     regs: Regs = .{},
 
-    fn init(gpa: std.mem.Allocator, is_compat: bool) !Machine {
+    pub fn init(gpa: std.mem.Allocator, is_compat: bool) !Machine {
         const mem = try gpa.alignedAlloc(u8, .fromByteUnits(4096), 2 << 20);
         @memset(mem, 0);
         const cpu_mem = try gpa.alignedAlloc(u8, .fromByteUnits(8), kwemu.cpu_size);
@@ -62,6 +62,9 @@ const Machine = struct {
             m.regs.is_compat = 1;
             m.regs.cs = 0x23;
             m.regs.ss = 0x2b;
+            _ = @import("../segment.zig").load(&m.regs, 0, 0x2b);
+            _ = @import("../segment.zig").load(&m.regs, 3, 0x2b);
+            _ = @import("../segment.zig").load(&m.regs, 1, 0x23);
         }
         cpu.phys_base = @intFromPtr(mem.ptr) -% pa_base;
         m.root = m.frame();
@@ -69,7 +72,7 @@ const Machine = struct {
         return m;
     }
 
-    fn deinit(m: *Machine) void {
+    pub fn deinit(m: *Machine) void {
         m.cpu.resetCache();
         m.gpa.free(m.mem);
         const p: [*]align(8) u8 = @ptrCast(m.cpu);
@@ -105,7 +108,7 @@ const Machine = struct {
         return &m.tbl(t_pa)[@intCast((va >> 12) & 511)];
     }
 
-    fn mapPage(m: *Machine, va: u64, perms: u64) []u8 {
+    pub fn mapPage(m: *Machine, va: u64, perms: u64) []u8 {
         const s = m.slot(va);
         if (s.* & PTE_V == 0) {
             const pa = m.frame();
@@ -116,7 +119,7 @@ const Machine = struct {
         return m.bytes((s.* >> 10) << 12);
     }
 
-    fn code(m: *Machine, va: u64, bs: []const u8) void {
+    pub fn code(m: *Machine, va: u64, bs: []const u8) void {
         var off: usize = 0;
         var cur = va;
         while (off < bs.len) {
@@ -155,8 +158,8 @@ const Machine = struct {
 fn expectEqMachines(a: *const Machine, b: *const Machine, ev_a: u32, ev_b: u32) !void {
     if (ev_a != ev_b or a.cpu.ev.access != b.cpu.ev.access or a.cpu.ev.addr != b.cpu.ev.addr or a.cpu.icount != b.cpu.icount) {
         std.debug.print("ev/icount mismatch: tier=({},{},{x},ic={}) ref=({},{},{x},ic={}) rip=({x},{x})\n", .{
-            ev_a, a.cpu.ev.access, a.cpu.ev.addr, a.cpu.icount,
-            ev_b, b.cpu.ev.access, b.cpu.ev.addr, b.cpu.icount,
+            ev_a,       a.cpu.ev.access, a.cpu.ev.addr, a.cpu.icount,
+            ev_b,       b.cpu.ev.access, b.cpu.ev.addr, b.cpu.icount,
             a.regs.rip, b.regs.rip,
         });
         return error.TestUnexpectedResult;
@@ -185,16 +188,356 @@ fn jitStats(m: *Machine) if (jc.enabled) *jc.State else void {
     if (jc.enabled) return &m.cpu.priv.jit;
 }
 
+test "x64 jit audit: scalar and widening memory operands stop at their architectural width" {
+    const cases = [_]struct { bytes: []const u8, width: u64 }{
+        .{ .bytes = &.{ 0xf3, 0x0f, 0x51, 0x07 }, .width = 4 },
+        .{ .bytes = &.{ 0xf2, 0x0f, 0x51, 0x07 }, .width = 8 },
+        .{ .bytes = &.{ 0xf2, 0x0f, 0x12, 0x07 }, .width = 8 },
+        .{ .bytes = &.{ 0xc5, 0xfb, 0x12, 0x07 }, .width = 8 },
+        .{ .bytes = &.{ 0xf3, 0x0f, 0x58, 0x07 }, .width = 4 },
+        .{ .bytes = &.{ 0xf2, 0x0f, 0x58, 0x07 }, .width = 8 },
+        .{ .bytes = &.{ 0xf3, 0x0f, 0xc2, 0x07, 0 }, .width = 4 },
+        .{ .bytes = &.{ 0xf2, 0x0f, 0xc2, 0x07, 0 }, .width = 8 },
+        .{ .bytes = &.{ 0x0f, 0x5a, 0x07 }, .width = 8 },
+        .{ .bytes = &.{ 0xf3, 0x0f, 0xe6, 0x07 }, .width = 8 },
+        .{ .bytes = &.{ 0x66, 0x0f, 0x3a, 0x0a, 0x07, 0 }, .width = 4 },
+        .{ .bytes = &.{ 0x66, 0x0f, 0x3a, 0x0b, 0x07, 0 }, .width = 8 },
+        .{ .bytes = &.{ 0xc4, 0xe2, 0x79, 0x99, 0x07 }, .width = 4 },
+        .{ .bytes = &.{ 0xc4, 0xe2, 0xf9, 0x99, 0x07 }, .width = 8 },
+    };
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| for (cases) |case| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, case.bytes);
+        m.code(0x10000 + case.bytes.len, &.{ 0xcd, 0x80 });
+        const page = m.mapPage(0x20000, PTE_R | PTE_W);
+        @memset(page[4080..], 0x3f);
+        m.regs.gpr[state.RDI] = 0x21000 - case.width;
+        m.regs.rip = 0x10000;
+        const ev = if (reference) m.runRef(100) else m.run(100);
+        if (ev != kw.KW_EV_SYSCALL) std.debug.print("scalar width failure: {any}, compat={}, reference={}, ev={}\n", .{ case.bytes, compat, reference, ev });
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), ev);
+        try t.expectEqual(@as(u64, 2), m.cpu.icount);
+    };
+}
+
+test "x64 jit audit: invalid LOCK and VTEST forms fault before side effects" {
+    const cases = [_][]const u8{
+        &.{ 0xf0, 0x01, 0xc0 }, // LOCK ADD eax,eax
+        &.{ 0xf0, 0x90 }, // LOCK NOP
+        &.{ 0xf0, 0x0f, 0xa2 }, // LOCK CPUID
+        &.{ 0xc4, 0xe2, 0xf9, 0x0e, 0xc9 }, // VTESTPS W=1
+        &.{ 0xc4, 0xe2, 0x71, 0x0e, 0xc9 }, // reserved vvvv
+        &.{ 0xc5, 0xf9, 0x77 }, // VZEROUPPER pp=66
+        &.{ 0xc5, 0xfc, 0xae, 0x17 }, // VLDMXCSR L=1
+        &.{ 0xc5, 0xf9, 0xae, 0x17 }, // VLDMXCSR pp=66
+        &.{ 0xc5, 0xf8, 0xae, 0x07 }, // no VEX FXSAVE
+    };
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| for (cases) |bytes| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, bytes);
+        m.code(0x10000 + bytes.len, &.{ 0xcd, 0x80 });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[0] = 0x12345678;
+        m.regs.ymm[1] = .{ 1, 2, 3, 4 };
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+        try t.expectEqualDeep(before, m.regs);
+    };
+}
+
+test "x64 jit audit: gather commits progress and normalizes mask before page fault" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        // vpgatherdd ymm0,[rdi+ymm1*4],ymm2
+        m.code(0x10000, &.{ 0xc4, 0xe2, 0x6d, 0x90, 0x04, 0x8f, 0xcd, 0x80 });
+        const data = m.mapPage(0x20000, PTE_R | PTE_W);
+        std.mem.writeInt(u32, data[4092..][0..4], 0x12345678, .little);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x20ffc;
+        m.regs.ymm[0] = .{ 0xaaaaaaaaaaaaaaaa, 0xbbbbbbbbbbbbbbbb, 0xcccccccccccccccc, 0xdddddddddddddddd };
+        m.regs.ymm[1] = .{ 0x0000000100000000, 0, 0, 0 };
+        m.regs.ymm[2] = .{ 0x8000000180000001, 0x7fffffff00000001, 0, 0 };
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 0x21000), m.cpu.ev.addr);
+        try t.expectEqual(@as(u64, 0x10000), m.regs.rip);
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+        try t.expectEqual(@as(u64, 0xaaaaaaaa12345678), m.regs.ymm[0][0]);
+        try t.expectEqual(@as(u64, 0xffffffff00000000), m.regs.ymm[2][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm[2][1]);
+    };
+}
+
+test "x64 jit audit: PALIGNR reads both complete source vectors" {
+    for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.regs.ymm[0] = .{ 0xffffffffffffffff, 0, 0, 0 };
+        m.regs.ymm[1] = .{ 0, 0x8000000000000000, 0, 0 };
+        m.code(0x10000, &.{ 0x66, 0x0f, 0x3a, 0x0f, 0xc1, 7, 0xcd, 0x80 });
+        m.regs.rip = 0x10000;
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 0xffffffffffffff80), m.regs.ymm[0][1]);
+    }
+}
+
+test "x64 jit audit: unmasked SSE exceptions preserve destination and flags" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| for ([_]u32{ 0, 4 }) |sticky| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0xf3, 0x0f, 0x5e, 0xc1, 0xcd, 0x80 }); // divss xmm0,xmm1
+        m.regs.rip = 0x10000;
+        m.regs.mxcsr = (0x1f80 & ~@as(u32, 1 << 9)) | sticky;
+        m.regs.ymm[0] = .{ 0xaaaaaaaa3f800000, 2, 3, 4 };
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_FPE), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqualDeep(before.ymm, m.regs.ymm);
+        try t.expectEqual(before.rflags, m.regs.rflags);
+        try t.expectEqual(before.rip, m.regs.rip);
+        try t.expectEqual(before.mxcsr | 4, m.regs.mxcsr);
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+    };
+}
+
+test "x64 jit audit: XSAVE component isolation and XRSTOR validation" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        const data = m.mapPage(0x20000, PTE_R | PTE_W);
+        @memset(data, 0x5a);
+        std.mem.writeInt(u64, data[512..][0..8], 6, .little);
+        m.code(0x10000, &.{ 0x0f, 0xae, 0x27, 0xcd, 0x80 }); // xsave [rdi]
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x20000;
+        m.regs.gpr[state.RAX] = 1; // x87 only
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 7), std.mem.readInt(u64, data[512..][0..8], .little));
+        try t.expectEqual(@as(u32, 0x5a5a5a5a), std.mem.readInt(u32, data[24..][0..4], .little));
+        try t.expect(std.mem.allEqual(u8, data[160..416], 0x5a));
+        try t.expect(std.mem.allEqual(u8, data[520..576], 0x5a));
+        try t.expect(std.mem.allEqual(u8, data[576..832], 0x5a));
+
+        // x87-only restore must not read poisoned MXCSR or touch SSE state.
+        @memset(data[512..576], 0);
+        std.mem.writeInt(u64, data[512..][0..8], 1, .little);
+        m.code(0x10000, &.{ 0x0f, 0xae, 0x2f, 0xcd, 0x80 }); // xrstor [rdi]
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RAX] = 1;
+        m.regs.mxcsr = 0x3f80;
+        m.regs.ymm[0] = .{ 11, 22, 33, 44 };
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u32, 0x3f80), m.regs.mxcsr);
+        try t.expectEqualDeep([4]u64{ 11, 22, 33, 44 }, m.regs.ymm[0]);
+
+        // Unsupported state bits and reserved header fields must fault.
+        std.mem.writeInt(u64, data[512..][0..8], 8, .little);
+        m.regs.rip = 0x10000;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqualDeep(before, m.regs);
+        std.mem.writeInt(u64, data[512..][0..8], 0, .little);
+        m.regs.gpr[state.RDI] = 0x20010;
+        try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(100) else m.run(100));
+    };
+}
+
+test "x64 jit audit: operand override on near branches preserves mode rules" {
+    for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.setupStack(0x80000);
+        const sp = m.regs.gpr[state.RSP];
+        // 66 CALL still has rel32 and pushes a 64-bit return address.
+        m.code(0x10000, &.{ 0x66, 0xe8, 2, 0, 0, 0, 0xcd, 0x80, 0xc3 });
+        m.regs.rip = 0x10000;
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(sp, m.regs.gpr[state.RSP]);
+        try t.expectEqual(@as(u64, 0x10008), m.regs.rip);
+        try t.expectEqual(@as(u64, 0x10006), try m.cpu.load(u64, sp - 8));
+        try t.expectEqual(@as(u64, 3), m.cpu.icount);
+    }
+    for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, true);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x66, 0x0f, 0x84, 10, 0 });
+        m.code(0x000f, &.{ 0xcd, 0x80 });
+        m.regs.rflags |= state.ZF;
+        m.regs.rip = 0x10000;
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 0x11), m.regs.rip);
+    }
+}
+
+test "x64 jit audit: MMX read-only operations enter MMX state" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x0f, 0xd7, 0xc1, 0xcd, 0x80 }); // pmovmskb eax,mm1
+        m.regs.rip = 0x10000;
+        state.x87SetTop(&m.regs, 3);
+        m.regs.st[1].sig = 0x8080808080808080;
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 255), m.regs.gpr[state.RAX]);
+        try t.expectEqual(@as(u16, 0), m.regs.fpu_tw);
+        try t.expectEqual(@as(u3, 0), state.x87Top(&m.regs));
+    };
+}
+
+test "x64 jit audit: XSAVE feature gating and advertised XGETBV subleaf" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x0f, 0x01, 0xd0, 0xcd, 0x80 });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RCX] = 1;
+        m.regs.ymm[3][2] = 123;
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 4), m.regs.gpr[state.RAX]);
+        _ = xrun.setIsa(m.cpu, state.implemented & ~state.featureBit(.xsave));
+        m.regs.rip = 0x10000;
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(100) else m.run(100));
+        m.code(0x10000, &.{ 0x0f, 0xae, 0x27, 0xcd, 0x80 });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0xdeadbeef; // unavailable XSAVE wins over alignment/PF
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(100) else m.run(100));
+        m.code(0x10000, &.{ 0xc5, 0xf8, 0xae, 0x17, 0xcd, 0x80 }); // VLDMXCSR
+        m.regs.rip = 0x10000;
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(100) else m.run(100));
+        _ = xrun.setIsa(m.cpu, state.implemented);
+        m.regs.xcr0 = 3;
+        m.regs.rip = 0x10000;
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(100) else m.run(100));
+        _ = xrun.setIsa(m.cpu, state.implemented & ~state.featureBit(.sse3));
+        m.code(0x10000, &.{ 0xf2, 0x0f, 0x12, 0x07, 0xcd, 0x80 }); // MOVDDUP
+        m.regs.rip = 0x10000;
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(100) else m.run(100));
+    };
+}
+
+test "x64 jit audit: noncanonical data addresses and crossing operands raise GP before page faults" {
+    const cases = [_]struct { code: []const u8, width: u64 }{
+        .{ .code = &.{ 0x48, 0x8b, 0x07 }, .width = 8 },
+        .{ .code = &.{ 0x48, 0x89, 0x07 }, .width = 8 },
+        .{ .code = &.{ 0xf3, 0x0f, 0x6f, 0x07 }, .width = 16 },
+        .{ .code = &.{ 0xf3, 0x0f, 0x7f, 0x07 }, .width = 16 },
+        .{ .code = &.{ 0xc5, 0xfe, 0x6f, 0x07 }, .width = 32 },
+        .{ .code = &.{ 0xc5, 0xfe, 0x7f, 0x07 }, .width = 32 },
+        .{ .code = &.{ 0xf3, 0x0f, 0x58, 0x07 }, .width = 4 },
+    };
+    for ([_]bool{ false, true }) |reference| for (cases) |case| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.code(0x10000, case.code);
+        m.code(0x10000 + case.code.len, &.{ 0xcd, 0x80 });
+        _ = m.mapPage(0x20000, PTE_R | PTE_W);
+        // Warm the same decoded block and compiled region before changing only
+        // the operand address. This also exercises JIT memory hand-backs.
+        for (0..40) |_| {
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 0x20000;
+            try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        }
+        for ([_]u64{ 0x0000_8000_0000_0000, 0xffff_7fff_ffff_ffff, 0x0000_8000_0000_0000 - case.width / 2 }) |addr| {
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = addr;
+            m.regs.ymm[0] = .{ 1, 2, 3, 4 };
+            const before = m.regs;
+            const retired = m.cpu.icount;
+            try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(100) else m.run(100));
+            try t.expectEqual(retired, m.cpu.icount);
+            try t.expectEqualDeep(before, m.regs);
+        }
+    };
+}
+
+test "x64 jit audit: entropy completion preserves operand widths, retirement and failure semantics" {
+    const cases = [_]struct { bytes: []const u8, size: u8 }{
+        .{ .bytes = &.{ 0x66, 0x0f, 0xc7, 0xf0 }, .size = 16 },
+        .{ .bytes = &.{ 0x0f, 0xc7, 0xf0 }, .size = 32 },
+        .{ .bytes = &.{ 0x48, 0x0f, 0xc7, 0xf0 }, .size = 64 },
+        .{ .bytes = &.{ 0x66, 0x0f, 0xc7, 0xf8 }, .size = 16 },
+        .{ .bytes = &.{ 0x0f, 0xc7, 0xf8 }, .size = 32 },
+        .{ .bytes = &.{ 0x48, 0x0f, 0xc7, 0xf8 }, .size = 64 },
+    };
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| for ([_]bool{ false, true }) |success| for (cases) |case| {
+        if (compat and case.size == 64) continue;
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, case.bytes);
+        m.code(0x10000 + case.bytes.len, &.{ 0xcd, 0x80 });
+        m.regs.rip = 0x10000;
+        const initial: u64 = 0xffeeddccbbaa9988;
+        const value: u64 = 0x1122334455667788;
+        m.regs.gpr[state.RAX] = initial;
+        m.regs.rflags = 0xad7;
+        try t.expectEqual(@as(u32, kw.KW_EV_ENTROPY), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 1), m.cpu.icount);
+        try t.expectEqual(@as(u64, 0x10000 + case.bytes.len), m.regs.rip);
+        try t.expectEqual(initial, m.regs.gpr[state.RAX]);
+        try t.expectEqual(@as(u64, 0xad7), m.regs.rflags);
+        state.completeEntropy(.{ .r = &m.regs, .h = &m.cpu.priv.hart, .m = m.cpu }, value, success);
+        const generated: u64 = if (success) value else 0;
+        const expected = switch (case.size) {
+            16 => (initial & ~@as(u64, 0xffff)) | (generated & 0xffff),
+            32 => generated & 0xffff_ffff,
+            else => generated,
+        };
+        try t.expectEqual(expected, m.regs.gpr[state.RAX]);
+        try t.expectEqual(@as(u64, 0x202) | (if (success) state.CF else @as(u64, 0)), m.regs.rflags);
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(@as(u64, 2), m.cpu.icount);
+    };
+}
+
+test "x64 jit audit: llama VTESTPS encoding preserves vectors and defines all arithmetic flags" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| for ([_]u64{ 0, 0x80000000 }) |sign| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0xc4, 0xe2, 0x79, 0x0e, 0xc9, 0xcd, 0x80 });
+        m.regs.rip = 0x10000;
+        m.regs.rflags = 0x202 | state.CF | state.ZF | state.OF | state.SF | state.AF | state.PF;
+        m.regs.ymm[1] = .{ sign, 0x12345678, 0xdeadbeef, 0xffffffffffffffff };
+        const before = m.regs.ymm;
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqualDeep(before, m.regs.ymm);
+        try t.expectEqual(@as(u64, 0x202 | state.CF) | (if (sign == 0) state.ZF else @as(u64, 0)), m.regs.rflags);
+    };
+}
+
+test "x64 jit audit: reciprocal special values ignore DAZ and FTZ without exceptions" {
+    const cases = [_]struct { input: u32, rcp: u32, rsqrt: u32 }{
+        .{ .input = 1, .rcp = 0x7f800000, .rsqrt = 0x7f800000 },
+        .{ .input = 0x80000001, .rcp = 0xff800000, .rsqrt = 0xff800000 },
+        .{ .input = 0x7f7fffff, .rcp = 0, .rsqrt = 0 }, // only RCP checked for finite inputs
+        .{ .input = 0x7f800000, .rcp = 0, .rsqrt = 0 },
+        .{ .input = 0xff800000, .rcp = 0x80000000, .rsqrt = 0xffc00000 },
+        .{ .input = 0x7f812345, .rcp = 0x7fc12345, .rsqrt = 0x7fc12345 },
+    };
+    for ([_]bool{ false, true }) |reference| for ([_]u32{ 0x1f80, 0x9fc0 }) |mxcsr| for (cases) |case| for ([_]u8{ 0x53, 0x52 }) |op| {
+        if (case.input == 0x7f7fffff and op == 0x52) continue;
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0xf3, 0x0f, op, 0xc1, 0xcd, 0x80 });
+        m.regs.rip = 0x10000;
+        m.regs.mxcsr = mxcsr;
+        m.regs.ymm[1][0] = case.input;
+        try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), if (reference) m.runRef(100) else m.run(100));
+        try t.expectEqual(if (op == 0x53) case.rcp else case.rsqrt, @as(u32, @truncate(m.regs.ymm[0][0])));
+        try t.expectEqual(mxcsr, m.regs.mxcsr);
+    };
+}
+
 test "x64 jit: a hand-back resumes at op k with flags and regs preserved" {
     var m = try Machine.init(t.allocator, false);
     defer m.deinit();
     m.code(0x10000, &.{
         0xbb, 0x01, 0x00, 0x00, 0x00,
         0xb9, 0x05, 0x00, 0x00, 0x00,
-        0x01, 0xcb,
-        0x0f, 0x31,
-        0x01, 0xcb,
-        0x0f, 0x05,
+        0x01, 0xcb, 0x0f, 0x31, 0x01,
+        0xcb, 0x0f, 0x05,
     });
     m.regs.rip = 0x10000;
     try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), m.run(100));
@@ -317,7 +660,7 @@ test "x64 jit: flush during compile looks block up again" {
     hook = .{ .cpu = m.cpu, .flush_every = 1 };
     defer hook = .{};
     try t.expectEqual(@as(u32, kw.KW_EV_SYSCALL), m.run(100));
-    try t.expectEqual(@as(u64, 5), m.regs.gpr[state.RCX]);
+    try t.expectEqual(@as(u64, 0x1000c), m.regs.gpr[state.RCX]);
     try t.expectEqual(@as(u64, 3), m.cpu.icount);
     try t.expect(hook.flushes >= 1);
 }
@@ -345,7 +688,8 @@ test "x64 jit: nursery resets and tenured ring keep running variable-length code
             const back_disp: i32 = @as(i32, @intCast(@as(i64, 0x40000) - @as(i64, @intCast(last + 9))));
             var tail: [11]u8 = .{
                 0x48, 0xff, 0xc9,
-                0x0f, 0x85, 0,    0,    0,    0,
+                0x0f, 0x85, 0,
+                0,    0,    0,
                 0x0f, 0x05,
             };
             std.mem.writeInt(i32, tail[5..9], back_disp, .little);
@@ -399,8 +743,8 @@ test "x64 jit: targeted ALU, lazy flags, shifts, imul, cmov, setcc, bmi, stack, 
     pushInsn(&prog, &n, &.{ 0xf3, 0x48, 0x0f, 0xbd, 0xd8 });
     pushInsn(&prog, &n, &.{ 0xf3, 0x48, 0x0f, 0xbc, 0xc8 });
     pushInsn(&prog, &n, &.{ 0xc4, 0xe2, 0xe2, 0xf7, 0xc3 });
-    pushInsn(&prog, &n, &.{ 0x50 });
-    pushInsn(&prog, &n, &.{ 0x5f });
+    pushInsn(&prog, &n, &.{0x50});
+    pushInsn(&prog, &n, &.{0x5f});
     pushInsn(&prog, &n, &.{ 0x64, 0x48, 0x89, 0x04, 0x25, 0x20, 0x00, 0x00, 0x00 });
     pushInsn(&prog, &n, &.{ 0x64, 0x4c, 0x8b, 0x04, 0x25, 0x20, 0x00, 0x00, 0x00 });
     pushInsn(&prog, &n, &.{ 0x0f, 0x05 });
@@ -649,11 +993,15 @@ fn genRandomProgram(r: std.Random, buf: []u8, code_va: u64, data_va: u64, is_com
 
     if (pos + 16 < buf.len) {
         buf[pos..][0..11].* = .{
-            0x83, 0xe9, 0x01,
-            0x75, @bitCast(@as(i8, -@as(i8, @intCast(@min(pos + 5, 110))))),
-            0x0f, 0x05,
-            0x90, 0x90, 0x90, 0x90,
+            0x83, 0xe9,                                                      0x01,
+            0x75, @bitCast(@as(i8, -@as(i8, @intCast(@min(pos + 5, 110))))), 0x0f,
+            0x05, 0x90,                                                      0x90,
+            0x90, 0x90,
         };
+        if (is_compat) {
+            buf[pos + 5] = 0xcd;
+            buf[pos + 6] = 0x80;
+        }
         if (pos > 105) {
             buf[pos + 3] = 0x90;
             buf[pos + 4] = 0x90;
@@ -765,5 +1113,369 @@ test "x64 jit: randomized 32-bit compat instruction fuzz vs reference in lockste
         const ev_r = ms[1].runRef(budget);
         try expectEqMachines(&ms[0], &ms[1], ev_t, ev_r);
         if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
+
+test "x64 jit audit: INT1 and INT3 retire once and preserve complete prefixed return PC" {
+    const cases = [_][]const u8{ &.{0xf1}, &.{0xcc}, &.{ 0xcd, 0x03 }, &.{ 0x66, 0xf1 }, &.{ 0x66, 0xcc }, &.{ 0x67, 0xcd, 0x03 } };
+    for ([_]bool{ false, true }) |compat| for (cases) |code| {
+        var ms = [_]Machine{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, code);
+            m.regs.rip = 0x10000;
+        }
+        const kt = ms[0].run(1);
+        const kr = ms[1].runRef(1);
+        try expectEqMachines(&ms[0], &ms[1], kt, kr);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), kt);
+        try t.expectEqual(@as(u64, 1), ms[0].cpu.icount);
+        try t.expectEqual(@as(u64, 0x10000) + code.len, ms[0].regs.rip);
+        try t.expectEqual(@as(u64, if (code[code.len - 1] == 3) 0xcd else code[code.len - 1]), ms[0].cpu.ev.insn);
+    };
+}
+
+test "x64 jit audit: control/debug register ModR/M has no address bytes and reserved registers stay UD" {
+    const cases = [_]struct { code: []const u8, kind: u32 }{
+        .{ .code = &.{ 0x0f, 0x20, 0x04 }, .kind = kw.KW_EV_GPF },
+        .{ .code = &.{ 0x0f, 0x21, 0x84 }, .kind = kw.KW_EV_GPF },
+        .{ .code = &.{ 0x0f, 0x22, 0x45 }, .kind = kw.KW_EV_GPF },
+        .{ .code = &.{ 0x0f, 0x20, 0xc8 }, .kind = kw.KW_EV_ILLEGAL },
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |tc| {
+        var ms = [_]Machine{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10ffd, tc.code);
+            m.regs.rip = 0x10ffd;
+        }
+        const kt = ms[0].run(1);
+        const kr = ms[1].runRef(1);
+        try expectEqMachines(&ms[0], &ms[1], kt, kr);
+        try t.expectEqual(tc.kind, kt);
+        try t.expectEqual(@as(u64, 0), ms[0].cpu.icount);
+        try t.expectEqual(@as(u64, 0x10ffd), ms[0].regs.rip);
+    };
+}
+
+test "x64 jit audit: SYSCALL clobbers RCX/R11 and follows the Intel mode rules" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x0f, 0x05 });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RCX] = 0x1234;
+        m.regs.gpr[11] = 0x5678;
+        m.regs.rflags = 0xa47;
+        const kind = if (reference) m.runRef(1) else m.run(1);
+        try t.expectEqual(@as(u32, if (compat) kw.KW_EV_ILLEGAL else kw.KW_EV_SYSCALL), kind);
+        try t.expectEqual(@as(u64, if (compat) 0x1234 else 0x10002), m.regs.gpr[state.RCX]);
+        try t.expectEqual(@as(u64, if (compat) 0x5678 else 0xa47), m.regs.gpr[11]);
+        try t.expectEqual(@as(u64, if (compat) 0 else 1), m.cpu.icount);
+    };
+}
+
+test "x64 jit audit: x87 pending exceptions retire arithmetic but fault on WAIT, and FNSTSW does not wait" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0xd9, 0xee, 0xd9, 0xe8, 0xd8, 0xf1, 0xdf, 0xe0, 0x9b });
+        m.regs.rip = 0x10000;
+        m.regs.fpu_cw = 0x37b;
+        try t.expectEqual(@as(u32, kw.KW_EV_FPE), if (reference) m.runRef(20) else m.run(20));
+        try t.expectEqual(@as(u64, 4), m.cpu.icount);
+        try t.expectEqual(@as(u64, 0x10008), m.regs.rip);
+        try t.expectEqual((@as(u64, 16) << 32) | 3, m.cpu.ev.insn);
+        try t.expectEqual(@as(u16, 0xb084), m.regs.fpu_sw);
+        try t.expectEqual(@as(u64, 0xb084), m.regs.gpr[state.RAX]);
+        try t.expectEqual(@as(u64, 0x10004), m.regs.fpu_rip);
+        try t.expectEqual(@as(u16, 0xf1), m.regs.fpu_fop);
+    };
+}
+
+test "x64 jit audit: x87 memory faults precede new arithmetic exceptions and preserve all FP state" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0xd9, 0x1f }); // FSTP m32: empty ST0, unmapped destination.
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x20000;
+        m.regs.fpu_sw = 0x200;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqualDeep(before, m.regs);
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+    };
+}
+
+test "x64 jit audit: overlength encodings raise GP and modern Intel UD0 does not fetch ModR/M" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        const code = [_]u8{0x66} ** 15 ++ [_]u8{0x90};
+        m.code(0x10000, &code);
+        m.regs.rip = 0x10000;
+        try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+        m.code(0x10ffe, &.{ 0x0f, 0xff });
+        m.regs.rip = 0x10ffe;
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+        try t.expectEqual(@as(u64, 0x10ffe), m.regs.rip);
+    };
+}
+
+test "x64 jit audit: segment protection checks remain active with warm TLB and compiled blocks" {
+    const cases = [_]struct { code: []const u8, offset: u64, limit: u32, rights: u32, segment: u3, vector: u32 }{
+        .{ .code = &.{ 0x8b, 0x07 }, .offset = 13, .limit = 15, .rights = 0x40f300, .segment = 3, .vector = 13 },
+        .{ .code = &.{ 0x8b, 0x45, 0 }, .offset = 13, .limit = 15, .rights = 0x40f300, .segment = 2, .vector = 12 },
+        .{ .code = &.{ 0x89, 0x07 }, .offset = 0, .limit = 15, .rights = 0x40f100, .segment = 3, .vector = 13 },
+        .{ .code = &.{ 0x8b, 0x07 }, .offset = 0, .limit = 15, .rights = 0, .segment = 3, .vector = 13 },
+        .{ .code = &.{ 0x8b, 0x07 }, .offset = 255, .limit = 255, .rights = 0x40f700, .segment = 3, .vector = 13 },
+        .{ .code = &.{ 0xf3, 0x0f, 0x6f, 0x07 }, .offset = 8, .limit = 15, .rights = 0x40f300, .segment = 3, .vector = 13 },
+    };
+    for (cases) |tc| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, true);
+        defer m.deinit();
+        m.mapData(0x20000, 1, PTE_R | PTE_W);
+        var code: [8]u8 = undefined;
+        @memcpy(code[0..tc.code.len], tc.code);
+        code[tc.code.len] = 0xcd;
+        code[tc.code.len + 1] = 0x80;
+        m.code(0x10000, code[0 .. tc.code.len + 2]);
+        @import("../segment.zig").install(&m.regs, tc.segment, 0x63, .{ .base = 0x20000, .rights = 0x40f300 });
+        m.regs.gpr[state.RDI] = tc.offset;
+        m.regs.gpr[state.RBP] = tc.offset;
+        for (0..40) |_| {
+            m.regs.rip = 0x10000;
+            _ = if (reference) m.runRef(5) else m.run(5);
+        }
+        m.regs.seg_limit[tc.segment] = tc.limit;
+        m.regs.seg_attr[tc.segment] = tc.rights;
+        m.regs.rip = 0x10000;
+        const before = m.regs;
+        const count = m.cpu.icount;
+        try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(5) else m.run(5));
+        try t.expectEqual(if (tc.vector == 13) @as(u64, 0) else @as(u64, tc.vector) << 32, m.cpu.ev.insn);
+        try t.expectEqual(count, m.cpu.icount);
+        try t.expectEqualDeep(before, m.regs);
+        if (jc.enabled and !reference) try t.expect(jitStats(&m).compiles > 0);
+    };
+}
+
+test "x64 jit audit: REP batches preserve segment bases and partial progress on segment fault" {
+    for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, true);
+        defer m.deinit();
+        const source = m.mapPage(0x20000, PTE_R | PTE_W);
+        @memset(source, 0x5a);
+        const dest = m.mapPage(0x30000, PTE_R | PTE_W);
+        @memset(dest, 0xa5);
+        @import("../segment.zig").install(&m.regs, 3, 0x63, .{ .base = 0x20000, .rights = 0x40f300 });
+        @import("../segment.zig").install(&m.regs, 0, 0x6b, .{ .base = 0x30000, .limit = 31, .rights = 0x40f300 });
+        m.code(0x10000, &.{ 0xf3, 0xa4 });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RCX] = 64;
+        try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(5) else m.run(5));
+        try t.expectEqual(@as(u64, 0), m.cpu.ev.insn);
+        try t.expectEqual(@as(u64, 32), m.regs.gpr[state.RCX]);
+        try t.expectEqual(@as(u64, 32), m.regs.gpr[state.RSI]);
+        try t.expectEqual(@as(u64, 32), m.regs.gpr[state.RDI]);
+        try t.expectEqual(@as(u64, 0x10000), m.regs.rip);
+        for (dest[0..32]) |v| try t.expectEqual(@as(u8, 0x5a), v);
+        try t.expectEqual(@as(u8, 0xa5), dest[32]);
+    }
+}
+
+test "x64 jit audit: invalid branch targets fault before retirement or stack mutation" {
+    for ([_]u8{ 0xd0, 0xe0, 0xc3 }) |opcode| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.setupStack(0x40000);
+        const sp = m.regs.gpr[state.RSP];
+        m.code(0x10000, if (opcode == 0xc3) &.{0xc3} else &.{ 0xff, opcode });
+        m.code(0x11000, &.{ 0x0f, 0x05 });
+        for (0..40) |_| {
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RSP] = sp;
+            m.regs.gpr[state.RAX] = 0x11000;
+            try m.cpu.store(u64, sp, 0x11000);
+            _ = if (reference) m.runRef(1) else m.run(1);
+        }
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RSP] = sp;
+        m.regs.gpr[state.RAX] = 0x8000_0000_0000;
+        try m.cpu.store(u64, sp, 0x8000_0000_0000);
+        try m.cpu.store(u64, sp - 8, 0xa5a5a5a5a5a5a5a5);
+        const before = m.regs;
+        const count = m.cpu.icount;
+        try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(5) else m.run(5));
+        try t.expectEqualDeep(before, m.regs);
+        try t.expectEqual(count, m.cpu.icount);
+        try t.expectEqual(@as(u64, 0xa5a5a5a5a5a5a5a5), try m.cpu.load(u64, sp - 8));
+        if (jc.enabled and !reference) try t.expect(jitStats(&m).compiles > 0);
+    };
+    for ([_][]const u8{ &.{ 0xeb, 7 }, &.{ 0xe9, 7, 0, 0, 0 }, &.{ 0xe8, 7, 0, 0, 0 }, &.{ 0x74, 7 } }) |code| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.setupStack(0x40000);
+        m.code(0x7fff_ffff_fff8, code);
+        m.regs.rip = 0x7fff_ffff_fff8;
+        m.regs.rflags |= state.ZF;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(5) else m.run(5));
+        try t.expectEqualDeep(before, m.regs);
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+    };
+}
+
+test "x64 jit audit: alignment-check scalar faults, vector exemptions, and paging priority" {
+    const cases = [_]struct { code: []const u8, align_fault: bool }{
+        .{ .code = &.{ 0x66, 0x8b, 0x07 }, .align_fault = true },
+        .{ .code = &.{ 0x8b, 0x07 }, .align_fault = true },
+        .{ .code = &.{ 0x48, 0x8b, 0x07 }, .align_fault = true },
+        .{ .code = &.{ 0x89, 0x07 }, .align_fault = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x10, 0x07 }, .align_fault = true },
+        .{ .code = &.{ 0xf3, 0x0f, 0x6f, 0x07 }, .align_fault = false },
+        .{ .code = &.{ 0xc5, 0xfe, 0x6f, 0x07 }, .align_fault = false },
+    };
+    for (cases) |tc| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.mapData(0x20000, 1, PTE_R | PTE_W);
+        m.code(0x10000, tc.code);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x20001;
+        m.regs.rflags |= 0x40000;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, if (tc.align_fault) kw.KW_EV_GPF else kw.KW_EV_BUDGET), if (reference) m.runRef(1) else m.run(1));
+        if (tc.align_fault) {
+            try t.expectEqual(@as(u64, 17) << 32, m.cpu.ev.insn);
+            try t.expectEqualDeep(before, m.regs);
+        }
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x30001;
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), if (reference) m.runRef(1) else m.run(1));
+    };
+}
+
+test "x64 jit audit: faulting scalar read-modify-write preserves arithmetic flags" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.mapData(0x20000, 1, PTE_R);
+        m.code(0x10000, &.{ 0x83, 0x07, 1 });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x20000;
+        m.regs.rflags = 0x246;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqualDeep(before, m.regs);
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+    };
+}
+
+test "x64 jit audit: zero-count shifts zero-extend register destinations and check memory writes" {
+    const codes = [_][]const u8{ &.{ 0xc1, 0xe0, 0 }, &.{ 0xd3, 0xe0 }, &.{ 0xd3, 0xe8 }, &.{ 0xd3, 0xf8 }, &.{ 0xc1, 0xc0, 0 }, &.{ 0xc1, 0xd0, 0 }, &.{ 0x0f, 0xa4, 0xd0, 0 }, &.{ 0x0f, 0xac, 0xd0, 0 } };
+    for (codes) |code| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.code(0x10000, code);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RAX] = 0xfedcba9876543210;
+        m.regs.rflags = 0xad7;
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqual(@as(u64, 0x76543210), m.regs.gpr[state.RAX]);
+        try t.expectEqual(@as(u64, 0xad7), m.regs.rflags);
+    };
+    for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.mapData(0x20000, 1, PTE_R);
+        m.code(0x10000, &.{ 0xc1, 0x27, 0 });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x20000;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqualDeep(before, m.regs);
+    }
+}
+
+test "x64 jit audit: FSGSBASE rejects noncanonical bases before changing segment state" {
+    for ([_]u8{ 0xd0, 0xd8 }) |modrm| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0xf3, 0x48, 0x0f, 0xae, modrm });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RAX] = 0x8000_0000_0000;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_GPF), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqualDeep(before, m.regs);
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+    };
+}
+
+test "x64 jit audit: TF transitions stop at the exact instruction boundary" {
+    for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, false);
+        defer m.deinit();
+        m.setupStack(0x40000);
+        const sp = m.regs.gpr[state.RSP];
+        m.code(0x10000, &.{ 0x50, 0x9d, 0x90, 0x90, 0x0f, 0x05 });
+        for (0..40) |_| {
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 0x202;
+            m.regs.gpr[state.RSP] = sp;
+            _ = if (reference) m.runRef(20) else m.run(20);
+        }
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RAX] = 0x302;
+        m.regs.gpr[state.RSP] = sp;
+        const count = m.cpu.icount;
+        try t.expectEqual(@as(u32, kw.KW_EV_INTERRUPT), if (reference) m.runRef(20) else m.run(20));
+        try t.expectEqual(@as(u64, 0x10002), m.regs.rip);
+        try t.expectEqual(count + 2, m.cpu.icount);
+        try t.expectEqual(sp, m.regs.gpr[state.RSP]);
+        try t.expect((m.regs.rflags & 0x100) != 0);
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqual(@as(u64, 0x10003), m.regs.rip);
+        if (jc.enabled and !reference) try t.expect(jitStats(&m).compiles > 0);
+    }
+}
+
+test "x64 jit audit: SS shadow persists across calls and inhibits only the following boundary" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x8e, 0xd0, 0x90, 0x90 });
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RAX] = 0x2b;
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqual(@as(u64, 1), m.regs.interrupt_shadow);
+        var irq: u32 = 1;
+        m.cpu.irq_pending = &irq;
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqual(@as(u64, 0), m.regs.interrupt_shadow);
+        try t.expectEqual(@as(u64, 0x10003), m.regs.rip);
+        try t.expectEqual(@as(u32, kw.KW_EV_INTERRUPT), if (reference) m.runRef(1) else m.run(1));
+    };
+    for ([_]bool{ false, true }) |compat| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.code(0x10ffe, &.{ 0x8e, 0xd0, 0x90, 0x90 });
+        for (0..40) |_| {
+            m.regs.rip = 0x10ffe;
+            m.regs.gpr[state.RAX] = 0x2b;
+            m.regs.interrupt_shadow = 0;
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(1));
+        }
+        try t.expectEqual(@as(u64, 1), m.regs.interrupt_shadow);
+        if (jc.enabled) try t.expect(jitStats(&m).compiles > 0);
+        var irq: u32 = 1;
+        m.cpu.irq_pending = &irq;
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(1));
+        try t.expectEqual(@as(u64, 0), m.regs.interrupt_shadow);
+        try t.expectEqual(@as(u64, 0x11001), m.regs.rip);
+        try t.expectEqual(@as(u32, kw.KW_EV_INTERRUPT), m.run(1));
     }
 }

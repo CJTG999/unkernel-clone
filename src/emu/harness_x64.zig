@@ -4,6 +4,7 @@ const kw = @import("kw_h");
 pub const Host = struct {
     write: *const fn (fd: i32, bytes: []const u8) void,
     now_ns: *const fn () u64,
+    entropy: ?*const fn ([]u8) bool = null,
 };
 
 pub const Options = struct {
@@ -251,6 +252,8 @@ pub const Machine = struct {
             m.regs.ss = 0x2b;
             m.mmap_top = mmap_base_64;
             try m.loadElf64(image, argv, envp);
+            _ = kw.kw_load_segment(&m.regs, 1, 0x33);
+            _ = kw.kw_load_segment(&m.regs, 2, 0x2b);
         } else if (ei_class == 1) {
             if (machine != 3) return error.NotI386;
             m.is_32 = true;
@@ -261,6 +264,10 @@ pub const Machine = struct {
             m.regs.es = 0x2b;
             m.mmap_top = mmap_base_32;
             try m.loadElf32(image, argv, envp);
+            _ = kw.kw_load_segment(&m.regs, 1, 0x23);
+            _ = kw.kw_load_segment(&m.regs, 2, 0x2b);
+            _ = kw.kw_load_segment(&m.regs, 0, 0x2b);
+            _ = kw.kw_load_segment(&m.regs, 3, 0x2b);
         } else {
             return error.BadElf;
         }
@@ -439,10 +446,10 @@ pub const Machine = struct {
         for (&rnd) |*b| b.* = @truncate(m.random());
         _ = m.copyOut(random_va, &rnd);
         const auxv = [_][2]u32{
-            .{ 3, @truncate(phdr_va) }, .{ 4, phentsize }, .{ 5, phnum },                     .{ 6, @truncate(page) },
-            .{ 7, 0 },                   .{ 8, 0 },         .{ 9, @truncate(entry0 + bias) }, .{ 11, 0 },
-            .{ 12, 0 },                  .{ 13, 0 },        .{ 14, 0 },                        .{ 16, 0x178bfbff },
-            .{ 17, 100 },                .{ 23, 0 },        .{ 25, random_va },                .{ 31, if (argv.len > 0) ptrs[0] else 0 },
+            .{ 3, @truncate(phdr_va) }, .{ 4, phentsize }, .{ 5, phnum },                    .{ 6, @truncate(page) },
+            .{ 7, 0 },                  .{ 8, 0 },         .{ 9, @truncate(entry0 + bias) }, .{ 11, 0 },
+            .{ 12, 0 },                 .{ 13, 0 },        .{ 14, 0 },                       .{ 16, 0x178bfbff },
+            .{ 17, 100 },               .{ 23, 0 },        .{ 25, random_va },               .{ 31, if (argv.len > 0) ptrs[0] else 0 },
             .{ 0, 0 },
         };
         const words = 1 + argv.len + 1 + envp.len + 1 + auxv.len * 2;
@@ -493,7 +500,7 @@ pub const Machine = struct {
             kw.KW_EV_BUDGET => m.stats.slices += 1,
             kw.KW_EV_INTERRUPT => {},
             kw.KW_EV_SYSCALL => {
-                if (m.is_32) m.syscall32(ev.insn) else m.syscall64();
+                if (ev.insn != kw.KW_SYSCALL_64) m.syscall32(ev.insn) else m.syscall64();
             },
             kw.KW_EV_FAULT => m.fault(ev.addr, ev.access),
             kw.KW_EV_ILLEGAL => m.die(4, "illegal instruction 0x{x} at rip=0x{x}", .{ ev.insn, m.pc() }),
@@ -501,6 +508,11 @@ pub const Machine = struct {
             kw.KW_EV_MISALIGNED => m.die(7, "misaligned access at 0x{x} rip=0x{x}", .{ ev.addr, m.pc() }),
             kw.KW_EV_FPE => m.die(8, "arithmetic exception ({d}) at rip=0x{x}", .{ ev.insn, m.pc() }),
             kw.KW_EV_GPF => m.die(11, "general protection fault at rip=0x{x}", .{m.pc()}),
+            kw.KW_EV_ENTROPY => {
+                var bytes: [8]u8 = @splat(0);
+                const success = if (m.host.entropy) |fill| fill(&bytes) else false;
+                kw.kw_complete_entropy(m.cpu, &m.regs, std.mem.readInt(u64, &bytes, .little), @intFromBool(success));
+            },
             else => m.die(6, "unknown event {d}", .{kind}),
         }
     }
@@ -655,13 +667,18 @@ pub const Machine = struct {
     }
 
     fn syscall32(m: *Machine, entry_kind: u64) void {
-        _ = entry_kind;
         m.stats.syscalls += 1;
         const nr: u32 = @truncate(m.regs.gpr[RAX]);
-        const a = [6]u32{
+        var a = [6]u32{
             @truncate(m.regs.gpr[RBX]), @truncate(m.regs.gpr[RCX]), @truncate(m.regs.gpr[RDX]),
             @truncate(m.regs.gpr[RSI]), @truncate(m.regs.gpr[RDI]), @truncate(m.regs.gpr[RBP]),
         };
+        if (entry_kind == kw.KW_SYSCALL_SYSENTER) {
+            a[5] = m.get32(a[5]) orelse {
+                m.regs.gpr[RAX] = neg(EFAULT);
+                return;
+            };
+        }
         const ret: u64 = switch (nr) {
             1, 252 => {
                 m.exit_code = @truncate(a[0]);
@@ -709,20 +726,31 @@ pub const Machine = struct {
                 const base = m.get32(a[0] + 4) orelse break :blk neg(EFAULT);
                 const limit = m.get32(a[0] + 8) orelse break :blk neg(EFAULT);
                 const flags = m.get32(a[0] + 12) orelse break :blk neg(EFAULT);
-                const idx: u32 = if (@as(i32, @bitCast(entry_raw)) == -1) 6 else entry_raw;
-                if (idx < 6 or idx > 8) break :blk neg(EINVAL);
-                m.regs.tls_base[idx - 6] = base;
-                m.regs.tls_limit[idx - 6] = limit;
-                m.regs.tls_flags[idx - 6] = flags;
+                const empty = base == 0 and limit == 0 and ((flags & 0x7f) == 0 or (flags & 0x7f) == 0x28);
+                if (!empty and ((flags & 1) == 0 or ((flags >> 1) & 3) > 1 or (flags & 0x20) != 0)) break :blk neg(EINVAL);
+                const idx: u32 = if (@as(i32, @bitCast(entry_raw)) == -1) blk_idx: {
+                    for (m.regs.tls_flags, 0..) |f, i| if (f == 0) break :blk_idx @as(u32, @intCast(i)) + 12;
+                    break :blk neg(3); // ESRCH: no free TLS descriptor.
+                } else entry_raw;
+                if (idx < 12 or idx > 14) break :blk neg(EINVAL);
+                m.regs.tls_base[idx - 12] = base;
+                m.regs.tls_limit[idx - 12] = limit;
+                m.regs.tls_flags[idx - 12] = if (empty) 0 else (flags & 0x7f) | 0x8000_0000;
+                if ((m.regs.fs & 0xfffc) == (idx << 3)) {
+                    if (kw.kw_load_segment(&m.regs, 4, (idx << 3) | 3) != 0) _ = kw.kw_load_segment(&m.regs, 4, 0);
+                }
+                if ((m.regs.gs & 0xfffc) == (idx << 3)) {
+                    if (kw.kw_load_segment(&m.regs, 5, (idx << 3) | 3) != 0) _ = kw.kw_load_segment(&m.regs, 5, 0);
+                }
                 m.put32(a[0], idx);
                 break :blk 0;
             },
             244 => blk: {
                 const idx = m.get32(a[0]) orelse break :blk neg(EFAULT);
-                if (idx < 6 or idx > 8) break :blk neg(EINVAL);
-                m.put32(a[0] + 4, m.regs.tls_base[idx - 6]);
-                m.put32(a[0] + 8, m.regs.tls_limit[idx - 6]);
-                m.put32(a[0] + 12, m.regs.tls_flags[idx - 6]);
+                if (idx < 12 or idx > 14) break :blk neg(EINVAL);
+                m.put32(a[0] + 4, m.regs.tls_base[idx - 12]);
+                m.put32(a[0] + 8, m.regs.tls_limit[idx - 12]);
+                m.put32(a[0] + 12, if (m.regs.tls_flags[idx - 12] == 0) 0x28 else m.regs.tls_flags[idx - 12] & 0x7f);
                 break :blk 0;
             },
             258 => 1,
@@ -826,7 +854,8 @@ pub fn lockstep(t: *Machine, r: *Machine, seed: u64) u8 {
         const kt = t.step(slice);
         const delta = t.cpu.icount - r.cpu.icount;
         const kr = r.step(switch (kt) {
-            kw.KW_EV_BUDGET, kw.KW_EV_INTERRUPT, kw.KW_EV_SYSCALL => delta,
+            kw.KW_EV_BUDGET, kw.KW_EV_INTERRUPT, kw.KW_EV_SYSCALL, kw.KW_EV_ENTROPY, kw.KW_EV_BREAKPOINT => delta,
+            kw.KW_EV_GPF => if ((t.cpu.ev.insn >> 63) != 0) delta else delta + 1,
             else => delta + 1,
         });
         events += 1;
@@ -846,8 +875,18 @@ pub fn lockstep(t: *Machine, r: *Machine, seed: u64) u8 {
             return 99;
         }
         r.opt.verbose = false;
-        t.service(kt);
-        r.service(kt);
+        if (kt == kw.KW_EV_ENTROPY) {
+            // One independent entropy sample, supplied to both execution
+            // paths after comparing their request and pre-completion state.
+            var bytes: [8]u8 = @splat(0);
+            const success = if (t.host.entropy) |fill| fill(&bytes) else false;
+            const value = std.mem.readInt(u64, &bytes, .little);
+            kw.kw_complete_entropy(t.cpu, &t.regs, value, @intFromBool(success));
+            kw.kw_complete_entropy(r.cpu, &r.regs, value, @intFromBool(success));
+        } else {
+            t.service(kt);
+            r.service(kt);
+        }
     }
     if (t.opt.stats) t.print("[lockstep] {d} events, {d} instructions, identical\n", .{ events, t.cpu.icount });
     return t.exit_code.?;

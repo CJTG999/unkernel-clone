@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 5
+#define KW_ABI_VERSION 6
 
 struct kw_x64_st {
 	uint64_t sig;
@@ -36,6 +36,10 @@ struct kw_regs {
 	uint32_t tls_base[3];
 	uint32_t tls_limit[3];
 	uint32_t tls_flags[3];
+	/* Hidden segment caches: bases ES/CS/SS/DS; limits/rights ES..GS. */
+	uint32_t seg_base[4];
+	uint32_t seg_limit[6];
+	uint32_t seg_attr[6];
 	uint32_t mxcsr;
 	uint64_t xcr0;
 	uint16_t fpu_cw;
@@ -46,6 +50,9 @@ struct kw_regs {
 	uint64_t fpu_rdp;
 	struct kw_x64_st st[8];
 	uint64_t ymm[16][4] __attribute__((aligned(32)));
+	/* MOV/POP SS and LSS inhibit interrupts/debug traps until the next instruction. */
+	uint64_t interrupt_shadow;
+	uint64_t _debug_pad[3];
 } __attribute__((aligned(32)));
 
 enum kw_event_kind {
@@ -58,6 +65,7 @@ enum kw_event_kind {
 	KW_EV_INTERRUPT = 6,
 	KW_EV_FPE = 7,
 	KW_EV_GPF = 8,
+	KW_EV_ENTROPY = 9,
 };
 
 #define KW_SYSCALL_64       0
@@ -68,6 +76,14 @@ enum kw_event_kind {
 #define KW_FPE_INTDIV 1
 #define KW_FPE_INTOVF 2
 #define KW_FPE_FLT    3
+/* Floating-point event.insn[31:0] uses Linux FPE_FLT* codes 3 through 8.
+ * Bits 39:32 select #MF=16 or #XM=19 (zero keeps the legacy #XM default). */
+
+/* KW_EV_ENTROPY retires RDRAND/RDSEED and advances RIP. Before running the
+ * CPU again, obtain a fresh cryptographic random u64 and complete the event.
+ * On entropy-source failure pass success=0; the instruction returns CF=0 and
+ * a zero destination. The emulator retains no pseudo-random generator state.
+ */
 
 enum kw_access {
 	KW_ACCESS_READ = 0,
@@ -75,6 +91,11 @@ enum kw_access {
 	KW_ACCESS_EXEC = 2,
 };
 
+/* GPF also carries other protection exceptions: insn[39:32] is the
+ * vector (zero means #GP=13), insn[31:0] the error code. Bit 63 marks a
+ * retired trap (e.g. INTO); otherwise RIP remains on the faulting instruction.
+ * BREAKPOINT is a retired INT1/INT3: RIP points after all prefixes and
+ * the instruction; insn is its opcode (F1, CC or CD). */
 struct kw_event {
 	uint32_t kind;
 	uint32_t access;
@@ -101,7 +122,11 @@ void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
 void kw_flush_tlb_all(struct kw_cpu *cpu);
 void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
 void kw_clear_reservation(struct kw_cpu *cpu);
+void kw_complete_entropy(struct kw_cpu *cpu, struct kw_regs *regs,
+			 uint64_t value, uint32_t success);
 uint32_t kw_abi_version(void);
+/* Load ES=0, CS=1, SS=2, DS=3, FS=4 or GS=5; return 0 or vector/error. */
+uint64_t kw_load_segment(struct kw_regs *regs, uint32_t segment, uint32_t selector);
 
 #define KW_X64_ISA_SSE3      (1ULL << 0)
 #define KW_X64_ISA_PCLMULQDQ (1ULL << 1)

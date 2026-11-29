@@ -85,16 +85,19 @@ pub const Blocks = struct {
                 },
                 error.TooLong, error.InvalidVex => {
                     if (n == 0) {
-                        raw_buf[0] = Cpu.hostRead(u8, page + off);
-                        raw_len = 1;
-                        mask |= @as(u64, 1) << @intCast(off >> 6);
-                        o[0] = .{ .h = .trap_ill, .off = @intCast(off), .len = 1, .imm = raw_buf[0] };
+                        // Cache every byte consumed in recognizing the fault,
+                        // so changing any prefix or VEX byte invalidates it.
+                        const consumed = reader.off - off;
+                        for (0..consumed) |k| raw_buf[k] = Cpu.hostRead(u8, page + off + k);
+                        raw_len = @intCast(consumed);
+                        mask |= chunkBits(off, off + consumed - 1);
+                        o[0] = .{ .h = .trap_ill, .aux = @intFromBool(e == error.TooLong), .off = @intCast(off), .len = @intCast(consumed), .imm = raw_buf[0] };
                         n = 1;
                         end = true;
                     }
                     break;
                 },
-                error.PageFault => unreachable,
+                error.PageFault, error.GeneralProtection, error.StackSegment, error.AlignmentCheck => unreachable,
             };
 
             const dec = ops.decode(insn, cur, @intCast(off), @intCast(raw_len), isa);
@@ -226,6 +229,7 @@ pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
         .misaligned => event(cpu, .misaligned, 0, h.trap_val, 0),
         .fpe => event(cpu, .fpe, 0, regs.rip, h.trap_val),
         .gpf => event(cpu, .gpf, 0, regs.rip, h.trap_val),
+        .entropy => event(cpu, .entropy, 0, 0, h.trap_val),
         else => event(cpu, .illegal, 0, regs.rip, h.trap_val),
     };
 }
@@ -238,8 +242,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         cpu.icount +%= start - left;
     }
     _ = epochCheck(cpu);
+    cpu.priv.x64.debug_changed = false;
     const irq = cpu.irq_pending;
-    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
+    if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .entry, 0);
     const x: [*]u64 = @ptrCast(&regs.gpr);
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
@@ -250,8 +255,14 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     var xb: *const Block = undefined;
 
     while (true) {
+        if (cpu.priv.x64.debug_changed) return stopEvent(cpu, .interrupt, .decoded, 0);
         if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
+        cpu.priv.x64.mem_segment = 0;
         const pc_va = c.maskVa(regs, regs.rip);
+        _ = c.checkAccessVa(s, pc_va) catch {
+            _ = c.gpf(s);
+            return trapEvent(cpu, regs);
+        };
         const key = pc_va | (@as(u64, @intFromBool(regs.is_compat != 0)) << 63);
         const b = cpu.lookupIn(Blocks, key) catch {
             left_region = false;
@@ -266,8 +277,12 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         var first_op = arena + cpu.opIndex(blk.op);
         if (blk.ninsn > left or first_op[0].h == .step_cross) {
             kwemu.count(cpu, "single_steps", 1);
-            const e = d.step(s) catch {
+            const e = d.step(s) catch |err| {
                 cpu.priv.smc = 0;
+                if (err != error.PageFault) {
+                    _ = c.accessTrap(s, err);
+                    return trapEvent(cpu, regs);
+                }
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
             };
             cpu.priv.smc = 0;
@@ -275,10 +290,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 .next => left -= 1,
                 .jump => {
                     left -= 1;
-                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .reference, pc_va);
+                    if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .reference, pc_va);
                 },
                 .trap => {
-                    if (h.trap == .syscall) left -= 1;
+                    if (c.retiredTrap(h)) left -= 1;
                     return trapEvent(cpu, regs);
                 },
             }
@@ -314,7 +329,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 if (code >= jc.code_done) {
                     if (code >= jc.code_side) left += blk.ninsn - (code - jc.code_side + 1);
                     left_region = true;
-                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk_va);
+                    if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .compiled, blk_va);
                     _ = epochCheck(cpu);
                     continue;
                 }
@@ -335,7 +350,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
 
         if (res.next == .done) {
-            if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);
+            if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);
             _ = epochCheck(cpu);
             continue;
         }
@@ -343,7 +358,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         if (res.next == .side) {
             left += blk.ninsn - (k + 1);
             cpu.priv.smc = 0;
-            if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);
+            if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);
             _ = epochCheck(cpu);
             continue;
         }
@@ -356,7 +371,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
             },
             .trap => {
-                if (h.trap == .syscall) {
+                if (c.retiredTrap(h)) {
                     left -= 1;
                 } else {
                     regs.rip = pcAt(cpu, blk, k);

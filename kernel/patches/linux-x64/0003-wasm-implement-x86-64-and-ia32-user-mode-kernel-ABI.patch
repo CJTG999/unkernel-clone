@@ -1,25 +1,162 @@
-From c193d5cb1c7658130b2eb1b74a9ab4e32b4c199c Mon Sep 17 00:00:00 2001
+From 21fa9df9f97a67d8be32dbf5521cb4174d8d44ca Mon Sep 17 00:00:00 2001
 From: JeremySu0818 <jeremy@unkernel.local>
 Date: Sun, 29 Nov 2026 13:32:23 +0800
-Subject: [PATCH 3/3] wasm: implement x86-64 and ia32 user-mode kernel ABI
+Subject: [PATCH] wasm: implement x86-64 and ia32 user-mode kernel ABI
 
 ---
- arch/wasm/kernel/cpu.c           | 171 ++++----
- arch/wasm/kernel/process.c       |  98 ++++-
- arch/wasm/kernel/prof.c          |   8 +-
- arch/wasm/kernel/ptrace.c        | 510 ++++++++++++++++-------
- arch/wasm/kernel/signal.c        | 694 ++++++++++++++++++++++---------
- arch/wasm/kernel/sys.c           | 256 +++++++++++-
- arch/wasm/kernel/sys_ia32.c      | 189 +++++++++
- arch/wasm/kernel/syscall_table.c |  32 +-
- arch/wasm/kernel/traps.c         | 197 ++++-----
- arch/wasm/mm/fault.c             |  47 ++-
- arch/wasm/mm/sigpage.c           | 259 ++++++++++--
- fs/erofs/decompressor.c          |  32 +-
- fs/erofs/zutil.c                 |  23 +
- 13 files changed, 1892 insertions(+), 624 deletions(-)
+ arch/wasm/include/asm/kw_emu.h    |  27 +-
+ arch/wasm/include/asm/processor.h |   2 +
+ arch/wasm/include/asm/ptrace.h    |  22 +-
+ arch/wasm/kernel/cpu.c            | 171 ++++---
+ arch/wasm/kernel/process.c        | 100 ++++-
+ arch/wasm/kernel/prof.c           |   8 +-
+ arch/wasm/kernel/ptrace.c         | 516 ++++++++++++++-------
+ arch/wasm/kernel/signal.c         | 723 +++++++++++++++++++++---------
+ arch/wasm/kernel/sys.c            | 259 ++++++++++-
+ arch/wasm/kernel/sys_ia32.c       | 189 ++++++++
+ arch/wasm/kernel/syscall_table.c  |  32 +-
+ arch/wasm/kernel/traps.c          | 243 ++++++----
+ arch/wasm/mm/fault.c              |  56 ++-
+ arch/wasm/mm/sigpage.c            | 259 +++++++++--
+ fs/erofs/decompressor.c           |  32 +-
+ fs/erofs/zutil.c                  |  23 +
+ 16 files changed, 2033 insertions(+), 629 deletions(-)
  create mode 100644 arch/wasm/kernel/sys_ia32.c
 
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+index fb7f5d791..249ef7eeb 100644
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -11,7 +11,7 @@
+ extern "C" {
+ #endif
+ 
+-#define KW_ABI_VERSION 5
++#define KW_ABI_VERSION 6
+ 
+ struct kw_x64_st {
+ 	uint64_t sig;
+@@ -36,6 +36,10 @@ struct kw_regs {
+ 	uint32_t tls_base[3];
+ 	uint32_t tls_limit[3];
+ 	uint32_t tls_flags[3];
++	/* Hidden segment caches: bases ES/CS/SS/DS; limits/rights ES..GS. */
++	uint32_t seg_base[4];
++	uint32_t seg_limit[6];
++	uint32_t seg_attr[6];
+ 	uint32_t mxcsr;
+ 	uint64_t xcr0;
+ 	uint16_t fpu_cw;
+@@ -46,6 +50,9 @@ struct kw_regs {
+ 	uint64_t fpu_rdp;
+ 	struct kw_x64_st st[8];
+ 	uint64_t ymm[16][4] __attribute__((aligned(32)));
++	/* MOV/POP SS and LSS inhibit interrupts/debug traps until the next instruction. */
++	uint64_t interrupt_shadow;
++	uint64_t _debug_pad[3];
+ } __attribute__((aligned(32)));
+ 
+ enum kw_event_kind {
+@@ -58,6 +65,7 @@ enum kw_event_kind {
+ 	KW_EV_INTERRUPT = 6,
+ 	KW_EV_FPE = 7,
+ 	KW_EV_GPF = 8,
++	KW_EV_ENTROPY = 9,
+ };
+ 
+ #define KW_SYSCALL_64       0
+@@ -68,6 +76,14 @@ enum kw_event_kind {
+ #define KW_FPE_INTDIV 1
+ #define KW_FPE_INTOVF 2
+ #define KW_FPE_FLT    3
++/* Floating-point event.insn[31:0] uses Linux FPE_FLT* codes 3 through 8.
++ * Bits 39:32 select #MF=16 or #XM=19 (zero keeps the legacy #XM default). */
++
++/* KW_EV_ENTROPY retires RDRAND/RDSEED and advances RIP. Before running the
++ * CPU again, obtain a fresh cryptographic random u64 and complete the event.
++ * On entropy-source failure pass success=0; the instruction returns CF=0 and
++ * a zero destination. The emulator retains no pseudo-random generator state.
++ */
+ 
+ enum kw_access {
+ 	KW_ACCESS_READ = 0,
+@@ -75,6 +91,11 @@ enum kw_access {
+ 	KW_ACCESS_EXEC = 2,
+ };
+ 
++/* GPF also carries other protection exceptions: insn[39:32] is the
++ * vector (zero means #GP=13), insn[31:0] the error code. Bit 63 marks a
++ * retired trap (e.g. INTO); otherwise RIP remains on the faulting instruction.
++ * BREAKPOINT is a retired INT1/INT3: RIP points after all prefixes and
++ * the instruction; insn is its opcode (F1, CC or CD). */
+ struct kw_event {
+ 	uint32_t kind;
+ 	uint32_t access;
+@@ -101,7 +122,11 @@ void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
+ void kw_flush_tlb_all(struct kw_cpu *cpu);
+ void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
+ void kw_clear_reservation(struct kw_cpu *cpu);
++void kw_complete_entropy(struct kw_cpu *cpu, struct kw_regs *regs,
++			 uint64_t value, uint32_t success);
+ uint32_t kw_abi_version(void);
++/* Load ES=0, CS=1, SS=2, DS=3, FS=4 or GS=5; return 0 or vector/error. */
++uint64_t kw_load_segment(struct kw_regs *regs, uint32_t segment, uint32_t selector);
+ 
+ #define KW_X64_ISA_SSE3      (1ULL << 0)
+ #define KW_X64_ISA_PCLMULQDQ (1ULL << 1)
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+index 7e458969a..2f44d4507 100644
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -33,6 +33,8 @@ void kw_cond_resched_poll(void);
+ #define thread_saved_pc(tsk) 0
+ 
+ struct thread_struct {
++	unsigned long trap_nr;
++	unsigned long error_code;
+ 	int (*fn)(void *);
+ 	void *fn_arg;
+ 	void *park_arg;
+diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
+index 3394b4ad0..3b4cb9449 100644
+--- a/arch/wasm/include/asm/ptrace.h
++++ b/arch/wasm/include/asm/ptrace.h
+@@ -28,8 +28,8 @@
+ #define __USER_DS		0x2b
+ #define __USER_CS		0x33
+ 
+-#define GDT_ENTRY_TLS_MIN	6
+-#define GDT_ENTRY_TLS_MAX	8
++#define GDT_ENTRY_TLS_MIN	12
++#define GDT_ENTRY_TLS_MAX	14
+ #define GDT_ENTRY_TLS_ENTRIES	3
+ 
+ #define X86_EFLAGS_CF		0x00000001UL
+@@ -60,6 +60,24 @@ struct pt_regs {
+ 	unsigned long irqflags;
+ };
+ 
++/* Load only selectors changed by the kernel. Unchanged hidden caches remain
++ * task state and must survive migration and GDT writes. */
++static inline u64 kw_reload_segment_caches(struct kw_regs *r, unsigned int mask)
++{
++	u16 selectors[6] = { r->es, r->cs, r->ss, r->ds, r->fs, r->gs };
++	u64 fault;
++	unsigned int i;
++
++	for (i = 0; i < 6; ++i) {
++		if (!(mask & (1U << i)))
++			continue;
++		fault = kw_load_segment(r, i, selectors[i]);
++		if (fault)
++			return fault;
++	}
++	return 0;
++}
++
+ #define PT_CAUSE_NONE		(-1UL)
+ #define PT_CAUSE_SYSCALL	0x15UL
+ #define NO_SYSCALL		(-1)
 diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 index ef54fc246..64bfa6599 100644
 --- a/arch/wasm/kernel/cpu.c
@@ -284,7 +421,7 @@ index ef54fc246..64bfa6599 100644
 -#endif /* CONFIG_PROC_FS */
 +#endif
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
-index 98b3ef59d..ff9e935d7 100644
+index 98b3ef59d..fb8500677 100644
 --- a/arch/wasm/kernel/process.c
 +++ b/arch/wasm/kernel/process.c
 @@ -24,8 +24,11 @@
@@ -334,7 +471,7 @@ index 98b3ef59d..ff9e935d7 100644
  		p->thread.fn = NULL;
  		p->thread.fn_arg = NULL;
  	}
-@@ -461,26 +481,72 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -461,26 +481,74 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
   * exec: every register zero (also TPIDR_EL0, FPCR and FPSR, as arm64's
   * flush_thread() leaves them), PSTATE EL0t with NZCV clear.
   */
@@ -357,6 +494,7 @@ index 98b3ef59d..ff9e935d7 100644
 +	regs->user.cs = __USER_CS;
 +	regs->user.ss = __USER_DS;
 +	regs->user.is_compat = 0;
++	kw_reload_segment_caches(&regs->user, 0x3f);
 +	kw_init_user_fpu(regs);
  	regs->kernel = 0;
  }
@@ -374,6 +512,7 @@ index 98b3ef59d..ff9e935d7 100644
 +	regs->user.ds = __USER_DS;
 +	regs->user.es = __USER_DS;
 +	regs->user.is_compat = 1;
++	kw_reload_segment_caches(&regs->user, 0x3f);
 +	kw_init_user_fpu(regs);
 +	regs->kernel = 0;
 +}
@@ -453,10 +592,10 @@ index 6a2e90487..0eec1ec0a 100644
  	kw_prof_record(kind, pc, 0, 0, false);
  }
 diff --git a/arch/wasm/kernel/ptrace.c b/arch/wasm/kernel/ptrace.c
-index 96f8810cf..74ecdee5e 100644
+index 96f8810cf..7187d5236 100644
 --- a/arch/wasm/kernel/ptrace.c
 +++ b/arch/wasm/kernel/ptrace.c
-@@ -1,247 +1,429 @@
+@@ -1,247 +1,435 @@
 -// SPDX-License-Identifier: GPL-2.0-only
 -/*
 - * ptrace and core dump register sets in arm64's layouts (based on
@@ -524,7 +663,7 @@ index 96f8810cf..74ecdee5e 100644
 -	membuf_store(&to, (u64)regs->user.sp);
 -	membuf_store(&to, (u64)regs->user.pc);
 -	return membuf_store(&to, (u64)regs->user.nzcv);
-+static void kw_user64_to_regs(struct pt_regs *regs, const struct user_regs_struct *ur)
++static int kw_user64_to_regs(struct pt_regs *regs, const struct user_regs_struct *ur)
 +{
 +	regs->user.gpr[X64_R15] = ur->r15;
 +	regs->user.gpr[X64_R14] = ur->r14;
@@ -546,12 +685,17 @@ index 96f8810cf..74ecdee5e 100644
 +	regs->user.rip = ur->ip;
 +	regs->user.rflags = (regs->user.rflags & ~FIX_EFLAGS) | (ur->flags & FIX_EFLAGS);
 +	regs->user.gpr[X64_RSP] = ur->sp;
++	regs->user.cs = ur->cs;
++	regs->user.ss = ur->ss;
++	regs->user.ds = ur->ds;
++	regs->user.es = ur->es;
++	regs->user.fs = ur->fs;
++	regs->user.gs = ur->gs;
++	if (kw_reload_segment_caches(&regs->user, 0x3f))
++		return -EINVAL;
 +	regs->user.fs_base = ur->fs_base;
 +	regs->user.gs_base = ur->gs_base;
-+	regs->user.ds = ur->ds ? (ur->ds | 3) : 0;
-+	regs->user.es = ur->es ? (ur->es | 3) : 0;
-+	regs->user.fs = ur->fs ? (ur->fs | 3) : 0;
-+	regs->user.gs = ur->gs ? (ur->gs | 3) : 0;
++	return 0;
  }
  
 -/*
@@ -605,8 +749,7 @@ index 96f8810cf..74ecdee5e 100644
 +	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &ur, 0, sizeof(ur));
  	if (ret)
  		return ret;
-+	kw_user64_to_regs(regs, &ur);
-+	return 0;
++	return kw_user64_to_regs(regs, &ur);
 +}
  
 -	/*
@@ -862,8 +1005,10 @@ index 96f8810cf..74ecdee5e 100644
 +	regs->user.gpr[X64_RSP] = ur.sp;
 +	regs->user.ds = ur.ds | 3;
 +	regs->user.es = ur.es | 3;
-+	regs->user.fs = ur.fs ? (ur.fs | 3) : 0;
-+	regs->user.gs = ur.gs ? (ur.gs | 3) : 0;
++	regs->user.fs = ur.fs;
++	regs->user.gs = ur.gs;
++	if (kw_reload_segment_caches(&regs->user, 0x3f))
++		return -EINVAL;
 +	return 0;
 +}
  
@@ -944,16 +1089,51 @@ index 96f8810cf..74ecdee5e 100644
 -		/* 32-bit units: FPSR and FPCR are 32 bits wide. */
 -		.n = sizeof(struct user_fpsimd_state) / sizeof(u32),
 +		.n = sizeof(struct user_fpregs_struct) / sizeof(u32),
++		.size = sizeof(u32),
++		.align = sizeof(u32),
++		.regset_get = fpr64_get,
++		.set = fpr64_set,
++	},
++	{
++		USER_REGSET_NOTE_TYPE(X86_XSTATE),
++		.n = 832 / sizeof(u64),
++		.size = sizeof(u64),
++		.align = sizeof(u64),
++		.regset_get = xstateregs_get,
++		.set = xstateregs_set,
++	},
++};
++
++static const struct user_regset_view user_x86_64_view = {
++	.name = "x86_64",
++	.e_machine = EM_X86_64,
++	.regsets = x86_64_regsets,
++	.n = ARRAY_SIZE(x86_64_regsets),
++};
++
++#ifdef CONFIG_COMPAT
++static const struct user_regset x86_32_regsets[] = {
++	{
++		USER_REGSET_NOTE_TYPE(PRSTATUS),
++		.n = sizeof(struct user_regs_struct32) / sizeof(u32),
  		.size = sizeof(u32),
  		.align = sizeof(u32),
 -		.regset_get = fpr_get,
 -		.set = fpr_set,
-+		.regset_get = fpr64_get,
-+		.set = fpr64_set,
++		.regset_get = gpr32_get,
++		.set = gpr32_set,
  	},
 -	[REGSET_TLS] = {
 -		USER_REGSET_NOTE_TYPE(ARM_TLS),
 -		.n = 2,
++	{
++		USER_REGSET_NOTE_TYPE(PRXFPREG),
++		.n = sizeof(struct user_fpregs_struct) / sizeof(u32),
++		.size = sizeof(u32),
++		.align = sizeof(u32),
++		.regset_get = fpr64_get,
++		.set = fpr64_set,
++	},
 +	{
 +		USER_REGSET_NOTE_TYPE(X86_XSTATE),
 +		.n = 832 / sizeof(u64),
@@ -971,41 +1151,6 @@ index 96f8810cf..74ecdee5e 100644
 -		.align = sizeof(int),
 -		.regset_get = system_call_get,
 -		.set = system_call_set,
-+};
-+
-+static const struct user_regset_view user_x86_64_view = {
-+	.name = "x86_64",
-+	.e_machine = EM_X86_64,
-+	.regsets = x86_64_regsets,
-+	.n = ARRAY_SIZE(x86_64_regsets),
-+};
-+
-+#ifdef CONFIG_COMPAT
-+static const struct user_regset x86_32_regsets[] = {
-+	{
-+		USER_REGSET_NOTE_TYPE(PRSTATUS),
-+		.n = sizeof(struct user_regs_struct32) / sizeof(u32),
-+		.size = sizeof(u32),
-+		.align = sizeof(u32),
-+		.regset_get = gpr32_get,
-+		.set = gpr32_set,
-+	},
-+	{
-+		USER_REGSET_NOTE_TYPE(PRXFPREG),
-+		.n = sizeof(struct user_fpregs_struct) / sizeof(u32),
-+		.size = sizeof(u32),
-+		.align = sizeof(u32),
-+		.regset_get = fpr64_get,
-+		.set = fpr64_set,
-+	},
-+	{
-+		USER_REGSET_NOTE_TYPE(X86_XSTATE),
-+		.n = 832 / sizeof(u64),
-+		.size = sizeof(u64),
-+		.align = sizeof(u64),
-+		.regset_get = xstateregs_get,
-+		.set = xstateregs_set,
-+	},
 +	{
 +		USER_REGSET_NOTE_TYPE(386_TLS),
 +		.n = GDT_ENTRY_TLS_ENTRIES,
@@ -1046,7 +1191,7 @@ index 96f8810cf..74ecdee5e 100644
  	set_task_syscall_work(task, SYSCALL_EXIT_TRAP);
  }
  
-@@ -261,3 +443,11 @@ long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
+@@ -261,3 +449,11 @@ long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
  {
  	return ptrace_request(child, request, addr, data);
  }
@@ -1059,10 +1204,10 @@ index 96f8810cf..74ecdee5e 100644
 +}
 +#endif
 diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
-index 040dd1c65..a729dafd8 100644
+index 040dd1c65..2f02d86dc 100644
 --- a/arch/wasm/kernel/signal.c
 +++ b/arch/wasm/kernel/signal.c
-@@ -1,142 +1,255 @@
+@@ -1,142 +1,274 @@
 -// SPDX-License-Identifier: GPL-2.0-only
 -/*
 - * Signal delivery with arm64's rt_sigframe. Based on
@@ -1158,15 +1303,15 @@ index 040dd1c65..a729dafd8 100644
 +	struct _ymmh_state ymmh;
 +	u32 magic2;
 +};
-+
+ 
+-static size_t sigframe_size(void)
 +struct kw_xstate_32 {
 +	struct _fpstate_32 fpstate;
 +	struct _header hdr;
 +	struct _ymmh_state ymmh;
 +	u32 magic2;
 +};
- 
--static size_t sigframe_size(void)
++
 +static int save_xstate_to_user(void __user *fp, const struct kw_regs *r, bool is32)
  {
 -	return round_up(sizeof(struct rt_sigframe), 16);
@@ -1319,7 +1464,9 @@ index 040dd1c65..a729dafd8 100644
  
 -static int restore_sigframe(struct pt_regs *regs,
 -			    struct rt_sigframe __user *sf)
-+static int setup_rt_frame_64(struct ksignal *ksig, sigset_t *set, struct pt_regs *regs)
++/* A signal handler starts with the architectural initial FP state. The
++ * interrupted state is already in its frame, and sigreturn restores it. */
++static void clear_signal_xstate(struct kw_regs *r)
  {
 -	struct sigcontext __user *sc = &sf->uc.uc_mcontext;
 -	struct fpsimd_context __user *fpsimd;
@@ -1327,15 +1474,28 @@ index 040dd1c65..a729dafd8 100644
 -	u32 fpsr, fpcr;
 -	sigset_t set;
 -	int err;
++	r->mxcsr = 0x1f80;
++	r->fpu_cw = 0x037f;
++	r->fpu_sw = 0;
++	r->fpu_tw = 0xffff;
++	r->fpu_fop = 0;
++	r->fpu_rip = 0;
++	r->fpu_rdp = 0;
++	memset(r->st, 0, sizeof(r->st));
++	memset(r->ymm, 0, sizeof(r->ymm));
++}
+ 
+-	BUILD_BUG_ON(sizeof(x) != sizeof(sc->regs));
+-	BUILD_BUG_ON(sizeof(v) != sizeof(fpsimd->vregs));
+-	BUILD_BUG_ON(sizeof(v) != sizeof(regs->user.v));
++static int setup_rt_frame_64(struct ksignal *ksig, sigset_t *set, struct pt_regs *regs)
++{
 +	struct rt_sigframe __user *frame;
 +	struct sigcontext_64 sc;
 +	void __user *fp;
 +	unsigned long sp;
 +	int err = 0;
- 
--	BUILD_BUG_ON(sizeof(x) != sizeof(sc->regs));
--	BUILD_BUG_ON(sizeof(v) != sizeof(fpsimd->vregs));
--	BUILD_BUG_ON(sizeof(v) != sizeof(regs->user.v));
++
 +	sp = sigsp(regs->user.gpr[X64_RSP], ksig) - 128;
 +	sp = round_down(sp - sizeof(struct kw_xstate_64), 64);
 +	fp = (void __user *)sp;
@@ -1380,6 +1540,8 @@ index 040dd1c65..a729dafd8 100644
 +	sc.gs = regs->user.gs;
 +	sc.fs = regs->user.fs;
 +	sc.ss = regs->user.ss;
++	sc.trapno = current->thread.trap_nr;
++	sc.err = current->thread.error_code;
 +	sc.cr2 = regs->badaddr;
 +	sc.fpstate = (unsigned long)fp;
 +	sc.oldmask = set->sig[0];
@@ -1415,14 +1577,16 @@ index 040dd1c65..a729dafd8 100644
 +	regs->user.gpr[X64_RDX] = (unsigned long)&frame->uc;
 +	regs->user.rip = (unsigned long)ksig->ka.sa.sa_handler;
 +	regs->user.gpr[X64_RSP] = (unsigned long)frame;
++	clear_signal_xstate(&regs->user);
 +	regs->user.rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
 +	regs->user.cs = __USER_CS;
 +	regs->user.ss = __USER_DS;
 +	regs->user.is_compat = 0;
++	kw_reload_segment_caches(&regs->user, 0x06);
  	return 0;
  }
  
-@@ -144,181 +257,348 @@ SYSCALL_DEFINE0(rt_sigreturn)
+@@ -144,117 +276,277 @@ SYSCALL_DEFINE0(rt_sigreturn)
  {
  	struct pt_regs *regs = current_pt_regs();
  	struct rt_sigframe __user *frame;
@@ -1476,6 +1640,8 @@ index 040dd1c65..a729dafd8 100644
 +	regs->user.rflags = (regs->user.rflags & ~FIX_EFLAGS) | (sc.flags & FIX_EFLAGS);
 +	regs->user.cs = __USER_CS;
 +	regs->user.ss = __USER_DS;
++	if (kw_reload_segment_caches(&regs->user, 0x0f))
++		goto badframe;
 +	if (sc.fpstate && restore_xstate_from_user(&regs->user, (const void __user *)sc.fpstate, false))
 +		goto badframe;
  	regs->cause = PT_CAUSE_NONE;
@@ -1497,7 +1663,12 @@ index 040dd1c65..a729dafd8 100644
 +#ifdef CONFIG_COMPAT
 +static int fill_sc32(struct sigcontext_32 *sc, const struct pt_regs *regs,
 +		     void __user *fp, u32 oldmask)
-+{
+ {
+-	struct sigcontext __user *sc = &sf->uc.uc_mcontext;
+-	struct fpsimd_context __user *fpsimd =
+-		(struct fpsimd_context __user *)&sc->__reserved;
+-	struct _aarch64_ctx __user *end =
+-		(struct _aarch64_ctx __user *)(sc->__reserved + KW_SIG_END_OFFSET);
 +	memset(sc, 0, sizeof(*sc));
 +	sc->gs = regs->user.gs;
 +	sc->fs = regs->user.fs;
@@ -1518,6 +1689,8 @@ index 040dd1c65..a729dafd8 100644
 +	sc->ss = regs->user.ss;
 +	sc->fpstate = (u32)(unsigned long)fp;
 +	sc->oldmask = oldmask;
++	sc->trapno = current->thread.trap_nr;
++	sc->err = current->thread.error_code;
 +	sc->cr2 = regs->badaddr;
 +	return 0;
 +}
@@ -1533,25 +1706,22 @@ index 040dd1c65..a729dafd8 100644
 +	regs->user.gpr[X64_RAX] = sc->ax;
 +	regs->user.gpr[X64_RSP] = sc->sp;
 +	regs->user.rip = sc->ip;
-+	regs->user.cs = __USER32_CS;
-+	regs->user.ss = __USER_DS;
++	regs->user.cs = sc->cs;
++	regs->user.ss = sc->ss;
 +	regs->user.rflags = (regs->user.rflags & ~FIX_EFLAGS) | (sc->flags & FIX_EFLAGS);
-+	regs->user.ds = sc->ds <= 3 ? sc->ds : (sc->ds | 3);
-+	regs->user.es = sc->es <= 3 ? sc->es : (sc->es | 3);
-+	regs->user.fs = sc->fs <= 3 ? sc->fs : (sc->fs | 3);
-+	regs->user.gs = sc->gs <= 3 ? sc->gs : (sc->gs | 3);
++	regs->user.ds = sc->ds;
++	regs->user.es = sc->es;
++	regs->user.fs = sc->fs;
++	regs->user.gs = sc->gs;
++	if (kw_reload_segment_caches(&regs->user, 0x3f))
++		return -EINVAL;
 +	if (sc->fpstate)
 +		return restore_xstate_from_user(&regs->user, compat_ptr(sc->fpstate), true);
 +	return 0;
 +}
 +
 +static int ia32_setup_frame(struct ksignal *ksig, sigset_t *set, struct pt_regs *regs)
- {
--	struct sigcontext __user *sc = &sf->uc.uc_mcontext;
--	struct fpsimd_context __user *fpsimd =
--		(struct fpsimd_context __user *)&sc->__reserved;
--	struct _aarch64_ctx __user *end =
--		(struct _aarch64_ctx __user *)(sc->__reserved + KW_SIG_END_OFFSET);
++{
 +	struct sigframe_ia32 __user *frame;
 +	struct sigcontext_32 sc;
 +	void __user *fp;
@@ -1606,12 +1776,14 @@ index 040dd1c65..a729dafd8 100644
 +	regs->user.gpr[X64_RAX] = ksig->sig;
 +	regs->user.gpr[X64_RDX] = 0;
 +	regs->user.gpr[X64_RCX] = 0;
++	clear_signal_xstate(&regs->user);
 +	regs->user.rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
 +	regs->user.ds = __USER_DS;
 +	regs->user.es = __USER_DS;
 +	regs->user.cs = __USER32_CS;
 +	regs->user.ss = __USER_DS;
 +	regs->user.is_compat = 1;
++	kw_reload_segment_caches(&regs->user, 0x0f);
 +	return 0;
  }
  
@@ -1686,12 +1858,14 @@ index 040dd1c65..a729dafd8 100644
 +	regs->user.gpr[X64_RAX] = ksig->sig;
 +	regs->user.gpr[X64_RDX] = ptr_to_compat(&frame->info);
 +	regs->user.gpr[X64_RCX] = ptr_to_compat(&frame->uc);
++	clear_signal_xstate(&regs->user);
 +	regs->user.rflags &= ~(X86_EFLAGS_DF | X86_EFLAGS_TF);
 +	regs->user.ds = __USER_DS;
 +	regs->user.es = __USER_DS;
 +	regs->user.cs = __USER32_CS;
 +	regs->user.ss = __USER_DS;
 +	regs->user.is_compat = 1;
++	kw_reload_segment_caches(&regs->user, 0x0f);
 +	return 0;
 +}
  
@@ -1711,7 +1885,7 @@ index 040dd1c65..a729dafd8 100644
 +	struct sigcontext_32 sc;
 +	sigset_t set;
 +	u32 hi = 0;
-+
+ 
 +	current->restart_block.fn = do_no_restart_syscall;
 +	frame = (struct sigframe_ia32 __user *)(unsigned long)((u32)regs->user.gpr[X64_RSP] - 8U);
 +	if (!access_ok(frame, sizeof(*frame)))
@@ -1726,12 +1900,12 @@ index 040dd1c65..a729dafd8 100644
 +		goto badframe;
 +	regs->cause = PT_CAUSE_NONE;
 +	return (u32)regs->user.gpr[X64_RAX];
- 
++
 +badframe:
 +	force_sig(SIGSEGV);
- 	return 0;
- }
- 
++	return 0;
++}
++
 +COMPAT_SYSCALL_DEFINE0(rt_sigreturn)
 +{
 +	struct pt_regs *regs = current_pt_regs();
@@ -1760,13 +1934,13 @@ index 040dd1c65..a729dafd8 100644
 +
 +badframe:
 +	force_sig(SIGSEGV);
-+	return 0;
-+}
+ 	return 0;
+ }
 +#endif
-+
+ 
  static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
  {
- 	sigset_t *oldset = sigmask_to_save();
+@@ -262,63 +554,80 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
  	int ret;
  
  	rseq_signal_deliver(ksig, regs);
@@ -1875,7 +2049,7 @@ index 040dd1c65..a729dafd8 100644
  }
  arch_initcall(init_signal_minsigstksz);
 diff --git a/arch/wasm/kernel/sys.c b/arch/wasm/kernel/sys.c
-index f72cbd384..8ae2aab9b 100644
+index f72cbd384..ecb454ad4 100644
 --- a/arch/wasm/kernel/sys.c
 +++ b/arch/wasm/kernel/sys.c
 @@ -1,12 +1,15 @@
@@ -1900,7 +2074,7 @@ index f72cbd384..8ae2aab9b 100644
  
  SYSCALL_DEFINE6(mmap, unsigned long, addr, unsigned long, len,
  		unsigned long, prot, unsigned long, flags,
-@@ -14,14 +17,245 @@ SYSCALL_DEFINE6(mmap, unsigned long, addr, unsigned long, len,
+@@ -14,14 +17,248 @@ SYSCALL_DEFINE6(mmap, unsigned long, addr, unsigned long, len,
  {
  	if (offset_in_page(off) != 0)
  		return -EINVAL;
@@ -1911,7 +2085,8 @@ index f72cbd384..8ae2aab9b 100644
 -/* There is no AArch32 at EL0 (syscall_table.c maps personality here). */
 -SYSCALL_DEFINE1(arm64_personality, unsigned int, personality)
 +SYSCALL_DEFINE2(arch_prctl, int, option, unsigned long, arg2)
-+{
+ {
+-	if (personality(personality) == PER_LINUX32)
 +	struct pt_regs *regs = current_pt_regs();
 +
 +	switch (option) {
@@ -1932,16 +2107,17 @@ index f72cbd384..8ae2aab9b 100644
 +	case ARCH_GET_GS:
 +		return put_user(regs->user.gs_base, (unsigned long __user *)arg2);
 +	default:
-+		return -EINVAL;
+ 		return -EINVAL;
+-	return ksys_personality(personality);
 +	}
 +}
 +
 +static bool kw_ldt_empty(const struct user_desc *info)
 +{
 +	return info->base_addr == 0 && info->limit == 0 &&
-+	       info->contents == 0 && info->read_exec_only == 1 &&
-+	       info->seg_32bit == 0 && info->limit_in_pages == 0 &&
-+	       info->seg_not_present == 1 && info->useable == 0;
++	       info->contents == 0 && info->seg_32bit == 0 &&
++	       info->limit_in_pages == 0 && info->useable == 0 &&
++	       info->read_exec_only == info->seg_not_present;
 +}
 +
 +static u32 kw_pack_tls_flags(const struct user_desc *info)
@@ -1958,7 +2134,7 @@ index f72cbd384..8ae2aab9b 100644
 +			      const struct kw_regs *ur)
 +{
 +	int idx = entry - GDT_ENTRY_TLS_MIN;
-+	u32 f = ur->tls_flags[idx];
++	u32 f = ur->tls_flags[idx] ?: 0x28;
 +
 +	memset(info, 0, sizeof(*info));
 +	info->entry_number = entry;
@@ -1979,6 +2155,9 @@ index f72cbd384..8ae2aab9b 100644
 +
 +	if (slot < 0 || slot >= GDT_ENTRY_TLS_ENTRIES)
 +		return -EINVAL;
++	if (!kw_ldt_empty(info) && (!info->seg_32bit || info->contents > 1 ||
++				    info->seg_not_present))
++		return -EINVAL;
 +	if (kw_ldt_empty(info)) {
 +		regs->user.tls_base[slot] = 0;
 +		regs->user.tls_limit[slot] = 0;
@@ -1990,12 +2169,12 @@ index f72cbd384..8ae2aab9b 100644
 +	}
 +	sel = (idx << 3) | 3;
 +	if ((regs->user.fs & ~3U) == (idx << 3)) {
-+		regs->user.fs = sel;
-+		regs->user.fs_base = regs->user.tls_base[slot];
++		if (kw_load_segment(&regs->user, 4, sel))
++			kw_load_segment(&regs->user, 4, 0);
 +	}
 +	if ((regs->user.gs & ~3U) == (idx << 3)) {
-+		regs->user.gs = sel;
-+		regs->user.gs_base = regs->user.tls_base[slot];
++		if (kw_load_segment(&regs->user, 5, sel))
++			kw_load_segment(&regs->user, 5, 0);
 +	}
 +	return 0;
 +}
@@ -2035,8 +2214,7 @@ index f72cbd384..8ae2aab9b 100644
 +}
 +
 +SYSCALL_DEFINE1(get_thread_area, struct user_desc __user *, u_info)
- {
--	if (personality(personality) == PER_LINUX32)
++{
 +	struct pt_regs *regs = current_pt_regs();
 +	struct user_desc info;
 +	int idx;
@@ -2044,8 +2222,7 @@ index f72cbd384..8ae2aab9b 100644
 +	if (get_user(idx, &u_info->entry_number))
 +		return -EFAULT;
 +	if (idx < GDT_ENTRY_TLS_MIN || idx > GDT_ENTRY_TLS_MAX)
- 		return -EINVAL;
--	return ksys_personality(personality);
++		return -EINVAL;
 +	kw_fill_user_desc(&info, idx, &regs->user);
 +	if (copy_to_user(u_info, &info, sizeof(info)))
 +		return -EFAULT;
@@ -2398,10 +2575,10 @@ index ae0e91d32..15743565f 100644
  };
 +#endif
 diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
-index 525dacb6d..0f0982609 100644
+index 525dacb6d..b3f4ff24a 100644
 --- a/arch/wasm/kernel/traps.c
 +++ b/arch/wasm/kernel/traps.c
-@@ -1,10 +1,4 @@
+@@ -1,18 +1,14 @@
 -/* SPDX-License-Identifier: GPL-2.0-only */
 -/*
 - * User mode: the "return to user" path of every user task is a loop around
@@ -2413,7 +2590,9 @@ index 525dacb6d..0f0982609 100644
  #include <linux/entry-common.h>
  #include <linux/irq-entry-common.h>
  #include <linux/nospec.h>
-@@ -13,6 +7,7 @@
+ #include <linux/ptrace.h>
++#include <linux/random.h>
+ #include <linux/sched.h>
  #include <linux/sched/debug.h>
  #include <linux/signal.h>
  #include <linux/syscalls.h>
@@ -2421,7 +2600,7 @@ index 525dacb6d..0f0982609 100644
  #include <asm/entry.h>
  #include <asm/irq.h>
  #include <asm/kw_emu.h>
-@@ -23,18 +18,8 @@
+@@ -23,18 +19,8 @@
  #include <asm/tlbflush.h>
  #include <asm/wasm.h>
  
@@ -2440,7 +2619,7 @@ index 525dacb6d..0f0982609 100644
  #define KW_YIELD_NS	(20 * NSEC_PER_MSEC)
  
  #ifdef CONFIG_SMP
-@@ -53,36 +38,80 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
+@@ -53,47 +39,105 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
  	return sys_ni_syscall();
  }
  
@@ -2468,8 +2647,7 @@ index 525dacb6d..0f0982609 100644
 +
 +		if (nr == NO_SYSCALL)
 +			regs->user.gpr[X64_RAX] = (u64)-ENOSYS;
- 
--	regs->orig_x0 = regs->user.x[0];
++
 +		if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
 +		    nr != NO_SYSCALL) {
 +			if (nr >= 0 && nr < NR_syscalls) {
@@ -2482,10 +2660,21 @@ index 525dacb6d..0f0982609 100644
 +		syscall_exit_to_user_mode(regs);
 +		return;
 +	}
-+
+ 
+-	regs->orig_x0 = regs->user.x[0];
 +#ifdef CONFIG_COMPAT
 +	if (kind == KW_SYSCALL_SYSENTER) {
 +		u32 arg6 = 0;
++
++		/* SYSENTER discards the old stack/IP. Linux restores the user
++		 * stack from EBP and returns through the vDSO32 landing pad. */
++		regs->user.gpr[X64_RSP] = (u32)regs->user.gpr[X64_RBP];
++		regs->user.rip = (u32)(current->mm->context.vdso + 0x407);
++		regs->user.cs = __USER32_CS;
++		regs->user.ss = __USER_DS;
++		regs->user.is_compat = 1;
++		kw_reload_segment_caches(&regs->user, 0x06);
++		regs->user.rflags |= X86_EFLAGS_IF;
 +
 +		if (get_user(arg6, (u32 __user *)(unsigned long)(u32)regs->user.gpr[X64_RBP])) {
 +			regs->user.gpr[X64_RAX] = (u32)-EFAULT;
@@ -2538,7 +2727,13 @@ index 525dacb6d..0f0982609 100644
  }
  
  static void do_user_trap(struct pt_regs *regs, int signo, int code,
-@@ -91,9 +120,9 @@ static void do_user_trap(struct pt_regs *regs, int signo, int code,
+-			 unsigned long addr)
++			 unsigned long addr, unsigned int vector, unsigned int error_code)
+ {
++	current->thread.trap_nr = vector;
++	current->thread.error_code = error_code;
++	if (vector != 1 && vector != 3 && vector != 4)
++		regs->user.rflags |= X86_EFLAGS_RF;
  	irqentry_enter_from_user_mode(regs);
  	local_irq_enable();
  	if (show_unhandled_signals && unhandled_signal(current, signo))
@@ -2550,7 +2745,15 @@ index 525dacb6d..0f0982609 100644
  				    (unsigned long long)wasm_kw_cpu->ev.insn);
  	force_sig_fault(signo, code, (void __user *)addr);
  	local_irq_disable();
-@@ -116,15 +145,6 @@ static void do_user_interrupt(struct pt_regs *regs)
+@@ -104,6 +148,7 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
+ 			  unsigned int access)
+ {
+ 	regs->badaddr = addr;
++	regs->user.rflags |= X86_EFLAGS_RF;
+ 	irqentry_enter_from_user_mode(regs);
+ 	local_irq_enable();
+ 	do_user_page_fault(regs, addr, access);
+@@ -116,15 +161,6 @@ static void do_user_interrupt(struct pt_regs *regs)
  	u64 now = wasm_cpu_clock_get_monotonic();
  	bool yield = now - last_yield_ns >= KW_YIELD_NS;
  
@@ -2566,7 +2769,7 @@ index 525dacb6d..0f0982609 100644
  	if (yield && !IS_ENABLED(CONFIG_SMP)) {
  		kw_yield_to_host();
  		last_yield_ns = wasm_cpu_clock_get_monotonic();
-@@ -132,7 +152,6 @@ static void do_user_interrupt(struct pt_regs *regs)
+@@ -132,7 +168,6 @@ static void do_user_interrupt(struct pt_regs *regs)
  
  	irqentry_enter_from_user_mode(regs);
  	wasm_poll_irqs(regs);
@@ -2574,7 +2777,7 @@ index 525dacb6d..0f0982609 100644
  	kw_prof_user_tick();
  	irqentry_exit_to_user_mode(regs);
  
-@@ -142,55 +161,47 @@ static void do_user_interrupt(struct pt_regs *regs)
+@@ -142,55 +177,50 @@ static void do_user_interrupt(struct pt_regs *regs)
  	}
  }
  
@@ -2586,6 +2789,8 @@ index 525dacb6d..0f0982609 100644
 +	case KW_FPE_INTOVF:
 +		return FPE_INTOVF;
 +	default:
++		if (ev_insn >= FPE_FLTDIV && ev_insn <= FPE_FLTSUB)
++			return ev_insn;
 +		return FPE_FLTINV;
 +	}
 +}
@@ -2625,7 +2830,9 @@ index 525dacb6d..0f0982609 100644
 -		 * ptrace single-step: one instruction of the slice per kw_run().
 -		 * With the slice used up nothing runs, and the tick comes first.
 -		 */
- 		step = unlikely(test_thread_flag(TIF_SINGLESTEP)) && cpu->budget;
+-		step = unlikely(test_thread_flag(TIF_SINGLESTEP)) && cpu->budget;
++		step = unlikely(test_thread_flag(TIF_SINGLESTEP) ||
++				(regs->user.rflags & X86_EFLAGS_TF)) && cpu->budget;
  		if (unlikely(step)) {
  			step_rest = cpu->budget - 1;
  			cpu->budget = 1;
@@ -2645,7 +2852,7 @@ index 525dacb6d..0f0982609 100644
  #ifdef CONFIG_SMP
  		trace_hardirqs_on();
  		kw_irq_flags_set(ARCH_IRQ_ENABLED);
-@@ -200,59 +211,59 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+@@ -200,59 +230,82 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
  		ev = kw_run(cpu, &regs->user);
  		local_irq_disable();
  
@@ -2664,13 +2871,23 @@ index 525dacb6d..0f0982609 100644
 -		 * the syscall's exit instead (SYSCALL_EXIT_TRAP); a fault or a
 -		 * trap retired nothing.
 -		 */
++		/* MOV/POP SS and LSS suppress an interrupt/debug boundary. Complete
++		 * the following instruction before handling pending user work. */
++		if (regs->user.interrupt_shadow &&
++		    (ev == KW_EV_BUDGET || ev == KW_EV_INTERRUPT)) {
++			cpu->budget += step_rest;
++			if (!cpu->budget)
++				cpu->budget = 1;
++			continue;
++		}
++
  		if (unlikely(step)) {
  			bool retired = !cpu->budget;
  
  			cpu->budget += step_rest;
  			if (retired && (ev == KW_EV_BUDGET || ev == KW_EV_INTERRUPT)) {
 -				do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->user.pc);
-+				do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->user.rip);
++				do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->user.rip, 1, 0);
  				continue;
  			}
  		}
@@ -2680,6 +2897,17 @@ index 525dacb6d..0f0982609 100644
  			cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
  
  		switch (ev) {
++		case KW_EV_ENTROPY: {
++			u64 value = 0;
++			bool ready = rng_is_initialized();
++
++			if (ready)
++				get_random_bytes(&value, sizeof(value));
++			kw_complete_entropy(cpu, &regs->user, value, ready);
++			if (unlikely(step))
++				do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->user.rip, 1, 0);
++			break;
++		}
  		case KW_EV_SYSCALL:
 -			do_syscall(regs);
 +			do_syscall(regs, cpu->ev.insn);
@@ -2694,43 +2922,45 @@ index 525dacb6d..0f0982609 100644
 +			break;
  		case KW_EV_ILLEGAL:
 -			do_user_trap(regs, SIGILL, ILL_ILLOPC, regs->user.pc);
-+			do_user_trap(regs, SIGILL, ILL_ILLOPC, regs->user.rip);
++			do_user_trap(regs, SIGILL, ILL_ILLOPN, regs->user.rip, 6, 0);
  			break;
--		case KW_EV_BREAKPOINT:
+ 		case KW_EV_BREAKPOINT:
 -			do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->user.pc);
-+		case KW_EV_BREAKPOINT: {
-+			u8 op = 0;
-+			if (!get_user(op, (u8 __user *)regs->user.rip) && op == 0xcd)
-+				regs->user.rip += 2;
++			/* The CPU has retired the complete prefixed instruction. */
++			if (cpu->ev.insn == 0xf1)
++				do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->user.rip, 1, 0);
 +			else
-+				regs->user.rip += 1;
-+			if (regs->user.is_compat)
-+				regs->user.rip &= 0xffffffffUL;
-+			do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->user.rip);
++				do_user_trap(regs, SIGTRAP, SI_KERNEL, 0, 3, 0);
  			break;
-+		}
  		case KW_EV_MISALIGNED:
- 			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
+-			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
++			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr, 17, 0);
  			break;
 -		case KW_EV_BUDGET:
 -		case KW_EV_INTERRUPT:
 -			do_user_interrupt(regs);
 -			cpu->budget = KW_SLICE;
 +		case KW_EV_FPE:
-+			do_user_trap(regs, SIGFPE, kw_fpe_code(cpu->ev.insn), regs->user.rip);
++			do_user_trap(regs, SIGFPE, kw_fpe_code((u32)cpu->ev.insn), regs->user.rip,
++				     ((cpu->ev.insn >> 32) & 0xff) ?: ((u32)cpu->ev.insn <= 2 ? 0 : 19), 0);
  			break;
 -		default:
 -			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
-+		case KW_EV_GPF:
-+			do_user_trap(regs, SIGSEGV, SI_KERNEL, 0);
++		case KW_EV_GPF: {
++			unsigned int vector = (cpu->ev.insn >> 32) & 0xff;
++
++			do_user_trap(regs, vector == 12 || vector == 17 ? SIGBUS : SIGSEGV,
++				     vector == 17 ? BUS_ADRALN : SI_KERNEL, 0,
++				     vector ?: 13, (u32)cpu->ev.insn);
  			break;
+ 		}
 +		default:
 +			panic("unexpected kw_run event %u\n", ev);
- 		}
++		}
  	}
  }
 diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
-index 50f9d5498..de49b8d24 100644
+index 50f9d5498..215af9163 100644
 --- a/arch/wasm/mm/fault.c
 +++ b/arch/wasm/mm/fault.c
 @@ -15,8 +15,10 @@
@@ -2744,7 +2974,7 @@ index 50f9d5498..de49b8d24 100644
  #include <asm/pgtable.h>
  #include <asm/tlbflush.h>
  
-@@ -170,6 +172,39 @@ static vm_fault_t kw_handle_fault(struct pt_regs *regs, unsigned long addr,
+@@ -170,12 +172,60 @@ static vm_fault_t kw_handle_fault(struct pt_regs *regs, unsigned long addr,
  	return fault & VM_FAULT_ERROR;
  }
  
@@ -2784,20 +3014,28 @@ index 50f9d5498..de49b8d24 100644
  void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
  			unsigned int access)
  {
-@@ -177,6 +212,12 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 	struct mm_struct *mm = current->mm;
  	vm_fault_t fault;
  	int code;
- 
++	pte_t *ptep = addr < TASK_SIZE ? kw_walk(mm, addr) : NULL;
++
++	/* x86 page-fault error bits: P, W/R, U/S, I/D. Capture the
++	 * hardware-visible mapping before the fault handler changes it. */
++	current->thread.trap_nr = 14;
++	current->thread.error_code = 4 |
++		(access == KW_ACCESS_WRITE ? 2 : 0) |
++		(access == KW_ACCESS_EXEC ? 16 : 0) |
++		(ptep && (pte_val(READ_ONCE(*ptep)) & _PAGE_PRESENT) ? 1 : 0);
++
 +	if (unlikely(access == KW_ACCESS_EXEC &&
 +		     (addr & ~0xfffUL) == 0xffffffffff600000UL)) {
 +		if (kw_emulate_vsyscall(regs, addr))
 +			return;
 +	}
-+
+ 
  	if (addr < TASK_SIZE && kw_fixup_ad(mm, addr, access))
  		return;
- 
-@@ -196,10 +237,10 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+@@ -196,10 +246,10 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
  		force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *)addr);
  	else {
  		if (show_unhandled_signals && unhandled_signal(current, SIGSEGV))

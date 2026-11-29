@@ -22,6 +22,16 @@ inline fn daz64(mxcsr: u32, x: u64) u64 {
     return x;
 }
 
+pub fn input32(r: *c.Regs, x: u32) u32 {
+    if ((x & 0x7f80_0000) == 0 and (x & 0x007f_ffff) != 0 and (r.mxcsr & (1 << 6)) == 0) r.mxcsr |= 2;
+    return daz32(r.mxcsr, x);
+}
+
+pub fn input64(r: *c.Regs, x: u64) u64 {
+    if ((x & 0x7ff0_0000_0000_0000) == 0 and (x & 0x000f_ffff_ffff_ffff) != 0 and (r.mxcsr & (1 << 6)) == 0) r.mxcsr |= 2;
+    return daz64(r.mxcsr, x);
+}
+
 inline fn ftz32(mxcsr: u32, x: u32, fl: *u32) u32 {
     if ((mxcsr & (1 << 15)) != 0 and (x & 0x7f80_0000) == 0 and (x & 0x7f_ffff) != 0) {
         fl.* |= c.fpu.UF | c.fpu.NX;
@@ -45,6 +55,8 @@ pub inline fn mergeMxcsr(r: *c.Regs, fl: u32) void {
     if ((fl & c.fpu.OF) != 0) m |= 1 << 3;
     if ((fl & c.fpu.UF) != 0) m |= 1 << 4;
     if ((fl & c.fpu.NX) != 0) m |= 1 << 5;
+    // Unmasked overflow reports #O without that lane's precision condition.
+    if ((m & 8) != 0 and (r.mxcsr & (1 << 10)) == 0) m &= ~@as(u32, 0x20);
     r.mxcsr |= m;
 }
 
@@ -56,6 +68,10 @@ pub fn f32Op(r: *c.Regs, a0: u32, b0: u32, comptime op: enum { add, sub, mul, di
         if (c.fpu.F32.isSnan(a) or c.fpu.F32.isSnan(b)) fl |= c.fpu.NV;
         mergeMxcsr(r, fl);
         return if (c.fpu.F32.isNan(a)) (a | 0x0040_0000) else (b | 0x0040_0000);
+    }
+    if (op != .div or (b & 0x7fff_ffff) != 0) {
+        _ = input32(r, a0);
+        _ = input32(r, b0);
     }
     const rm = mxcsrRm(r.mxcsr);
     const res = switch (op) {
@@ -78,6 +94,10 @@ pub fn f64Op(r: *c.Regs, a0: u64, b0: u64, comptime op: enum { add, sub, mul, di
         mergeMxcsr(r, fl);
         return if (c.fpu.F64.isNan(a)) (a | 0x0008_0000_0000_0000) else (b | 0x0008_0000_0000_0000);
     }
+    if (op != .div or (b & 0x7fff_ffff_ffff_ffff) != 0) {
+        _ = input64(r, a0);
+        _ = input64(r, b0);
+    }
     const rm = mxcsrRm(r.mxcsr);
     const res = switch (op) {
         .add => c.fpu.F64.add(a, b, rm, &fl),
@@ -98,6 +118,7 @@ pub fn f32Sqrt(r: *c.Regs, a0: u32) u32 {
         mergeMxcsr(r, fl);
         return a | 0x0040_0000;
     }
+    _ = input32(r, a0);
     const res = c.fpu.F32.sqrt(a, mxcsrRm(r.mxcsr), &fl);
     const final = ftz32(r.mxcsr, if (c.fpu.F32.isNan(res)) @as(u32, 0xffc0_0000) else res, &fl);
     mergeMxcsr(r, fl);
@@ -112,6 +133,7 @@ pub fn f64Sqrt(r: *c.Regs, a0: u64) u64 {
         mergeMxcsr(r, fl);
         return a | 0x0008_0000_0000_0000;
     }
+    _ = input64(r, a0);
     const res = c.fpu.F64.sqrt(a, mxcsrRm(r.mxcsr), &fl);
     const final = ftz64(r.mxcsr, if (c.fpu.F64.isNan(res)) @as(u64, 0xfff8_0000_0000_0000) else res, &fl);
     mergeMxcsr(r, fl);
@@ -123,13 +145,15 @@ pub fn f32MinMax(r: *c.Regs, a0: u32, b0: u32, is_max: bool) u32 {
     const b = daz32(r.mxcsr, b0);
     if (c.fpu.F32.isNan(a) or c.fpu.F32.isNan(b)) {
         r.mxcsr |= 1;
-        return b0;
+        return b;
     }
+    _ = input32(r, a0);
+    _ = input32(r, b0);
     const fa: f32 = @bitCast(a);
     const fb: f32 = @bitCast(b);
-    if (fa == 0 and fb == 0) return b0;
-    if (is_max) return if (fa > fb) a0 else b0;
-    return if (fa < fb) a0 else b0;
+    if (fa == 0 and fb == 0) return b;
+    if (is_max) return if (fa > fb) a else b;
+    return if (fa < fb) a else b;
 }
 
 pub fn f64MinMax(r: *c.Regs, a0: u64, b0: u64, is_max: bool) u64 {
@@ -137,13 +161,15 @@ pub fn f64MinMax(r: *c.Regs, a0: u64, b0: u64, is_max: bool) u64 {
     const b = daz64(r.mxcsr, b0);
     if (c.fpu.F64.isNan(a) or c.fpu.F64.isNan(b)) {
         r.mxcsr |= 1;
-        return b0;
+        return b;
     }
+    _ = input64(r, a0);
+    _ = input64(r, b0);
     const fa: f64 = @bitCast(a);
     const fb: f64 = @bitCast(b);
-    if (fa == 0 and fb == 0) return b0;
-    if (is_max) return if (fa > fb) a0 else b0;
-    return if (fa < fb) a0 else b0;
+    if (fa == 0 and fb == 0) return b;
+    if (is_max) return if (fa > fb) a else b;
+    return if (fa < fb) a else b;
 }
 
 pub fn f32Cmp(r: *c.Regs, a0: u32, b0: u32, pred: u5) bool {
@@ -151,16 +177,18 @@ pub fn f32Cmp(r: *c.Regs, a0: u32, b0: u32, pred: u5) bool {
     const b = daz32(r.mxcsr, b0);
     const unord = c.fpu.F32.isNan(a) or c.fpu.F32.isNan(b);
     const sig = switch (pred) {
-        0, 3, 4, 7, 8, 11, 12, 15, 16, 19, 20, 23, 24, 27, 28, 31 => false,
+        0, 3, 4, 7, 8, 11, 12, 15, 17, 18, 21, 22, 25, 26, 29, 30 => false,
         else => true,
     };
     if (unord) {
         if (sig or c.fpu.F32.isSnan(a) or c.fpu.F32.isSnan(b)) r.mxcsr |= 1;
         return switch (pred) {
-            3, 4, 5, 6, 8, 9, 10, 11, 19, 20, 21, 22, 24, 25, 26, 27 => true,
+            3, 4, 5, 6, 8, 9, 10, 15, 19, 20, 21, 22, 24, 25, 26, 31 => true,
             else => false,
         };
     }
+    _ = input32(r, a0);
+    _ = input32(r, b0);
     const fa: f32 = @bitCast(a);
     const fb: f32 = @bitCast(b);
     return switch (pred & 7) {
@@ -181,16 +209,18 @@ pub fn f64Cmp(r: *c.Regs, a0: u64, b0: u64, pred: u5) bool {
     const b = daz64(r.mxcsr, b0);
     const unord = c.fpu.F64.isNan(a) or c.fpu.F64.isNan(b);
     const sig = switch (pred) {
-        0, 3, 4, 7, 8, 11, 12, 15, 16, 19, 20, 23, 24, 27, 28, 31 => false,
+        0, 3, 4, 7, 8, 11, 12, 15, 17, 18, 21, 22, 25, 26, 29, 30 => false,
         else => true,
     };
     if (unord) {
         if (sig or c.fpu.F64.isSnan(a) or c.fpu.F64.isSnan(b)) r.mxcsr |= 1;
         return switch (pred) {
-            3, 4, 5, 6, 8, 9, 10, 11, 19, 20, 21, 22, 24, 25, 26, 27 => true,
+            3, 4, 5, 6, 8, 9, 10, 15, 19, 20, 21, 22, 24, 25, 26, 31 => true,
             else => false,
         };
     }
+    _ = input64(r, a0);
+    _ = input64(r, b0);
     const fa: f64 = @bitCast(a);
     const fb: f64 = @bitCast(b);
     return switch (pred & 7) {
@@ -218,6 +248,9 @@ pub fn f32Fma(r: *c.Regs, a0: u32, b0: u32, c0: u32) u32 {
         if (c.fpu.F32.isNan(b)) return b | 0x0040_0000;
         return cv | 0x0040_0000;
     }
+    _ = input32(r, a0);
+    _ = input32(r, b0);
+    _ = input32(r, c0);
     const res = c.fpu.F32.fma(a, b, cv, mxcsrRm(r.mxcsr), &fl);
     const final = ftz32(r.mxcsr, if (c.fpu.F32.isNan(res)) @as(u32, 0xffc0_0000) else res, &fl);
     mergeMxcsr(r, fl);
@@ -236,6 +269,9 @@ pub fn f64Fma(r: *c.Regs, a0: u64, b0: u64, c0: u64) u64 {
         if (c.fpu.F64.isNan(b)) return b | 0x0008_0000_0000_0000;
         return cv | 0x0008_0000_0000_0000;
     }
+    _ = input64(r, a0);
+    _ = input64(r, b0);
+    _ = input64(r, c0);
     const res = c.fpu.F64.fma(a, b, cv, mxcsrRm(r.mxcsr), &fl);
     const final = ftz64(r.mxcsr, if (c.fpu.F64.isNan(res)) @as(u64, 0xfff8_0000_0000_0000) else res, &fl);
     mergeMxcsr(r, fl);
@@ -296,9 +332,34 @@ pub fn f32ToF16(r: *c.Regs, a0: u32, imm: u8) u16 {
         2 => c.fpu.RUP,
         else => c.fpu.RTZ,
     };
+    _ = input32(r, a0);
     const res = c.fpu.F16.fromOther(u32, a, rm, &fl);
     mergeMxcsr(r, fl);
     return res;
+}
+
+pub fn round32(r: *c.Regs, a0: u32, rm: u32, exact: bool) u32 {
+    const a = daz32(r.mxcsr, a0);
+    if (c.fpu.F32.isNan(a)) {
+        if (c.fpu.F32.isSnan(a)) r.mxcsr |= 1;
+        return a | 0x0040_0000;
+    }
+    var fl: u32 = 0;
+    const result = c.fpu.F32.roundInt(a, rm, exact, &fl);
+    mergeMxcsr(r, fl);
+    return result;
+}
+
+pub fn round64(r: *c.Regs, a0: u64, rm: u32, exact: bool) u64 {
+    const a = daz64(r.mxcsr, a0);
+    if (c.fpu.F64.isNan(a)) {
+        if (c.fpu.F64.isSnan(a)) r.mxcsr |= 1;
+        return a | 0x0008_0000_0000_0000;
+    }
+    var fl: u32 = 0;
+    const result = c.fpu.F64.roundInt(a, rm, exact, &fl);
+    mergeMxcsr(r, fl);
+    return result;
 }
 
 pub fn aesEnc(state_in: [2]u64, rk: [2]u64, last: bool) [2]u64 {
@@ -612,29 +673,18 @@ pub fn pcmpStr(r: *c.Regs, dst: [2]u64, src: [2]u64, imm: u8, explicit_len: bool
         },
         3 => {
             for (0..n_lanes) |j| {
-                if (j + len_a <= len_b) {
-                    var match = true;
-                    for (0..len_a) |i| {
-                        if (getElem(dst, i, is_16, is_signed) != getElem(src, j + i, is_16, is_signed)) {
-                            match = false;
-                            break;
-                        }
+                var match = true;
+                // The SDM aggregation ends at the vector boundary, allowing a
+                // matching prefix there. Invalid A elements force true; valid
+                // A paired with invalid B forces false (SDM Vol. 2, 4.1.6).
+                for (0..n_lanes - j) |i| {
+                    if (i >= len_a) continue;
+                    if (j + i >= len_b or getElem(dst, i, is_16, is_signed) != getElem(src, j + i, is_16, is_signed)) {
+                        match = false;
+                        break;
                     }
-                    if (match) int_res1 |= @as(u16, 1) << @intCast(j);
-                } else if (len_a == 0 and j < len_b) {
-                    int_res1 |= @as(u16, 1) << @intCast(j);
                 }
-            }
-            if (len_a == 0) {
-                var j: usize = 0;
-                while (j < n_lanes) : (j += 1) {
-                    if (j < len_b or j >= len_b) {}
-                }
-                const valid_b: u16 = if (len_b == 16) 0xffff else (@as(u16, 1) << @intCast(len_b)) - 1;
-                int_res1 = ~valid_b & (if (n_lanes == 16) @as(u16, 0xffff) else @as(u16, 0xff));
-                for (0..len_b) |jj| {
-                    if (jj < len_b) int_res1 |= @as(u16, 1) << @intCast(jj);
-                }
+                if (match) int_res1 |= @as(u16, 1) << @intCast(j);
             }
         },
         else => unreachable,

@@ -49,10 +49,10 @@ fn memAddrUse(o: Op) Use {
 pub fn usage(o: Op) Use {
     return switch (o.h) {
         .lea_m => memAddrUse(o).with(.{ .write = cm.xbit(o.d) }),
-        .load_u, .load_s => memAddrUse(o).with(.{ .write = cm.xbit(o.d) }),
-        .store_r => memAddrUse(o).with(.{ .read = cm.gprCodeBit(o.d) }),
-        .push_r => .{ .read = cm.xbit(o.d) | cm.xbit(state.RSP), .write = cm.xbit(state.RSP) },
-        .pop_r => .{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP) | cm.xbit(o.d) },
+        .load_u, .load_s => memAddrUse(o).with(.{ .write = cm.xbit(o.d), .flags_read = true }),
+        .store_r => memAddrUse(o).with(.{ .read = cm.gprCodeBit(o.d), .flags_read = true }),
+        .push_r => .{ .read = cm.xbit(o.d) | cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true },
+        .pop_r => .{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP) | cm.xbit(o.d), .flags_read = true },
         .load_v => memAddrUse(o).with(.{ .vwrite = cm.vbit(o.d) }),
         .store_v => memAddrUse(o).with(.{ .vread = cm.vbit(o.d) }),
         else => unreachable,
@@ -65,6 +65,136 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
 
 pub fn sync(e: *Emit) void {
     _ = e;
+}
+
+fn memorySegment(o: Op) u8 {
+    if (o.h == .lea_m) return 0;
+    if ((o.aux & 0x20) != 0) return 5;
+    const base = o.e & 0x1f;
+    return if (base == 4 or base == 5 or base == 12 or base == 13) 3 else 4;
+}
+
+fn segmentField(e: *Emit, comptime field: []const u8, slot: u8) void {
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load32_u, 2, @offsetOf(state.Regs, field) + @as(u64, slot) * 4);
+}
+
+// Keep ordinary accesses compiled. Only an actual protection violation returns
+// to the decoded executor, which constructs the precise architectural fault.
+pub fn alignmentCheck(e: *Emit, at: At, size: u64) void {
+    if (size <= 1) return;
+    e.get(cm.l_rflags);
+    e.k64(0x40000);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.get(cm.l_va);
+    e.k64(size - 1);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+}
+
+pub fn segmentCheck(e: *Emit, at: At, segment: u8, size: u64, writing: bool) void {
+    if (!e.x.is_compat or segment == 0) return;
+    const attr = cm.l_mem + 1;
+    const offset = cm.l_mem + 2;
+    const limit = cm.l_mem + 3;
+    segmentField(e, "seg_attr", segment - 1);
+    e.set(attr);
+    e.get(cm.l_va);
+    if (segment <= 4) segmentField(e, "seg_base", segment - 1) else {
+        e.get(jc.l_x);
+        e.addr();
+        e.mem(W.i64_load, 3, if (segment == 5) @offsetOf(state.Regs, "fs_base") else @offsetOf(state.Regs, "gs_base"));
+    }
+    e.op(W.i64_sub);
+    e.k64(0xffff_ffff);
+    e.op(W.i64_and);
+    e.set(offset);
+    segmentField(e, "seg_limit", segment - 1);
+    e.set(limit);
+    e.get(attr);
+    e.k64(0x8000);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.get(attr);
+    e.k64(0xa00);
+    e.op(W.i64_and);
+    e.k64(if (writing) 0x200 else 0x800);
+    e.op(if (writing) W.i64_eq else W.i64_ne);
+    e.op(W.i32_and);
+    // Expand-down data descriptors require offset > limit. Ordinary segments
+    // only require the final byte to remain within their limit.
+    e.get(offset);
+    e.get(limit);
+    e.op(W.i64_gt_u);
+    e.k32(1);
+    e.get(attr);
+    e.k64(0xc00);
+    e.op(W.i64_and);
+    e.k64(0x400);
+    e.op(W.i64_eq);
+    e.op(W.select);
+    e.op(W.i32_and);
+    e.get(offset);
+    e.k64(size - 1);
+    e.op(W.i64_add);
+    e.k64(0xffff_ffff);
+    e.k64(0xffff);
+    e.get(attr);
+    e.k64(0x400000);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.op(W.select);
+    e.get(limit);
+    e.get(attr);
+    e.k64(0xc00);
+    e.op(W.i64_and);
+    e.k64(0x400);
+    e.op(W.i64_eq);
+    e.op(W.select);
+    e.op(W.i64_le_u);
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+}
+
+pub fn emitStackVa(e: *Emit, delta: i64) void {
+    e.get(cm.localGpr(state.RSP));
+    if (delta != 0) {
+        e.k64(@bitCast(delta));
+        e.op(W.i64_add);
+    }
+    if (e.x.is_compat) {
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+        segmentField(e, "seg_base", 2);
+        e.op(W.i64_add);
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+    }
+    e.set(cm.l_va);
+}
+
+pub fn advanceStack(e: *Emit, delta: i64) void {
+    e.get(cm.localGpr(state.RSP));
+    e.k64(@bitCast(delta));
+    e.op(W.i64_add);
+    if (e.x.is_compat) {
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+    }
+    e.set(cm.localGpr(state.RSP));
 }
 
 pub fn emitVaRaw(e: *Emit, o: Op, dest_local: u32) void {
@@ -110,6 +240,11 @@ pub fn emitVaRaw(e: *Emit, o: Op, dest_local: u32) void {
         e.op(W.i64_add);
     }
     if (e.x.is_compat) {
+        const segment = memorySegment(o);
+        if (segment != 0 and segment <= 4) {
+            segmentField(e, "seg_base", segment - 1);
+            e.op(W.i64_add);
+        }
         e.k64(0xffff_ffff);
         e.op(W.i64_and);
     }
@@ -129,6 +264,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const wlog: u2 = @truncate(o.aux >> 6);
             const size_bytes: u64 = @as(u64, 1) << wlog;
             emitVaRaw(e, o, cm.l_va);
+            segmentCheck(e, at, memorySegment(o), size_bytes, false);
+            alignmentCheck(e, at, size_bytes);
             e.tlbCheck(at.k, at.pc, jc.tlb_r_off, size_bytes);
             if (o.h == .load_u) {
                 switch (wlog) {
@@ -151,6 +288,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const wlog: u2 = @truncate(o.aux >> 6);
             const size_bytes: u64 = @as(u64, 1) << wlog;
             emitVaRaw(e, o, cm.l_va);
+            segmentCheck(e, at, memorySegment(o), size_bytes, true);
+            alignmentCheck(e, at, size_bytes);
             e.tlbCheck(at.k, at.pc, jc.tlb_w_off, size_bytes);
             cm.getGprCode(e, o.d);
             switch (wlog) {
@@ -162,39 +301,23 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .push_r => {
             const step: u64 = o.sz >> 3;
-            e.get(cm.localGpr(state.RSP));
-            e.k64(step);
-            e.op(W.i64_sub);
-            if (e.x.is_compat) {
-                e.k64(0xffff_ffff);
-                e.op(W.i64_and);
-            }
-            e.set(cm.l_va);
+            emitStackVa(e, -@as(i64, @intCast(step)));
+            segmentCheck(e, at, 3, step, true);
+            alignmentCheck(e, at, step);
             e.tlbCheck(at.k, at.pc, jc.tlb_w_off, step);
             e.get(cm.localGpr(o.d));
             if (o.sz == 32) e.mem(W.i64_store32, 0, 0) else e.mem(W.i64_store, 0, 0);
-            e.get(cm.l_va);
-            e.set(cm.localGpr(state.RSP));
+            advanceStack(e, -@as(i64, @intCast(step)));
         },
         .pop_r => {
             const step: u64 = o.sz >> 3;
-            e.get(cm.localGpr(state.RSP));
-            if (e.x.is_compat) {
-                e.k64(0xffff_ffff);
-                e.op(W.i64_and);
-            }
-            e.set(cm.l_va);
+            emitStackVa(e, 0);
+            segmentCheck(e, at, 3, step, false);
+            alignmentCheck(e, at, step);
             e.tlbCheck(at.k, at.pc, jc.tlb_r_off, step);
             if (o.sz == 32) e.mem(W.i64_load32_u, 0, 0) else e.mem(W.i64_load, 0, 0);
             e.set(lt0);
-            e.get(cm.l_va);
-            e.k64(step);
-            e.op(W.i64_add);
-            if (e.x.is_compat) {
-                e.k64(0xffff_ffff);
-                e.op(W.i64_and);
-            }
-            e.set(cm.localGpr(state.RSP));
+            advanceStack(e, @intCast(step));
             e.get(lt0);
             cm.setGprSized(e, o.d, o.sz);
         },
@@ -204,6 +327,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const aligned = (o.aux & 0x80) != 0;
             const nbytes: u64 = if (is_256) 32 else 16;
             emitVaRaw(e, o, cm.l_va);
+            segmentCheck(e, at, memorySegment(o), nbytes, o.h == .store_v);
             if (aligned) {
                 e.get(cm.l_va);
                 e.k64(nbytes - 1);
@@ -240,6 +364,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const aligned = (o.aux & 0x80) != 0;
             const nbytes: u64 = if (is_256) 32 else 16;
             emitVaRaw(e, o, cm.l_va);
+            segmentCheck(e, at, memorySegment(o), nbytes, o.h == .store_v);
             if (aligned) {
                 e.get(cm.l_va);
                 e.k64(nbytes - 1);

@@ -9,7 +9,7 @@ comptime {
 
 pub const Cpu = kwemu.Cpu;
 pub const Hart = core.Hart;
-pub const Error = core.Error;
+pub const Error = core.Error || error{ GeneralProtection, StackSegment, AlignmentCheck };
 pub const Exit = core.Exit;
 pub const smp = core.smp;
 pub const sext = core.sext;
@@ -37,6 +37,11 @@ pub const Regs = extern struct {
     tls_base: [3]u32 = @splat(0),
     tls_limit: [3]u32 = @splat(0),
     tls_flags: [3]u32 = @splat(0),
+    // Hidden descriptor caches are part of task state, independent of later
+    // GDT writes. ES,CS,SS,DS bases; all six segment limits and attributes.
+    seg_base: [4]u32 = @splat(0),
+    seg_limit: [6]u32 = @splat(0xffff_ffff),
+    seg_attr: [6]u32 = .{ 0, 0x00af_fb00, 0x00cf_f300, 0, 0, 0 },
     mxcsr: u32 = 0x1f80,
     xcr0: u64 = 0x7,
     fpu_cw: u16 = 0x037f,
@@ -47,6 +52,8 @@ pub const Regs = extern struct {
     fpu_rdp: u64 = 0,
     st: [8]StReg = @splat(.{}),
     ymm: [16][4]u64 align(32) = @splat(.{ 0, 0, 0, 0 }),
+    interrupt_shadow: u64 = 0,
+    _debug_pad: [3]u64 = @splat(0),
 };
 
 pub const Priv = extern struct {
@@ -54,9 +61,10 @@ pub const Priv = extern struct {
     seen_epoch: u64 = 0,
     epoch_ptr: u64 = 0,
     seen_mark_epoch: u64 = 0,
-    rng_s0: u64 = 0x9e37_79b9_7f4a_7c15,
-    rng_s1: u64 = 0xbf58_476d_1ce4_e5b9,
     tsc_off: u64 = 0,
+    mem_segment: u8 = 0,
+    debug_changed: bool = false,
+    _mem_pad: [2]u8 = @splat(0),
     stop_tier: u32 = 0,
     _stop_pad: u32 = 0,
     stop_block: u64 = 0,
@@ -209,32 +217,10 @@ pub inline fn setAddrReg(r: *Regs, idx: u4, addr_size: u8, val: u64) void {
 }
 
 pub inline fn segBase(r: *const Regs, seg: u8) u64 {
-    if (r.is_compat == 0) {
-        return switch (seg) {
-            5 => r.fs_base,
-            6 => r.gs_base,
-            else => 0,
-        };
-    }
-    return switch (seg) {
-        5 => blk: {
-            const sel = r.fs;
-            if (sel != 0 and (sel & 4) == 0) {
-                const idx = sel >> 3;
-                if (idx >= 6 and idx <= 8) break :blk r.tls_base[idx - 6];
-            }
-            break :blk r.fs_base;
-        },
-        6 => blk: {
-            const sel = r.gs;
-            if (sel != 0 and (sel & 4) == 0) {
-                const idx = sel >> 3;
-                if (idx >= 6 and idx <= 8) break :blk r.tls_base[idx - 6];
-            }
-            break :blk r.gs_base;
-        },
-        else => 0,
-    };
+    if (seg == 5) return r.fs_base;
+    if (seg == 6) return r.gs_base;
+    if (r.is_compat != 0 and seg >= 1 and seg <= 4) return r.seg_base[seg - 1];
+    return 0;
 }
 
 pub inline fn zeroYmmHi(r: *Regs, idx: u4) void {
@@ -297,33 +283,121 @@ pub inline fn maskVa(r: *const Regs, va: u64) u64 {
     return if (r.is_compat != 0) va & 0xffff_ffff else va;
 }
 
+pub inline fn canonical(va: u64) bool {
+    return (va >> 47) == 0 or (va >> 47) == 0x1ffff;
+}
+
+pub fn validBranchTarget(r: *const Regs, target: u64) bool {
+    return if (r.is_compat != 0) target <= r.seg_limit[1] else canonical(target);
+}
+
 pub fn checkAccessVa(s: St, va: u64) Error!u64 {
     const masked = maskVa(s.r, va);
-    if (s.r.is_compat == 0 and (masked >> 47) != 0 and (masked >> 47) != 0x1ffff) {
-        return error.PageFault;
+    if (s.r.is_compat == 0 and !canonical(masked)) {
+        return segmentError(s);
     }
     return masked;
 }
 
+fn segmentError(s: St) Error {
+    return if (s.priv().mem_segment == 3) error.StackSegment else error.GeneralProtection;
+}
+
+pub fn accessTrap(s: St, err: Error) Exit {
+    return switch (err) {
+        error.StackSegment => exception(s, 12, 0, null),
+        error.AlignmentCheck => exception(s, 17, 0, null),
+        error.GeneralProtection => gpf(s),
+        error.PageFault => unreachable,
+    };
+}
+
+pub fn beginInstruction(s: St) void {
+    s.priv().mem_segment = 0;
+    s.r.rflags &= ~@as(u64, 0x10000);
+    s.r.interrupt_shadow = 0;
+}
+
+pub fn segmentAddress(s: St, segment: u8, offset: u64) u64 {
+    s.priv().mem_segment = segment;
+    return maskVa(s.r, offset +% segBase(s.r, segment));
+}
+
+pub fn checkSegmentAccess(s: St, va: u64, size: u64, writing: bool) Error!void {
+    const segment = s.priv().mem_segment;
+    if (s.r.is_compat == 0 or segment == 0) return;
+    const slot = segment - 1;
+    const attr = s.r.seg_attr[slot];
+    if ((attr & 0x8000) == 0) return segmentError(s);
+    if (writing) {
+        if ((attr & 0xa00) != 0x200) return segmentError(s);
+    } else if ((attr & 0xa00) == 0x800) return segmentError(s);
+    const offset = (maskVa(s.r, va) -% segBase(s.r, segment)) & 0xffff_ffff;
+    const end = offset +% (size - 1);
+    if (end < offset) return segmentError(s);
+    const limit = s.r.seg_limit[slot];
+    if ((attr & 0xc00) == 0x400) {
+        const maximum: u64 = if ((attr & 0x400000) != 0) 0xffff_ffff else 0xffff;
+        if (offset <= limit or end > maximum) return segmentError(s);
+    } else if (end > limit) return segmentError(s);
+}
+
+pub inline fn checkAccessRange(s: St, va: u64, size: u64) Error!u64 {
+    const mva = try checkAccessVa(s, va);
+    if (s.r.is_compat == 0) {
+        const end = mva +% (size - 1);
+        if (end < mva) return segmentError(s);
+        _ = try checkAccessVa(s, end);
+    }
+    return mva;
+}
+
+pub fn checkAlignment(s: St, va: u64, size: u64, writing: bool) Error!void {
+    if (size <= 1 or (s.r.rflags & 0x40000) == 0 or (va & (size - 1)) == 0) return;
+    // Paging has priority over #AC. Probe without changing data or registers.
+    const access: core.Access = if (writing) .write else .read;
+    try s.m.probe(va, access);
+    try s.m.probe(maskVa(s.r, va +% (size - 1)), access);
+    return error.AlignmentCheck;
+}
+
 pub inline fn readMem(s: St, comptime T: type, va: u64) Error!T {
-    const mva = maskVa(s.r, va);
+    try checkSegmentAccess(s, va, @sizeOf(T), false);
+    const mva = try checkAccessRange(s, va, @sizeOf(T));
+    if (@sizeOf(T) < 16) try checkAlignment(s, mva, @sizeOf(T), false);
     return s.m.load(T, mva);
 }
 
 pub inline fn writeMem(s: St, comptime T: type, va: u64, v: T) Error!void {
-    const mva = maskVa(s.r, va);
+    try checkSegmentAccess(s, va, @sizeOf(T), true);
+    const mva = try checkAccessRange(s, va, @sizeOf(T));
+    if (@sizeOf(T) < 16) try checkAlignment(s, mva, @sizeOf(T), true);
     return s.m.store(T, mva, v);
 }
 
+// AVX masked accesses, gathers and F16C explicitly suppress #AC while still
+// applying segment and paging protection to each accessed element.
+pub inline fn readMemNoAlign(s: St, comptime T: type, va: u64) Error!T {
+    try checkSegmentAccess(s, va, @sizeOf(T), false);
+    return s.m.load(T, try checkAccessRange(s, va, @sizeOf(T)));
+}
+
+pub inline fn writeMemNoAlign(s: St, comptime T: type, va: u64, value: T) Error!void {
+    try checkSegmentAccess(s, va, @sizeOf(T), true);
+    return s.m.store(T, try checkAccessRange(s, va, @sizeOf(T)), value);
+}
+
 pub inline fn readMem128(s: St, va: u64) Error![2]u64 {
-    const mva = maskVa(s.r, va);
+    try checkSegmentAccess(s, va, 16, false);
+    const mva = try checkAccessRange(s, va, 16);
     const lo = try s.m.load(u64, mva);
     const hi = try s.m.load(u64, maskVa(s.r, mva +% 8));
     return .{ lo, hi };
 }
 
 pub inline fn writeMem128(s: St, va: u64, v: [2]u64) Error!void {
-    const mva = maskVa(s.r, va);
+    try checkSegmentAccess(s, va, 16, true);
+    const mva = try checkAccessRange(s, va, 16);
     const mva2 = maskVa(s.r, mva +% 8);
     try s.m.probe(mva, .write);
     try s.m.probe(mva2, .write);
@@ -332,7 +406,8 @@ pub inline fn writeMem128(s: St, va: u64, v: [2]u64) Error!void {
 }
 
 pub inline fn readMem256(s: St, va: u64) Error![4]u64 {
-    const mva = maskVa(s.r, va);
+    try checkSegmentAccess(s, va, 32, false);
+    const mva = try checkAccessRange(s, va, 32);
     const w0 = try s.m.load(u64, mva);
     const w1 = try s.m.load(u64, maskVa(s.r, mva +% 8));
     const w2 = try s.m.load(u64, maskVa(s.r, mva +% 16));
@@ -341,7 +416,8 @@ pub inline fn readMem256(s: St, va: u64) Error![4]u64 {
 }
 
 pub inline fn writeMem256(s: St, va: u64, v: [4]u64) Error!void {
-    const mva = maskVa(s.r, va);
+    try checkSegmentAccess(s, va, 32, true);
+    const mva = try checkAccessRange(s, va, 32);
     try s.m.probe(mva, .write);
     try s.m.probe(maskVa(s.r, mva +% 8), .write);
     try s.m.probe(maskVa(s.r, mva +% 16), .write);
@@ -366,6 +442,21 @@ pub fn fpe(s: St, code: u64) Exit {
     return .trap;
 }
 
+pub fn retiredTrap(h: *const Hart) bool {
+    return h.trap == .syscall or h.trap == .entropy or h.trap == .breakpoint or
+        (h.trap == .gpf and (h.trap_val >> 63) != 0);
+}
+
+pub fn exception(s: St, vector: u8, code: u32, next_rip: ?u64) Exit {
+    s.h.trap = .gpf;
+    s.h.trap_val = (@as(u64, vector) << 32) | code;
+    if (next_rip) |pc| {
+        s.h.trap_val |= @as(u64, 1) << 63;
+        s.r.rip = pc;
+    }
+    return .trap;
+}
+
 pub fn gpf(s: St) Exit {
     @branchHint(.cold);
     s.h.trap = .gpf;
@@ -373,10 +464,11 @@ pub fn gpf(s: St) Exit {
     return .trap;
 }
 
-pub fn bp(s: St) Exit {
+pub fn bp(s: St, next_rip: u64, opcode: u8) Exit {
     @branchHint(.cold);
     s.h.trap = .breakpoint;
-    s.h.trap_val = 0xcc;
+    s.h.trap_val = opcode;
+    s.r.rip = next_rip;
     return .trap;
 }
 
@@ -393,13 +485,18 @@ pub fn syscall(s: St, entry_kind: u64) Exit {
     return .trap;
 }
 
-pub fn nextRng(s: St) u64 {
-    const p = s.priv();
-    const s0 = p.rng_s0;
-    var s1 = p.rng_s1;
-    const res = std.math.rotl(u64, s0 +% s1, 17) +% s0;
-    s1 ^= s0;
-    p.rng_s0 = std.math.rotl(u64, s0, 49) ^ s1 ^ (s1 << 21);
-    p.rng_s1 = std.math.rotl(u64, s1, 28);
-    return res;
+pub fn entropy(s: St, next_rip: u64, dst: u4, size: u8) Exit {
+    s.h.trap = .entropy;
+    s.h.trap_val = @as(u64, dst) | (@as(u64, size) << 8);
+    s.r.rip = next_rip;
+    return .trap;
+}
+
+pub fn completeEntropy(s: St, value: u64, success: bool) void {
+    if (s.h.trap != .entropy) return;
+    const dst: u4 = @truncate(s.h.trap_val);
+    const size: u8 = @truncate(s.h.trap_val >> 8);
+    setGpr(s.r, dst, size, true, if (success) value else 0);
+    s.r.rflags = (s.r.rflags & ~(OF | SF | ZF | AF | PF | CF)) | (if (success) CF else @as(u64, 0));
+    s.h.trap = .budget;
 }
