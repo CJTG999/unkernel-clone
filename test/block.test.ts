@@ -346,6 +346,11 @@ test("kwsparse round trip (zero blocks dropped, gzip, validation)", async () => 
 	bad[0] = 0;
 	assert.throws(() => decodeKwsparse(bad), /magic/);
 	assert.throws(() => decodeKwsparse(raw.subarray(0, raw.length - 1)), /expected/);
+	const oversized = raw.slice();
+	new DataView(oversized.buffer).setBigUint64(8, (1n << 53n) + 1n, true);
+	assert.throws(() => decodeKwsparse(oversized), /image size/);
+	assert.throws(() => encodeKwsparse({ size: -1, blocks: [] }), /image size/);
+	assert.throws(() => encodeKwsparse({ size: B, blockSize: 2 ** 32 + B, blocks: [] }), /block size/);
 	assert.throws(() => encodeKwsparse({ size: 2 * B, blocks: [[5, rnd(1)]] }), /bad block index/);
 	const base = SparseBase.fromKwsparse(img);
 	assert.deepEqual(base.read(7 * B, B), rnd(7));
