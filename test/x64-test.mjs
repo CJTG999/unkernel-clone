@@ -17,12 +17,12 @@ function runHost(elf, args) {
 }
 
 function runNative(prefix, elf, args) {
-  const p = spawnSync(join(prefix, "bin", "kwemu-harness"), ["--stats", elf, ...args], { encoding: "utf8", timeout: 120000, maxBuffer: 64 << 20 });
+  const p = spawnSync(join(prefix, "bin", "kwemu-x64-harness"), ["--stats", elf, ...args], { encoding: "utf8", timeout: 120000, maxBuffer: 64 << 20 });
   return { status: p.status, out: p.stdout ?? "", err: p.stderr ?? "" };
 }
 
 function runLockstep(prefix, elf, args) {
-  const p = spawnSync(join(prefix, "bin", "kwemu-harness"), ["--stats", "--lockstep", "1", elf, ...args], { encoding: "utf8", timeout: 120000, maxBuffer: 64 << 20 });
+  const p = spawnSync(join(prefix, "bin", "kwemu-x64-harness"), ["--stats", "--lockstep", "1", elf, ...args], { encoding: "utf8", timeout: 120000, maxBuffer: 64 << 20 });
   return { status: p.status, out: p.stdout ?? "", err: p.stderr ?? "" };
 }
 
@@ -147,8 +147,8 @@ if (!isMainThread) {
     }
   }
 
-  const wasmBytes = await readFile(join(prefix, "bin", "kwemu-harness.wasm"));
-  const jitPath = join(prefix, "bin", "kwemu-harness-jit.wasm");
+  const wasmBytes = await readFile(join(prefix, "bin", "kwemu-x64-harness.wasm"));
+  const jitPath = join(prefix, "bin", "kwemu-x64-harness-jit.wasm");
   const jitBytes = await readFile(jitPath);
   const wasmModule = await WebAssembly.compile(wasmBytes);
   const jitModule = await WebAssembly.compile(jitBytes);

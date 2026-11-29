@@ -11,6 +11,7 @@
 const std = @import("std");
 const core = @import("../cpu/core.zig");
 const kwemu = @import("../emu/kwemu.zig");
+const x64_run = @import("../x64/run.zig");
 const c = @import("common.zig");
 const decode = @import("decode.zig");
 const branch = @import("branch.zig");
@@ -112,6 +113,8 @@ pub fn cpuInit(cpu: *Cpu) void {
     kwemu.cpuInit(cpu);
     cpu.priv.a64.isa = c.implemented;
     tier.epochInit(cpu);
+    // The same struct kw_cpu runs x86 tasks too (src/x64).
+    x64_run.stateInit(cpu);
 }
 
 pub fn setIsa(cpu: *Cpu, isa: u64) u64 {
@@ -196,4 +199,5 @@ fn kw_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
 fn kw_host_reset(cpu: *Cpu) callconv(.c) void {
     kwemu.hostReset(cpu);
     tier.epochInit(cpu);
+    x64_run.hostResetState(cpu);
 }

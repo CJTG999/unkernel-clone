@@ -57,9 +57,17 @@ test "x64 decode: 32-bit LDS vs VEX C5" {
 
 test "x64 blockSet: bit 63 isolates 32-bit and 64-bit keys" {
     const pc: u64 = 0x401000;
-    const s64 = kwemu.blockSet(pc);
-    const s32 = kwemu.blockSet(pc | (@as(u64, 1) << 63));
+    const s64 = kwemu.blockSetFor(true, pc);
+    const s32 = kwemu.blockSetFor(true, pc | (@as(u64, 1) << 63));
     try std.testing.expect(s64 != s32);
+}
+
+test "x64 blockSet: an x86 block never shares a set with the A64 block of its pc" {
+    var pc: u64 = 0x400000;
+    while (pc < 0x480000) : (pc += 4) {
+        try std.testing.expect(kwemu.blockSetFor(true, pc) != kwemu.blockSetFor(false, pc));
+        try std.testing.expect(kwemu.blockSetFor(true, pc | (@as(u64, 1) << 63)) != kwemu.blockSetFor(false, pc | (@as(u64, 1) << 63)));
+    }
 }
 
 test "x64 x87: extF80 basic arithmetic and rounding" {

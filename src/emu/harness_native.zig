@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const kw = @import("kw_h");
-const harness = if (@import("kwemu_options").is_x64) @import("harness_x64.zig") else @import("harness.zig");
+const harness = if (@import("harness_options").x64) @import("harness_x64.zig") else @import("harness.zig");
 
 var io: std.Io = undefined;
 
@@ -30,7 +30,7 @@ fn entropy(bytes: []u8) bool {
 
 fn makeHost(write: *const fn (i32, []const u8) void) harness.Host {
     var host: harness.Host = .{ .write = write, .now_ns = nowNs };
-    if (comptime @import("kwemu_options").is_x64) host.entropy = entropy;
+    if (comptime @import("harness_options").x64) host.entropy = entropy;
     return host;
 }
 

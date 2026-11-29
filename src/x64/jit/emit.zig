@@ -21,6 +21,8 @@ pub const C = jc.Jit(@This());
 pub const Emit = C.Emit;
 
 pub const page_step: u64 = 1;
+/// The block cache's x86 sets (kwemu.blockSetFor).
+pub const x86_blocks = true;
 
 pub const Use = struct {
     read: u16 = 0,

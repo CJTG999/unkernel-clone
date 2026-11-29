@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const kw = @import("kw_h");
-const harness = if (@import("kwemu_options").is_x64) @import("harness_x64.zig") else @import("harness.zig");
+const harness = if (@import("harness_options").x64) @import("harness_x64.zig") else @import("harness.zig");
 
 extern "env" fn host_write(fd: i32, ptr: [*]const u8, len: usize) void;
 extern "env" fn host_now_ns() f64;
@@ -37,7 +37,7 @@ fn entropy(bytes: []u8) bool {
 
 fn makeHost() harness.Host {
     var host: harness.Host = .{ .write = hostWrite, .now_ns = nowNs };
-    if (comptime @import("kwemu_options").is_x64) host.entropy = entropy;
+    if (comptime @import("harness_options").x64) host.entropy = entropy;
     return host;
 }
 

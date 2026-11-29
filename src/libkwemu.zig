@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 //! Root of the kwemu library build (static archive + relocatable object).
-//! The contract is include/kw_emu.h (A64); the C ABI is exported from
-//! a64/run.zig, on top of the MMU in emu/kwemu.zig.
-
-const is_x64 = @import("kwemu_options").is_x64;
-const isa = if (is_x64) @import("x64/run.zig") else @import("a64/run.zig");
+//! The contract is include/kw_emu.h: the A64 C ABI is exported from
+//! a64/run.zig and the x86 one (kw_x64_*) from x64/run.zig, both on top of
+//! the MMU and block cache in emu/kwemu.zig.
 
 comptime {
-    isa.exportAbi();
+    @import("a64/run.zig").exportAbi();
+    @import("x64/run.zig").exportAbi();
 }
 
 /// Safety checks are compiled out in release builds; anything that still

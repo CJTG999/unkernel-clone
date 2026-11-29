@@ -1657,7 +1657,7 @@ pub fn Jit(comptime I: type) type {
         /// the current fill of its page (on b's page: also on b's host page), not
         /// compiled, compilable, no self-loop.
         fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
-            const set = kwemu.blockSet(t);
+            const set = kwemu.blockSetFor(@hasDecl(I, "x86_blocks") and I.x86_blocks, t);
             for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if ((t ^ b.pc) >> 12 == 0) {

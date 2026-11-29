@@ -23,8 +23,7 @@ const builtin = @import("builtin");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h");
 
-pub const is_x64 = @import("kwemu_options").is_x64;
-pub const abi_version: u32 = if (is_x64) 6 else 4;
+pub const abi_version: u32 = 5;
 pub const cpu_size: usize = 9 << 20;
 
 pub const Event = extern struct {
@@ -136,20 +135,14 @@ const nmarks = 4096;
 const no_tgen = std.math.maxInt(u64);
 const mark_wild = std.math.maxInt(u64);
 
-const a64_state = if (!is_x64) @import("../a64/state.zig") else struct {
-    pub const Priv = extern struct {};
-};
-const x64_state = if (is_x64) @import("../x64/state.zig") else struct {
-    pub const Priv = extern struct {};
-};
-const a64_tier = if (!is_x64) @import("../a64/tier.zig") else struct {
-    pub fn axLost(_: *Cpu, _: *Block, _: bool) void {}
-    pub fn axReset(_: *Cpu) void {}
-    pub fn axTenReset(_: *Cpu) void {}
-    pub fn axTenEvict(_: *Cpu, _: *Block) void {}
-    pub fn axDecode(_: *Cpu, _: *Block, _: u64, _: u64) void {}
-};
-const x64_multi_cpu = is_x64 and (core.smp or builtin.is_test);
+const a64_state = @import("../a64/state.zig");
+const x64_state = @import("../x64/state.zig");
+const a64_tier = @import("../a64/tier.zig");
+/// x86 has no instruction that announces new code (A64: IC IVAU), so with
+/// several CPUs the pages holding x86 code are tracked in shared memory and
+/// a store into one of them moves an epoch every CPU checks (src/x64/tier.zig).
+/// Only x86 decodes mark pages there.
+const x64_multi_cpu = core.smp or builtin.is_test;
 var x64_code_pages: if (x64_multi_cpu) [4096]u64 else [0]u64 = @splat(0);
 pub var x64_code_epoch: if (x64_multi_cpu) extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } else extern struct {} = .{};
 pub var x64_mark_epoch: if (x64_multi_cpu) extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } else extern struct {} = .{};
@@ -305,7 +298,33 @@ inline fn chunkMask(off: u64, len: u64) u64 {
 /// code each pc shared its set with pc ^ 0x8000, and a third hot block in
 /// such a set made the three evict each other until the op arena reset).
 pub inline fn blockSet(pc: u64) usize {
-    return @intCast((((pc >> 1) ^ (pc >> 15) ^ (if (is_x64) pc >> 63 else 0)) & (nsets - 1)) * 2);
+    return blockSetFor(false, pc);
+}
+
+/// The set of an A64 block (`x86` false) or an x86 one. Bit 63 keeps i386
+/// keys (pc | 1 << 63) apart from x86-64 ones. The two ISAs' blocks of the
+/// same pc are always in different sets (the top set bit is flipped), so a
+/// block whose pc matches in the set an ISA looks in was decoded by that
+/// ISA, and switching between an arm64 and an x86 task (a kw_set_pgd, so a
+/// revalidation) needs no flush.
+pub inline fn blockSetFor(comptime x86: bool, pc: u64) usize {
+    const s: usize = @intCast((((pc >> 1) ^ (pc >> 15) ^ (pc >> 63)) & (nsets - 1)) * 2);
+    return if (x86) s ^ nsets else s;
+}
+
+/// Whether block number `i` holds an A64 block (else an x86 one, or none).
+inline fn isA64Block(b: *const Block, i: usize) bool {
+    return blockSetFor(false, b.pc) == i & ~@as(usize, 1);
+}
+
+/// Whether the block hooks `D` (lookupIn) are an x86 front end's.
+inline fn isX86(comptime D: type) bool {
+    return @hasDecl(D, "x86") and D.x86;
+}
+
+/// An i386 block key (pc | 1 << 63) as its virtual address.
+inline fn keyVa(pc: u64) u64 {
+    return if ((pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
 }
 
 pub const Cpu = extern struct {
@@ -486,6 +505,8 @@ pub const Cpu = extern struct {
             .read => self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = vpn, .add = add },
             .write => {
                 const shared_marked = if (x64_multi_cpu) blk: {
+                    // Nothing marked yet (no x86 code ran): A64 pays one load.
+                    if (@atomicLoad(u64, &x64_mark_epoch.v, .monotonic) == 0) break :blk false;
                     const pn = host >> page_shift;
                     const idx: usize = @intCast((pn >> 6) & 4095);
                     const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
@@ -528,8 +549,7 @@ pub const Cpu = extern struct {
 
     /// Generation of the exec-TLB entry of pc's page (0 if it has none).
     pub fn execGenOf(self: *Cpu, pc: u64) u64 {
-        const va = if (is_x64 and (pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
-        return self.execGen(va);
+        return self.execGen(keyVa(pc));
     }
 
     /// Host address of `va` for a write of `len` bytes that stays in the
@@ -557,9 +577,10 @@ pub const Cpu = extern struct {
         return m.mask != 0 and (m.key == page | 1 or m.key == mark_wild);
     }
 
-    /// Record that `mask` chunks of `page` hold decoded code.
-    fn markCode(self: *Cpu, page: u64, mask: u64) void {
-        if (x64_multi_cpu) {
+    /// Record that `mask` chunks of `page` hold decoded code (x86: and in
+    /// the shared page set, with several CPUs).
+    fn markCode(self: *Cpu, comptime x86: bool, page: u64, mask: u64) void {
+        if (x86 and x64_multi_cpu) {
             const pn = page >> page_shift;
             const idx: usize = @intCast((pn >> 6) & 4095);
             const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
@@ -642,6 +663,7 @@ pub const Cpu = extern struct {
         const page = host & ~page_mask;
         const m = self.markSlot(page);
         var hit = false;
+        var shared = false;
         const local_marked = (m.key == page | 1 or m.key == mark_wild) and m.mask != 0;
         if (local_marked) {
             const bits = chunkMask(host & page_mask, len);
@@ -661,18 +683,20 @@ pub const Cpu = extern struct {
             if ((@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0) {
                 _ = @atomicRmw(u64, &x64_code_epoch.v, .Add, 1, .seq_cst);
                 hit = true;
+                shared = true;
             }
         }
         if (hit) self.priv.smc = 1;
-        if (!local_marked and !x64_multi_cpu) return false;
-        return (local_marked and m.mask != 0) or x64_multi_cpu;
+        // A page in the shared x86 set stays flagged: other CPUs' decodes
+        // of it are not in this CPU's marks.
+        return (local_marked and m.mask != 0) or shared;
     }
 
     /// Drop every decoded block and all compiled code (kw_cpu_init,
     /// kw_set_isa, kw_host_reset, tests).
     pub fn resetCache(self: *Cpu) void {
         count(self, "resets", 1);
-        if (!is_x64 and stats_on) for (&self.priv.blocks) |*b| a64_tier.axLost(self, b, true);
+        if (stats_on) for (&self.priv.blocks, 0..) |*b, i| if (isA64Block(b, i)) a64_tier.axLost(self, b, true);
         if (jc.enabled) jc.releaseAll(self);
         // Volatile stores: no memset import in the wasm object.
         const bs: [*]volatile Block = &self.priv.blocks;
@@ -701,7 +725,7 @@ pub const Cpu = extern struct {
     /// counting where it was instead of starting over.
     noinline fn resetNursery(self: *Cpu) void {
         count(self, "resets", 1);
-        if (!is_x64 and stats_on) a64_tier.axReset(self);
+        if (stats_on) a64_tier.axReset(self);
         // Code marks are rebuilt from the blocks whose ops stay: only
         // tenured blocks can still be valid.
         self.clearMarks();
@@ -728,7 +752,7 @@ pub const Cpu = extern struct {
     /// `resetNursery`); the numbering starts again. Their code marks stay
     /// until the next nursery reset (marks may cover more than decoded code).
     pub fn resetTenured(self: *Cpu) void {
-        if (!is_x64 and stats_on) a64_tier.axTenReset(self);
+        if (stats_on) a64_tier.axTenReset(self);
         if (jc.enabled) jc.releaseAll(self);
         const bs: [*]volatile Block = &self.priv.blocks;
         for (0..nblocks) |i| {
@@ -777,7 +801,7 @@ pub const Cpu = extern struct {
             if (r.block != no_block) {
                 const b = &self.priv.blocks[r.block];
                 if (b.op == self.priv.ten_tail + 1) {
-                    if (!is_x64 and stats_on) a64_tier.axTenEvict(self, b);
+                    if (stats_on and isA64Block(b, r.block)) a64_tier.axTenEvict(self, b);
                     if (jc.enabled) jc.evict(self, b);
                     b.op = op_gone;
                     b.tgen = no_tgen;
@@ -922,8 +946,8 @@ pub const Cpu = extern struct {
 
     /// The block at `pc`, decoded by `D` if no trusted copy is cached.
     pub inline fn lookupIn(self: *Cpu, comptime D: type, pc: u64) D.LookupError!*Block {
-        const set = blockSet(pc);
-        const va = if (is_x64 and (pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
+        const set = blockSetFor(isX86(D), pc);
+        const va = if (isX86(D)) keyVa(pc) else pc;
         const x = self.priv.tlb_x[2 * @as(usize, @intCast((va >> page_shift) & (tlb_n - 1))) ..][0..2];
         const g0 = x[0].gen;
         const g1 = x[1].gen;
@@ -937,13 +961,13 @@ pub const Cpu = extern struct {
     noinline fn lookupSlow(self: *Cpu, comptime D: type, set: usize, pc: u64) D.LookupError!*Block {
         count(self, "lookups_slow", 1);
         try D.check(pc);
-        const va = if (is_x64 and (pc >> 32) == 0x8000_0000) pc & 0xffff_ffff else pc;
+        const va = if (isX86(D)) keyVa(pc) else pc;
         const host = try self.execHost(va);
         const gen = self.execGen(va);
         for (self.priv.blocks[set..][0..2]) |*b| {
             if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
                 b.tgen = gen;
-                self.markCode(host & ~page_mask, b.mask);
+                self.markCode(isX86(D), host & ~page_mask, b.mask);
                 count(self, "revalidated", 1);
                 return b;
             }
@@ -962,14 +986,14 @@ pub const Cpu = extern struct {
         // ops, or with new contents): it goes on counting towards the
         // compile threshold.
         const heat: u32 = if (jc.enabled and b.pc == pc and b.host == host and b.jx.st < jc.compiled) b.jx.st else jc.never;
-        if (!is_x64 and stats_on) a64_tier.axDecode(self, b, pc, host);
-        if (!is_x64 and stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
+        if (!isX86(D) and stats_on) a64_tier.axDecode(self, b, pc, host);
+        if (!isX86(D) and stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
         if (jc.enabled) jc.drop(self, b); // its code belongs to the old contents
         D.decode(self, b, pc, host);
         b.tgen = gen;
         b.jx = if (jc.enabled) jc.newBlock(self) else .{};
         if (jc.enabled and heat != jc.never) b.jx.st = heat;
-        self.markCode(host & ~page_mask, b.mask);
+        self.markCode(isX86(D), host & ~page_mask, b.mask);
         return b;
     }
 

@@ -18,6 +18,8 @@ const page_mask: u64 = 0xfff;
 const key_compat_bit: u64 = 1 << 63;
 
 pub const Blocks = struct {
+    /// x86 blocks have their own sets in the block cache (kwemu.blockSetFor).
+    pub const x86 = true;
     pub const max_slots = max_block + 1 + 60;
     pub const LookupError = core.Error;
 

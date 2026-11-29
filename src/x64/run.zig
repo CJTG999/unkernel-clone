@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Jeremy Su
+//! The x86 C ABI of include/kw_emu.h (kw_x64_*) on the shared core.
+
 const std = @import("std");
 const core = @import("../cpu/core.zig");
 const kwemu = @import("../emu/kwemu.zig");
@@ -12,7 +16,7 @@ const Cpu = kwemu.Cpu;
 const poll_every: u32 = 64;
 
 comptime {
-    const H = kw_h.struct_kw_regs;
+    const H = kw_h.struct_kw_x64_regs;
     std.debug.assert(@sizeOf(Regs) == @sizeOf(H));
     std.debug.assert(@sizeOf(Regs) == 992);
     std.debug.assert(@alignOf(Regs) == 32 and @alignOf(H) == 32);
@@ -91,7 +95,18 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
 
 pub fn cpuInit(cpu: *Cpu) void {
     kwemu.cpuInit(cpu);
+    stateInit(cpu);
+}
+
+/// The x86 part of kw_cpu_init (src/a64/run.zig calls it): every
+/// implemented feature enabled.
+pub fn stateInit(cpu: *Cpu) void {
     cpu.priv.x64 = .{ .isa = c.implemented };
+    tier.epochInit(cpu);
+}
+
+/// The x86 part of kw_host_reset.
+pub fn hostResetState(cpu: *Cpu) void {
     tier.epochInit(cpu);
 }
 
@@ -101,87 +116,44 @@ pub fn setIsa(cpu: *Cpu, isa: u64) u64 {
     return cpu.priv.x64.isa;
 }
 
+/// The x86 functions of include/kw_emu.h (kw_x64_*); the rest of the ABI,
+/// kw_cpu_init included, is src/a64/run.zig's.
 pub fn exportAbi() void {
-    @export(&kw_cpu_init, .{ .name = "kw_cpu_init" });
-    @export(&kw_run, .{ .name = "kw_run" });
-    @export(&kw_set_pgd, .{ .name = "kw_set_pgd" });
-    @export(&kw_flush_tlb_all, .{ .name = "kw_flush_tlb_all" });
-    @export(&kw_flush_tlb_range, .{ .name = "kw_flush_tlb_range" });
-    @export(&kw_clear_reservation, .{ .name = "kw_clear_reservation" });
-    @export(&kw_abi_version, .{ .name = "kw_abi_version" });
-    @export(&kw_isa_supported, .{ .name = "kw_isa_supported" });
-    @export(&kw_set_isa, .{ .name = "kw_set_isa" });
-    @export(&kw_complete_entropy, .{ .name = "kw_complete_entropy" });
-    @export(&kw_host_reset, .{ .name = "kw_host_reset" });
-    @export(&kw_debug_run_ref, .{ .name = "kw_debug_run_ref" });
-    @export(&kw_debug_last_stop, .{ .name = "kw_debug_last_stop" });
-    if (kwemu.stats_on) @export(&kw_debug_stats, .{ .name = "kw_debug_stats" });
-    if (kwemu.stats_on and @import("../emu/jitcore.zig").enabled)
-        @export(&kwemu.kw_debug_cpu_of_jit_buf, .{ .name = "kw_debug_cpu_of_jit_buf" });
+    @export(&kw_x64_run, .{ .name = "kw_x64_run" });
+    @export(&kw_x64_isa_supported, .{ .name = "kw_x64_isa_supported" });
+    @export(&kw_x64_set_isa, .{ .name = "kw_x64_set_isa" });
+    @export(&kw_x64_complete_entropy, .{ .name = "kw_x64_complete_entropy" });
+    @export(&kw_x64_load_segment, .{ .name = "kw_x64_load_segment" });
+    @export(&kw_x64_debug_run_ref, .{ .name = "kw_x64_debug_run_ref" });
+    @export(&kw_x64_debug_last_stop, .{ .name = "kw_x64_debug_last_stop" });
 }
 
-fn kw_debug_run_ref(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
+fn kw_x64_debug_run_ref(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
     return runRef(cpu, regs);
 }
 
-fn kw_debug_last_stop(cpu: *Cpu, block: *u64) callconv(.c) u32 {
+fn kw_x64_debug_last_stop(cpu: *Cpu, block: *u64) callconv(.c) u32 {
     block.* = cpu.priv.x64.stop_block;
     return cpu.priv.x64.stop_tier;
 }
 
-fn kw_debug_stats(cpu: *Cpu, out: *kwemu.Stats) callconv(.c) void {
-    const n = @sizeOf(kwemu.Stats) / 8;
-    const src: *volatile [n]u64 = @ptrCast(&cpu.priv.stats);
-    const dst: *volatile [n]u64 = @ptrCast(out);
-    for (0..n) |i| dst[i] = src[i];
-}
-
-fn kw_cpu_init(cpu: *Cpu) callconv(.c) void {
-    cpuInit(cpu);
-}
-
-fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
+fn kw_x64_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
     return run(cpu, regs);
 }
 
-fn kw_complete_entropy(cpu: *Cpu, regs: *Regs, value: u64, success: u32) callconv(.c) void {
+fn kw_x64_complete_entropy(cpu: *Cpu, regs: *Regs, value: u64, success: u32) callconv(.c) void {
     c.completeEntropy(.{ .r = regs, .h = &cpu.priv.hart, .m = cpu }, value, success != 0);
 }
 
-fn kw_set_pgd(cpu: *Cpu, pgd: u64) callconv(.c) void {
-    kwemu.setPgd(cpu, pgd);
-}
-
-fn kw_flush_tlb_all(cpu: *Cpu) callconv(.c) void {
-    cpu.flushAll();
-}
-
-fn kw_flush_tlb_range(cpu: *Cpu, start: u64, end: u64) callconv(.c) void {
-    cpu.flushRange(start, end);
-}
-
-fn kw_clear_reservation(cpu: *Cpu) callconv(.c) void {
-    kwemu.clearReservation(cpu);
-}
-
-fn kw_abi_version() callconv(.c) u32 {
-    return kwemu.abi_version;
-}
-
-fn kw_isa_supported() callconv(.c) u64 {
+fn kw_x64_isa_supported() callconv(.c) u64 {
     return c.implemented;
 }
 
-fn kw_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
+fn kw_x64_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
     return setIsa(cpu, isa);
 }
 
-fn kw_host_reset(cpu: *Cpu) callconv(.c) void {
-    kwemu.hostReset(cpu);
-    tier.epochInit(cpu);
-}
-
-export fn kw_load_segment(regs: *Regs, index: u32, selector: u32) u64 {
+fn kw_x64_load_segment(regs: *Regs, index: u32, selector: u32) callconv(.c) u64 {
     if (index >= 6) return @as(u64, 13) << 32;
     return @import("segment.zig").load(regs, @intCast(index), @truncate(selector));
 }

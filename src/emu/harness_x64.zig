@@ -15,7 +15,7 @@ pub const Options = struct {
     fake_time: bool = false,
 };
 
-extern fn kw_debug_run_ref(cpu: *kw.struct_kw_cpu, regs: *kw.struct_kw_regs) u32;
+extern fn kw_x64_debug_run_ref(cpu: *kw.struct_kw_cpu, regs: *kw.struct_kw_x64_regs) u32;
 const kw_options = @import("kwemu_options");
 extern fn kw_debug_stats(cpu: *kw.struct_kw_cpu, out: *[11 + 192 + 2 + 192 + 40 + 64 + 3 * 256]u64) void;
 
@@ -75,7 +75,7 @@ pub const Machine = struct {
     next_frame: u64 = 0,
     root: u64 = 0,
     cpu: *kw.struct_kw_cpu,
-    regs: kw.struct_kw_regs = std.mem.zeroes(kw.struct_kw_regs),
+    regs: kw.struct_kw_x64_regs = std.mem.zeroes(kw.struct_kw_x64_regs),
     brk_start: u64 = 0,
     brk: u64 = 0,
     mmap_top: u64 = mmap_base_64,
@@ -252,8 +252,8 @@ pub const Machine = struct {
             m.regs.ss = 0x2b;
             m.mmap_top = mmap_base_64;
             try m.loadElf64(image, argv, envp);
-            _ = kw.kw_load_segment(&m.regs, 1, 0x33);
-            _ = kw.kw_load_segment(&m.regs, 2, 0x2b);
+            _ = kw.kw_x64_load_segment(&m.regs, 1, 0x33);
+            _ = kw.kw_x64_load_segment(&m.regs, 2, 0x2b);
         } else if (ei_class == 1) {
             if (machine != 3) return error.NotI386;
             m.is_32 = true;
@@ -264,10 +264,10 @@ pub const Machine = struct {
             m.regs.es = 0x2b;
             m.mmap_top = mmap_base_32;
             try m.loadElf32(image, argv, envp);
-            _ = kw.kw_load_segment(&m.regs, 1, 0x23);
-            _ = kw.kw_load_segment(&m.regs, 2, 0x2b);
-            _ = kw.kw_load_segment(&m.regs, 0, 0x2b);
-            _ = kw.kw_load_segment(&m.regs, 3, 0x2b);
+            _ = kw.kw_x64_load_segment(&m.regs, 1, 0x23);
+            _ = kw.kw_x64_load_segment(&m.regs, 2, 0x2b);
+            _ = kw.kw_x64_load_segment(&m.regs, 0, 0x2b);
+            _ = kw.kw_x64_load_segment(&m.regs, 3, 0x2b);
         } else {
             return error.BadElf;
         }
@@ -491,7 +491,7 @@ pub const Machine = struct {
 
     fn step(m: *Machine, budget: u64) u32 {
         m.cpu.budget = budget;
-        return if (m.opt.ref) kw_debug_run_ref(m.cpu, &m.regs) else kw.kw_run(m.cpu, &m.regs);
+        return if (m.opt.ref) kw_x64_debug_run_ref(m.cpu, &m.regs) else kw.kw_x64_run(m.cpu, &m.regs);
     }
 
     fn service(m: *Machine, kind: u32) void {
@@ -511,7 +511,7 @@ pub const Machine = struct {
             kw.KW_EV_ENTROPY => {
                 var bytes: [8]u8 = @splat(0);
                 const success = if (m.host.entropy) |fill| fill(&bytes) else false;
-                kw.kw_complete_entropy(m.cpu, &m.regs, std.mem.readInt(u64, &bytes, .little), @intFromBool(success));
+                kw.kw_x64_complete_entropy(m.cpu, &m.regs, std.mem.readInt(u64, &bytes, .little), @intFromBool(success));
             },
             else => m.die(6, "unknown event {d}", .{kind}),
         }
@@ -737,10 +737,10 @@ pub const Machine = struct {
                 m.regs.tls_limit[idx - 12] = limit;
                 m.regs.tls_flags[idx - 12] = if (empty) 0 else (flags & 0x7f) | 0x8000_0000;
                 if ((m.regs.fs & 0xfffc) == (idx << 3)) {
-                    if (kw.kw_load_segment(&m.regs, 4, (idx << 3) | 3) != 0) _ = kw.kw_load_segment(&m.regs, 4, 0);
+                    if (kw.kw_x64_load_segment(&m.regs, 4, (idx << 3) | 3) != 0) _ = kw.kw_x64_load_segment(&m.regs, 4, 0);
                 }
                 if ((m.regs.gs & 0xfffc) == (idx << 3)) {
-                    if (kw.kw_load_segment(&m.regs, 5, (idx << 3) | 3) != 0) _ = kw.kw_load_segment(&m.regs, 5, 0);
+                    if (kw.kw_x64_load_segment(&m.regs, 5, (idx << 3) | 3) != 0) _ = kw.kw_x64_load_segment(&m.regs, 5, 0);
                 }
                 m.put32(a[0], idx);
                 break :blk 0;
@@ -881,8 +881,8 @@ pub fn lockstep(t: *Machine, r: *Machine, seed: u64) u8 {
             var bytes: [8]u8 = @splat(0);
             const success = if (t.host.entropy) |fill| fill(&bytes) else false;
             const value = std.mem.readInt(u64, &bytes, .little);
-            kw.kw_complete_entropy(t.cpu, &t.regs, value, @intFromBool(success));
-            kw.kw_complete_entropy(r.cpu, &r.regs, value, @intFromBool(success));
+            kw.kw_x64_complete_entropy(t.cpu, &t.regs, value, @intFromBool(success));
+            kw.kw_x64_complete_entropy(r.cpu, &r.regs, value, @intFromBool(success));
         } else {
             t.service(kt);
             r.service(kt);
