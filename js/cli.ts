@@ -6,6 +6,7 @@
 // failure), 2 restart, 124 --timeout, 253 panic, 254 wasm trap, 255 fatal.
 
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
 import { availableParallelism } from "node:os";
@@ -655,14 +656,17 @@ function saveSnapshot(file: string, stop: boolean): Promise<void> {
 }
 async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	const t = performance.now();
-	try {
-		const snap = await vm.snapshot({ stop });
+	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
 		const tSnap = performance.now() - t;
 		const bytes = encodeSnapshot(snap);
-		writeFileSync(file, bytes);
+		await writeFile(file, bytes, { flush: true, signal });
 		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes.length / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
 			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
+	};
+	try {
+		if (stop) await vm.snapshot({ commit: persist });
+		else await persist(await vm.snapshot());
 	} catch (e) {
 		process.stderr.write(`\n[host] snapshot failed: ${(e as Error).message}\n`);
 	}
@@ -803,6 +807,6 @@ if (timeout > 0) {
 	setTimeout(() => finish({ code: 124, reason: `timeout after ${timeout}s`, kind: "stopped" }), timeout * 1000);
 }
 vm.exited.then(async (res) => {
-	await snapshotWrite; // {suspend=FILE} stops the kernel before its file is written
+	await snapshotWrite;
 	finish(res);
 });
