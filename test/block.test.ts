@@ -17,7 +17,7 @@ import { CowDisk, HttpBase, SparseBase, ZeroBase, type BlockDevice, type DiskBas
 import { snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
-import { FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
+import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 
 const B = 4096;
 
@@ -415,6 +415,32 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("sparse image import and file-backed reads finish short transfers", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-short-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "disk.img");
+	const data = fill(5);
+	const tpl = encodeKwsparse({ size: 2 * B, blocks: [[1, data]] });
+	const write = fs.writeSync;
+	t.mock.method(fs, "writeSync", (fd: number, buf: Uint8Array, at: number, len: number, pos: number) =>
+		write(fd, buf, at, Math.min(509, len), pos));
+	await createImageFromKwsparse(file, tpl);
+	assert.deepEqual(fs.readFileSync(file).subarray(B), Buffer.from(data));
+	const read = fs.readSync;
+	t.mock.method(fs, "readSync", (fd: number, buf: Uint8Array, at: number, len: number, pos: number) =>
+		read(fd, buf, at, Math.min(509, len), pos));
+	const base = new FileBase(file);
+	try {
+		assert.deepEqual(base.read(B, B), data);
+	} finally {
+		base.close();
+	}
+	t.mock.method(fs, "writeSync", () => 0);
+	const stalled = path.join(dir, "stalled.img");
+	await assert.rejects(createImageFromKwsparse(stalled, tpl), /no progress/);
+	assert.equal(fs.existsSync(stalled), false);
 });
 
 // ---------------------------------------------------------------------------
