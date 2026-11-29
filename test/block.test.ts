@@ -266,6 +266,22 @@ test("flushes are chained: an empty flush waits for the save in flight", async (
 	assert.ok(f1done && f2done);
 });
 
+test("discard survives replacement of a block during its first save", async () => {
+	const { d, store } = await openDisk();
+	await wr(d, 0, fill(1));
+	store.holdSaves = true;
+	const seal = d.snapshotSeal(); // takes the block synchronously
+	await wr(d, 0, fill(2));
+	await d.discard(0, B);
+	store.holdSaves = false;
+	store.releaseSave();
+	await seal.done;
+	assert.equal((await rd(d, 0, B))[0], 0);
+	await d.flush();
+	const reopened = await new CowDisk(d.base, { store }).open();
+	assert.deepEqual(await rd(reopened, 0, B), fill(0));
+});
+
 test("a block written during its save keeps the newer data (frozen buffers)", async () => {
 	const { d, store } = await openDisk();
 	await wr(d, 0, fill(1));
