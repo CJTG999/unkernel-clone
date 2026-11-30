@@ -27,11 +27,13 @@
 // The guest Vulkan renderer's translator (kwvk-naga.wasm, only with the
 // page's Vulkan option, on the guest's first Vulkan instance) the same way:
 // /_vk/kwvk-naga.wasm in dev (serveGl()), /assets/kwvk-naga-<sha256
-// prefix>.wasm in a build.
+// prefix>.wasm in a build. The TPM engine (kwtpm.wasm, only with the page's
+// TPM option, once the guest's driver probes) likewise: /_tpm/kwtpm.wasm in
+// dev, /assets/kwtpm-<sha256 prefix>.wasm in a build.
 //
 // A release is loaded from the release mirror instead (scripts/kernel.ts):
-// the kernels, the GL renderer, the Vulkan translator and the images are
-// the mirror's URLs, and nothing is emitted or copied.
+// the kernels, the GL renderer, the Vulkan translator, the TPM engine and
+// the images are the mirror's URLs, and nothing is emitted or copied.
 //
 // The images: the dev server answers /distros/<name>.erofs itself
 // (serveDistros(), revalidated: a local image is rebuilt in place); a build
@@ -64,7 +66,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 import { nitro } from "nitro/vite";
-import { GL_FILES, VK_FILE, baseSplit, pageSource, rescanImages, servedName, splitBase, type PageImage } from "./scripts/kernel.ts";
+import { GL_FILES, TPM_FILE, VK_FILE, baseSplit, pageSource, rescanImages, servedName, splitBase, type PageImage } from "./scripts/kernel.ts";
 import { IMMUTABLE, distroReply } from "./server/range.ts";
 
 const require = createRequire(import.meta.url);
@@ -206,7 +208,7 @@ export default defineConfig({
 				// compresses inside): Nitro's dev handler would answer public/ files
 				// compressed and in full.
 				server.middlewares.use(serveDistros);
-				// /_gl/virgl.mjs and virgl.wasm as they are (Vite's transform would rewrite the module), and /_vk/kwvk-naga.wasm.
+				// /_gl/virgl.mjs and virgl.wasm as they are (Vite's transform would rewrite the module), /_vk/kwvk-naga.wasm and /_tpm/kwtpm.wasm.
 				server.middlewares.use(serveGl);
 				// A new base bundle (kernel/build.sh base): split it again. A rebuilt
 				// image (kernel/build.sh distro): the list is read again on the next
@@ -236,8 +238,8 @@ export default defineConfig({
 			// src/sdk.ts's kernelUrl and kernelSmpUrl (the base bundle's UP and SMP
 			// kernels: /@fs/ files in dev, hashed assets in a build; the SMP one
 			// null without an SMP patch), glUrl (virgl.mjs, or null without the
-			// GL renderer) and vkShaderUrl (kwvk-naga.wasm, or null without it),
-			// and src/config.ts's distros.
+			// GL renderer), vkShaderUrl (kwvk-naga.wasm) and tpmUrl (kwtpm.wasm),
+			// each null without it, and src/config.ts's distros.
 			resolveId(id) {
 				return id === "virtual:unkernel-kernel" ? "\0virtual:unkernel-kernel" : null;
 			},
@@ -279,6 +281,13 @@ export default defineConfig({
 					const ref = this.emitFile({ type: "asset", fileName: `assets/kwvk-naga-${s.vk.sha256.slice(0, 16)}.wasm`, source: await readFile(s.vk.wasm) });
 					vk = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url)`;
 				}
+				let tpm = "null";
+				if (!s.tpm && s.remote?.tpm) tpm = abs(s.remote.tpm);
+				else if (s.tpm && dev) tpm = `new URL("/_tpm/${TPM_FILE}", globalThis.location.href)`;
+				else if (s.tpm) {
+					const ref = this.emitFile({ type: "asset", fileName: `assets/kwtpm-${s.tpm.sha256.slice(0, 16)}.wasm`, source: await readFile(s.tpm.wasm) });
+					tpm = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url)`;
+				}
 				const images = dev ? await (devImages ??= rescanImages(s)) : s.distros;
 				const distros = images.map(({ name, url, size, imageId }) => ({ name, url, size, ...(imageId ? { imageId } : {}) }));
 				return [
@@ -286,6 +295,7 @@ export default defineConfig({
 					`export const kernelSmpUrl = ${smp};`,
 					`export const glUrl = ${gl};`,
 					`export const vkShaderUrl = ${vk};`,
+					`export const tpmUrl = ${tpm};`,
 					`export const distros = ${JSON.stringify(distros)};`,
 				].join("\n");
 			},
@@ -447,20 +457,22 @@ async function vercelImmutable(file: string): Promise<void> {
  * renderer files (scripts/kernel.ts), as they are on disk (gl/wasm/build.sh
  * rewrites them in place, so revalidated: no-cache), with the isolation
  * headers. 404 without a GL renderer. Likewise /_vk/kwvk-naga.wasm, the
- * Vulkan renderer's translator (vk/naga/build.sh).
+ * Vulkan renderer's translator (vk/naga/build.sh), and /_tpm/kwtpm.wasm, the
+ * TPM engine (tpm/build.sh).
  */
 function serveGl(req: IncomingMessage, res: ServerResponse, next: () => void): void {
 	const url = (req.url ?? "").split("?")[0]!;
-	const vk = url.startsWith("/_vk/");
-	if (!vk && !url.startsWith("/_gl/")) return next();
-	const name = url.slice("/_gl/".length);
+	const vk = url.startsWith("/_vk/"), tpm = url.startsWith("/_tpm/");
+	if (!vk && !tpm && !url.startsWith("/_gl/")) return next();
+	const name = url.slice(url.indexOf("/", 1) + 1);
 	void pageSource(true).then(async (s) => {
 		const file = vk ? (s.vk && name === VK_FILE ? s.vk.wasm : null)
+			: tpm ? (s.tpm && name === TPM_FILE ? s.tpm.wasm : null)
 			: !s.gl ? null : name === GL_FILES[0] ? s.gl.mjs : name === GL_FILES[1] ? s.gl.wasm : null;
 		const isolation = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "cross-origin-resource-policy": "same-origin" };
 		if (!file) {
 			res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...isolation });
-			return void res.end(`no ${name} on this dev server (${vk ? s.vkWhy : s.glWhy})\n`);
+			return void res.end(`no ${name} on this dev server (${vk ? s.vkWhy : tpm ? s.tpmWhy : s.glWhy})\n`);
 		}
 		const st = await stat(file);
 		const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;

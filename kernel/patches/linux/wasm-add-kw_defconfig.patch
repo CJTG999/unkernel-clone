@@ -33,9 +33,9 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 270 ++++++++++++++++++++++++++++++++
+ arch/wasm/configs/kw_defconfig  | 285 ++++++++++++++++++++++++++++++++
  arch/wasm/configs/kw_smp.config |   4 +
- 2 files changed, 274 insertions(+)
+ 2 files changed, 289 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -43,7 +43,7 @@ diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,285 @@
 +# unkernel: wasm64 kernel, emulated arm64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
@@ -206,6 +206,21 @@ new file mode 100644
 +# CONFIG_MEDIA_CAMERA_SUPPORT is not set
 +# CONFIG_MEDIA_PLATFORM_SUPPORT is not set
 +CONFIG_VIDEO_KWCAM=y
++# dm-crypt for LUKS volumes (cryptsetup, systemd-cryptenroll's TPM
++# unlock): device mapper without MD's RAID, AES-XTS (LUKS2's default)
++CONFIG_MD=y
++# CONFIG_BLK_DEV_MD is not set
++CONFIG_BLK_DEV_DM=y
++CONFIG_DM_CRYPT=y
++CONFIG_CRYPTO_AES=y
++CONFIG_CRYPTO_XTS=y
++# kwtpm: a TPM 2.0 whose engine runs on the host (/dev/tpm0, /dev/tpmrm0),
++# when it offers one; no bus encryption (the bus is the host's), no event
++# log (SECURITYFS) and no hwrng (HW_RANDOM is off)
++CONFIG_TCG_TPM=y
++# CONFIG_SECURITYFS is not set
++# CONFIG_TCG_TPM2_HMAC is not set
++CONFIG_TCG_KWTPM=y
 +# kwusb: the host's USB devices (WebUSB in a browser) on a virtual host
 +# controller, for usbfs programs (libusb: adb, fastboot, dfu-util,
 +# openocd, rtl-sdr) and USB serial adapters (/dev/ttyUSB*: FTDI, CP210x,

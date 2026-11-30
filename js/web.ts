@@ -39,6 +39,8 @@ export { webCpuBlocker } from "./web/cpu.ts";
 export { serveWasiPrograms } from "./web/wasi.ts";
 export { WebSerialBackend, serialPortLabel, webSerial, webSerialBackend, webSerialBlocker } from "./web/serial.ts";
 export type { WebSerial, WebSerialBackendOptions, WebSerialPort } from "./web/serial.ts";
+export { deleteIdbTpmStore, idbTpmStore, passkeySealer } from "./web/tpm.ts";
+export type { PasskeySealer, PasskeySealerOptions } from "./web/tpm.ts";
 export { WEB_BLUETOOTH_BLOCKLIST, WEB_BLUETOOTH_SERVICES, WebBluetoothCentral, gattErrorFromDom, webBluetooth, webBluetoothAvailable, webBluetoothBlocker } from "./web/bluetooth.ts";
 export type { WebBluetooth, WebBluetoothCentralOptions, WebBluetoothDevice } from "./web/bluetooth.ts";
 export { WebUsbBackend, openWebUsbByKey, usbDeviceLabel, webUsb, webUsbBackend, webUsbBlocker, webUsbKey } from "./web/usb.ts";
@@ -66,13 +68,19 @@ export const bundledGlUrl: URL = new URL("./virgl.mjs", import.meta.url);
  */
 export const bundledVkShaderUrl: URL = new URL("./kwvk-naga.wasm", import.meta.url);
 
+/**
+ * The TPM engine (createKernel({ tpm })): libtpms compiled to wasm, next to
+ * this module. Fetched only when the guest's driver probes.
+ */
+export const bundledTpmUrl: URL = new URL("./kwtpm.wasm", import.meta.url);
+
 const platform = webPlatform(bundledKernelUrl, bundledGlUrl, {
 	shaderWasm: bundledVkShaderUrl,
 	load: async () => {
 		const [host, shader] = await Promise.all([import("./core/vk-host.ts"), import("./core/vk-shader.ts")]);
 		return { VkRenderer: host.VkRenderer, loadVkShader: shader.loadVkShader as (wasm: never) => Promise<unknown> };
 	},
-});
+}, bundledTpmUrl);
 
 /**
  * Load, compile and boot a kernel (default: the bundled one, which boots

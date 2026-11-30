@@ -149,6 +149,9 @@ echo "== kernel/build.sh all"
 echo
 echo "== vk/build.sh naga (guest Vulkan's SPIR-V translator; optional)"
 "$root/vk/build.sh" naga || echo "(skipped: no guest Vulkan in the SDK)"
+echo
+echo "== tpm/build.sh (the TPM engine; optional)"
+"$root/tpm/build.sh" || echo "(skipped: no TPM engine in the SDK)"
 
 echo
 echo "Done in $(( (SECONDS - start) / 60 )) min $(( (SECONDS - start) % 60 )) s. Try:"

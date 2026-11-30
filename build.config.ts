@@ -24,6 +24,9 @@
 //                                 with new URL("./kwvk-naga.wasm", import.meta.url); optional
 //                                 (a warning without it, and createKernel({ vk }) fails at the
 //                                 guest's first Vulkan instance)
+//   vendor/build/tpm/kwtpm.wasm -> dist/kwtpm.wasm
+//                                 the TPM 2.0 engine (tpm/build.sh; UNKERNEL_TPM_WASM=file
+//                                 takes another); optional (a warning without it)
 //   js/node/worker-entry.ts       the kernel worker (createKernel({ worker: true })) on
 //   js/web/web-worker-entry.ts    Node and in browsers, each bundled into one minified ES
 //                                 module and inlined as a string where js/node/worker.ts
@@ -42,6 +45,10 @@
 //   js/web/web-wasi-entry.ts      Node and in browsers, inlined where js/node/wasi.ts and
 //                                 js/web/wasi.ts start it, in the Node entries and the web
 //                                 entry (WORKERS)
+//   js/node/tpm-entry.ts          the TPM engine's worker (createKernel({ tpm })), on Node
+//   js/web/web-tpm-entry.ts       and in browsers, inlined where js/node/tpm.ts and
+//                                 js/web/tpm.ts start it, in the Node entries and the web
+//                                 entry (WORKERS)
 
 import { realpathSync } from "node:fs";
 import { copyFile, readFile, readdir, stat } from "node:fs/promises";
@@ -54,6 +61,7 @@ const WASM = process.env.UNKERNEL_BUNDLE || "vendor/build/bundle/unkernel.wasm";
 const GL_DIR = process.env.UNKERNEL_GL || "vendor/build/gl-wasm";
 const GL_FILES = ["virgl.mjs", "virgl.wasm"];
 const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
+const TPM_WASM = process.env.UNKERNEL_TPM_WASM || "vendor/build/tpm/kwtpm.wasm";
 
 /**
  * Worker entries and the module that starts each one with
@@ -79,6 +87,8 @@ const WORKERS: WorkerSpec[] = [
 	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
 	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"] },
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
+	{ name: "tpm", starter: "js/node/tpm.ts", entry: "js/node/tpm-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "webtpm", starter: "js/web/tpm.ts", entry: "js/web/web-tpm-entry.ts", platform: "browser", wrap: (s: string) => `inlineTpmUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
 ];
@@ -218,6 +228,8 @@ export default defineBuildConfig({
 			for (const f of GL_FILES) await copyFile(path.resolve(ctx.pkgDir, GL_DIR, f), path.join(dist, f));
 			if ((await stat(path.resolve(ctx.pkgDir, VK_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, VK_WASM), path.join(dist, "kwvk-naga.wasm"));
 			else console.warn(`unkernel: ${VK_WASM} is missing (vk/naga): dist/ has no Vulkan translator, createKernel({ vk }) fails at the guest's first Vulkan instance`);
+			if ((await stat(path.resolve(ctx.pkgDir, TPM_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, TPM_WASM), path.join(dist, "kwtpm.wasm"));
+			else console.warn(`unkernel: ${TPM_WASM} is missing (tpm/build.sh): dist/ has no TPM engine`);
 			// The files an entry loads (itself and its chunks) and its bare imports.
 			const reach = async (entry: string) => {
 				const files = new Map<string, string>(), bare: Array<[string, string]> = [];
@@ -252,7 +264,7 @@ export default defineBuildConfig({
 			}
 			for (const f of [...(await readdir(dist)), ...(await readdir(path.join(dist, "_chunks")).catch(() => [])).map((c) => `_chunks/${c}`)]) {
 				const code = f.endsWith(".mjs") ? await readFile(path.join(dist, f), "utf8") : "";
-				for (const name of ["worker-entry", "cpu-entry", "wasi-entry"])
+				for (const name of ["worker-entry", "cpu-entry", "wasi-entry", "tpm-entry"])
 					if (code.includes(name)) throw new Error(`dist/${f} refers to ${name}: a worker was not inlined`);
 			}
 			// The bundled-kernel URL and the package root (fetchDistro) must be resolved relative to
@@ -312,7 +324,7 @@ export default defineBuildConfig({
 				const mod = await import(`${pathToFileURL(path.join(dist, entry)).href}?check=${Date.now()}`);
 				if (typeof mod.createKernel !== "function") throw new Error(`dist/${entry} has no createKernel export`);
 			}
-			console.log(`unkernel: dist/unkernel.wasm and the GL renderer (virgl.mjs, virgl.wasm) copied; web entry is free of Node imports; kernel, CPU and WASI program workers inlined; the Tailscale client only in its dynamic chunk; entries link; ${chunks.length} shared chunk(s)`);
+			console.log(`unkernel: dist/unkernel.wasm and the GL renderer (virgl.mjs, virgl.wasm) copied; web entry is free of Node imports; kernel, CPU, WASI program and TPM engine workers inlined; the Tailscale client only in its dynamic chunk; entries link; ${chunks.length} shared chunk(s)`);
 		},
 	},
 });

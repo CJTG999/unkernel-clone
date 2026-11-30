@@ -6,13 +6,17 @@
  * /usr/lib/kw/rc starts. The guest has no udev, devtmpfs makes every node
  * root's with mode 0600, and rc gives the console user the devices the
  * drivers make at boot; this does the same for the ones a hot-plugged
- * device brings, which are kwusb's (the host's USB devices):
+ * device brings, which are kwusb's (the host's USB devices) and kwtpm's
+ * (the host's TPM, whose chip registers once the host's engine runs):
  *
  *   /dev/bus/usb/BBB/DDD   0666: usbfs, for libusb programs (adb, fastboot,
  *                          dfu-util, openocd, rtl-sdr)
  *   /dev/ttyUSB*           group dialout (where the root has it), 0666, as
  *                          rc gives /dev/ttyACM*: the images' user is not
  *                          in dialout
+ *   /dev/tpmrm0            0666: the TPM's resource manager, for tpm2-tss
+ *                          programs (the images' user is not in tss);
+ *                          /dev/tpm0 stays root's
  *
  * It listens to the kernel's uevents (NETLINK_KOBJECT_UEVENT, group 1: the
  * kernel makes the node before it sends "add") and sets a node's mode on
@@ -60,6 +64,8 @@ static void node(const char *subsystem, const char *devtype, const char *name)
 		return;
 	if (!strcmp(subsystem, "usb") && devtype && !strcmp(devtype, "usb_device") && is_usbfs(name)) {
 		chmod(path, 0666);
+	} else if (!strcmp(subsystem, "tpmrm")) {
+		chmod(path, 0666);
 	} else if (!strcmp(subsystem, "tty") && is_usb_tty(name)) {
 		if (dialout != (gid_t)-1)
 			chown(path, (uid_t)-1, dialout);
@@ -71,7 +77,7 @@ static void node(const char *subsystem, const char *devtype, const char *name)
 static void scan(void)
 {
 	static const struct { const char *pattern, *subsystem, *devtype; } sets[] = {
-		{ "/dev/bus/usb/*/*", "usb", "usb_device" }, { "/dev/ttyUSB*", "tty", NULL },
+		{ "/dev/bus/usb/*/*", "usb", "usb_device" }, { "/dev/ttyUSB*", "tty", NULL }, { "/dev/tpmrm*", "tpmrm", NULL },
 	};
 	glob_t g;
 	size_t i, j;

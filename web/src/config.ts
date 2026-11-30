@@ -137,6 +137,14 @@
 //                                      Vulkan instance. Off with another distro, without
 //                                      navigator.gpu, or in a build without kwvk-naga.wasm
 //                                      (vkBlocker()).
+//   ?tpm=1 | ?tpm=0                    a TPM 2.0 for the guest (default off; Settings > TPM):
+//                                      /dev/tpm0 and /dev/tpmrm0, libtpms (kwtpm.wasm) in a worker
+//                                      of its own (the SDK's createKernel({ tpm })), its state kept
+//                                      in IndexedDB kwtpm:main, encrypted under a key a passkey
+//                                      opens (WebAuthn's PRF; a recovery code too; tpm.ts). The
+//                                      chip appears once Unlock (a click) opened it. Off where the
+//                                      page cannot offer it (tpmBlocker()); ?tpm=0 turns it off for
+//                                      a load.
 //   ?gpu=0                             with guest GL, this load only: no virtio-gpu device, so the
 //                                      guest's shells use the vtest link (guest GL as it was
 //                                      before the device, for comparison). Also none with
@@ -219,7 +227,7 @@
 //                                      off or automation drives the browser (navigator.webdriver,
 //                                      off by default there); read in autohide.ts
 //   ?simulate=nojspi,oom,lowmem        URL only: fake a failure (for tests)
-import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
+import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, tpmUrl, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
 import { distros as DISTROS } from "virtual:unkernel-kernel";
 import { autoSuspendDefault, parseAutoSuspend } from "./autosuspend.ts";
 
@@ -298,7 +306,7 @@ export const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init";
 /** localStorage: the saved settings (the header above), a JSON object of strings. */
 export const SETTINGS_KEY = "kw.settings";
 /** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
-export const SETTING_NAMES: readonly string[] = ["mem", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost"];
+export const SETTING_NAMES: readonly string[] = ["mem", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tpm", "tailscale", "tsserver", "tsserverkey", "tshost"];
 
 /** The saved settings ({} where there are none or localStorage refuses). */
 export function loadSettings(): Record<string, string> {
@@ -455,6 +463,12 @@ export interface Config {
 	vkBlocked: string | null;
 	/** Why this load runs without Vulkan although the option asks for it, or null. */
 	vkWhy: string | null;
+	/** A TPM this load (the TPM option, where tpmBlocker() allows). */
+	tpm: boolean;
+	/** The TPM option: ?tpm=1 (off by default; ?tpm=0: off). */
+	tpmParam: boolean;
+	/** Why this page cannot offer the TPM (tpmBlocker()), or null. */
+	tpmBlocked: string | null;
 	/** kwshm, for the Wayland desktop (wayland.ts): unless ?shm=0 (this load's URL only). */
 	shm: boolean;
 	/** The Wayland desktop shows GPU apps' buffers by resource and Vulkan apps' external buffers (wayland.ts): unless ?wlgpu=0 (this load's URL only). */
@@ -580,6 +594,22 @@ export async function vkAdapterBlocker(): Promise<string | null> {
 		// As no adapter.
 	}
 	return "this browser's WebGPU has no adapter (navigator.gpu.requestAdapter() gives none: see chrome://gpu; Chrome on Linux needs chrome://flags/#enable-unsafe-webgpu and #enable-vulkan)";
+}
+
+/**
+ * Why this page cannot offer the TPM, or null: no engine in the page's build
+ * (sdk.ts tpmUrl; web/scripts/kernel.ts), or what its record and its sealer
+ * need: IndexedDB, Web Locks (one tab at a time) and WebAuthn, which only a
+ * secure context has. Whether the passkey gives the PRF output shows at the
+ * first Unlock.
+ */
+export function tpmBlocker(): string | null {
+	if (!tpmUrl) return "this page's build has no TPM engine (kwtpm.wasm: tpm/build.sh, or a release that carries it)";
+	if (!isSecureContext) return "passkeys need a secure context (https or localhost)";
+	if (/^[\d.]+$|^\[/.test(location.hostname)) return "passkeys need a host name: an IP address is not a valid WebAuthn relying party (use localhost)";
+	if (typeof PublicKeyCredential !== "function") return "this browser has no passkeys (WebAuthn)";
+	if (typeof indexedDB === "undefined" || !navigator.locks) return "this browser has no IndexedDB or Web Locks to keep the TPM's state in";
+	return null;
 }
 
 /** The kernel's limit (NR_CPUS in kw_smp.config). */
@@ -715,6 +745,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
 	const vkParam = vkAsked ? params.get("vk") === "1" : true;
 	const vkBlocked = vkBlocker();
 	const vkWhy = !vkParam ? null : vkBlocked ?? (VK_DISTROS.includes(distro?.name ?? "none") ? null : `guest Vulkan needs ${VK_DISTROS.join(" or ")}, not ${distro?.name ?? "the base shell"}`);
+	const tpmBlocked = tpmBlocker();
 	// Tailscale: off by default, and only with the network. The URL may turn it off, but turning it
 	// on or changing its login server or key needs the user (tailscaleAsk): such a load starts no node.
 	const tsOn = (p: { get(k: string): string | null }) => p.get("tailscale") === "1";
@@ -809,6 +840,9 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		vkAsked,
 		vkBlocked,
 		vkWhy,
+		tpm: params.get("tpm") === "1" && !tpmBlocked,
+		tpmParam: params.get("tpm") === "1",
+		tpmBlocked,
 		shm: url.get("shm") !== "0",
 		wlGpu: url.get("wlgpu") !== "0",
 		va: url.get("va") !== "0" && distro?.name === "debian" && typeof (globalThis as { VideoDecoder?: unknown }).VideoDecoder === "function" ? (url.get("va") === "cpu" ? { upload: "cpu" } : true) : false,

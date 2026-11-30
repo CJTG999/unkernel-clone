@@ -133,6 +133,8 @@ export const BroadcastIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p
 /** The USB trident (Settings, the top bar). */
 export const UsbIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><path d="M12 21V5M12 5 9.5 8M12 5l2.5 3M12 17l-5-3v-3M12 14l5-3V9" /><circle cx="7" cy="10" r="1.2" /><path d="M16 7h2v2h-2z" /></Icon>;
 /** The Bluetooth rune (Settings, the top bar). */
+/** A padlock: the TPM. */
+export const LockIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><rect x="5" y="10.5" width="14" height="10" rx="2" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3M12 14.5v2" /></Icon>;
 export const BluetoothIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><path d="m7 7.5 10 9-5 4.5V3l5 4.5-10 9" /></Icon>;
 /** A speaker (the top bar's Sound and media): with `waves` while it plays, a cross when `muted`. */
 export const SpeakerIcon = ({ size = 14, waves, muted, ...p }: P & { waves?: boolean; muted?: boolean }) => (

@@ -3,7 +3,7 @@
 The kernel side of each host device. Host sides are in js.md, SMP paths
 in smp.md (Devices), imports and IRQ numbers in kernel.md.
 
-Display, input, sound, camera, vsock, shm, kwvirtio, kwserial, kwbt and kwusb are lazy: each
+Display, input, sound, camera, vsock, shm, kwvirtio, kwserial, kwbt, kwusb and kwtpm are lazy: each
 `_init` import returns < 0 (kwvirtio, kwserial, kwbt, kwusb: <= 0) when the host has no such
 device, and then nothing is registered.
 Display, input and sound allocate nothing until a program opens the
@@ -11,8 +11,8 @@ device, and the host is told on open and close; the camera tells the host
 only at STREAMON and STREAMOFF. None of these imports suspends. A new
 device adds only its own imports (diff the module's imports against a
 build without it). The CLI offers vsock by default and display, sound,
-the camera, shm, virtio-gpu, serial ports, Bluetooth and USB on request (`--display`,
-`--sound`, `--camera`, `--shm`, `--gpu`, `--serial`, `--bluetooth`, `--usb`); the page offers all but shm and virtio-gpu.
+the camera, shm, virtio-gpu, serial ports, Bluetooth, USB and a TPM on request (`--display`,
+`--sound`, `--camera`, `--shm`, `--gpu`, `--serial`, `--bluetooth`, `--usb`, `--tpm`); the page offers all but shm and virtio-gpu.
 
 Sizes (lowered kernel): display +37 KiB, input +49 KiB, sound +142 KiB
 (30 KiB of it OSS; capture adds 871 bytes, 2026-11-29), vsock +45 KiB (+15.7 KB gzip), kwshm +6 KiB (+1.8 KB
@@ -26,6 +26,7 @@ kwbt with the Bluetooth core and its crypto +589 KB (+193 KB gzip -9;
 2026-11-29, config.md).
 kwusb with usbcore, usbfs and four USB serial drivers +281.8 KB (+95.7 KB
 gzip -9; 2026-11-29, config.md).
+kwtpm with the TPM core +39 KB (+14 KB gzip -n -9; 2026-11-30, config.md).
 
 ## Console (hvc_wasm)
 
@@ -739,6 +740,65 @@ whose parent is not a root hub).
   (ESHUTDOWN), a new device in the port; a SuperSpeed and a full-speed
   device; no controller without the option; a restored snapshot's
   ESHUTDOWN).
+
+## kwtpm (TPM 2.0)
+
+`drivers/char/tpm/kwtpm.c` (`TCG_KWTPM`), host `js/core/tpm.ts`: a TPM 2.0
+chip whose engine (libtpms, `kwtpm.wasm`) runs on the host in a worker of
+its own, outside kernel memory. The kernel's TPM core makes `/dev/tpm0` and
+the resource manager's `/dev/tpmrm0`, so tpm2-tss needs no tpm2-abrmd.
+
+- Imports (`wasm_driver_tpm_*`): `init` (< 0: no TPM, nothing registered or
+  allocated; otherwise the status word); `status` (bits 0-15 the last
+  sequence number the host completed, bit 16 READY: the engine takes
+  commands); `send(seq, cmd, len)` (0, or -EBUSY before READY) and
+  `recv(seq, buf, max)` (the response's length, or -EAGAIN before it is
+  done), which copy during the call. None suspends.
+- `TPM_CHIP_FLAG_SYNC` with only `.send` and `TPM_OPS_AUTO_STARTUP`, as
+  `tpm_svsm.c`: `send()` copies the command into a buffer of the driver's
+  own (`TPM_BUFSIZE`), hands it over with the next sequence number, sleeps
+  killably (timeout: the command's duration, `tpm_calc_ordinal_duration()`)
+  until IRQ 15 brings the response into a second such buffer, and copies it
+  into the caller's. A command can take long on the host (an RSA key 50-600
+  ms in wasm), and the host holds a response until the TPM's state is
+  stored. A caller killed or timed out leaves its command running: the next
+  command's number makes its response stale, and nothing writes the
+  caller's buffer later. No `.cancel`.
+- `WASM_IRQ_TPM` (15): the handler hands over a command another CPU left,
+  takes a completed response (`status` names it, `recv` copies it) and
+  wakes the waiter, and on READY queues the registration.
+- Registration: from a work item on CPU 0 (`system_percpu_wq`) once the
+  host reports READY (its engine loaded, and unlocked when its state is
+  sealed: a passkey's needs a click), with `tpm2_probe()` and
+  `tpm_chip_register()`; the boot never waits for it. kwhotplug gives
+  `/dev/tpmrm0` mode 0666 on its uevent (guest.md); `/dev/tpm0` stays
+  root's.
+- SMP: a send on another CPU raises the IRQ on CPU 0 instead of a
+  `kw_host_call()`: the TPM core runs a non-blocking write from
+  `tpm_dev_wq`, a WQ_MEM_RECLAIM workqueue, which must not wait for
+  `system_percpu_wq` (work_on_cpu()'s flush warns, and could stall).
+- Snapshots: refused at the snapshot point while a command is in flight.
+  The host saves the engine's volatile state (sealed under the record's
+  data key) and restores it before the kernel resumes, so the chip and the
+  resource manager's saved contexts stay valid; no restore notifier. A
+  snapshot taken before the chip registered (a locked TPM) restores with
+  the host starting the engine as at boot.
+- No kthreads. kw_defconfig: TCG_TPM, TCG_KWTPM; not TCG_TPM2_HMAC (bus
+  encryption: the bus is the host's), SECURITYFS (the event log: the host
+  keeps it, `vm.tpm.eventLog()`; `tpm_read_log()` treats a log a driver
+  filled in as an error) or HW_RANDOM_TPM (HW_RANDOM is off).
+- dm-crypt (LUKS, with systemd-cryptenroll's TPM unlock): MD without RAID,
+  BLK_DEV_DM, DM_CRYPT, CRYPTO_AES and CRYPTO_XTS; its `dmcrypt_write`
+  kthread parks (the generic patch "dm crypt: add a park point to
+  dmcrypt_write", parking.md). KEYS stays off: cryptsetup passes the volume
+  key in the table.
+- Check: `pnpm test:tpm` (the host's unit tests, the engine, and
+  `test/tpm/tpmtest.c` on the kernel: FakeTpmBackend, libtpms UP and on 2
+  CPUs in worker mode with the program on CPU 1, a sealed state across
+  boots, a snapshot); with the internet, `node test/tpm/tools-check.mjs`
+  (tpm2-tools and a measured boot quote), `luks-check.mjs` (Debian's
+  systemd-cryptenroll), `ssh-check.mjs` (tpm2-pkcs11: ssh and git signing)
+  and `page-check.mjs` (the page with a virtual passkey; testing.md).
 
 ## 9p (host file systems)
 

@@ -90,6 +90,12 @@ export interface SessionMeta {
 	windows?: Array<{ n: number; name: string; tty: boolean; id: string; win?: number; shown?: boolean }>;
 	/** The current terminal at the suspend (0: the console), shown again on resume. */
 	win?: number;
+	/**
+	 * The TPM's record the snapshot belongs to (its TpmSnapshotPart's uid and
+	 * generation), with the TPM: the resume needs the passkey for it, on the
+	 * load that restores it (tpm.ts resumeUnlock()), and the record as it was.
+	 */
+	tpm?: { uid: string; gen: number };
 }
 
 export interface SessionDevices {
@@ -107,6 +113,8 @@ export interface SessionDevices {
 	mic?: boolean;
 	/** The camera (?cam=0: none); absent in sessions saved before: off. */
 	cam?: boolean;
+	/** The TPM (?tpm=1); absent in sessions saved before: off. */
+	tpm?: boolean;
 }
 
 const reqP = <T>(r: IDBRequest<T>): Promise<T> =>
@@ -199,7 +207,7 @@ export function sessionMismatch(m: SessionMeta, kernelUrl: string | null, device
 		if (was && distro && was.name === distro.name) return `it was saved on another build of the ${was.name} image (${was.url}; now ${distro.url})`;
 		return `it was saved on ${was ? `the ${was.name} image` : "no distro image"}, this boot runs ${distro ? `the ${distro.name} image` : "none"} (Options, Distro)`;
 	}
-	const names: Record<keyof SessionDevices, string> = { display: "Display", sound: "Sound", net: "Network", data: "Data disk", gl: "Guest GL", gpu: "virtio-gpu (?gpu=0)", shm: "kwshm (the Wayland desktop)", mic: "Microphone", cam: "Camera" };
+	const names: Record<keyof SessionDevices, string> = { display: "Display", sound: "Sound", net: "Network", data: "Data disk", gl: "Guest GL", gpu: "virtio-gpu (?gpu=0)", shm: "kwshm (the Wayland desktop)", mic: "Microphone", cam: "Camera", tpm: "TPM" };
 	for (const k of Object.keys(names) as Array<keyof SessionDevices>)
 		if (!!m.devices[k] !== !!devices[k]) return `it was saved with ${names[k]} ${m.devices[k] ? "on" : "off"} (Options)`;
 	return null;

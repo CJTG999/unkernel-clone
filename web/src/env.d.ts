@@ -21,12 +21,15 @@ declare const __KW_WISP__: readonly string[];
  * pageSource()): the base bundle's UP kernel and its SMP one (null without
  * an SMP patch), the guest GL renderer's virgl.mjs (null without one; fetched
  * only with the GL option), the guest Vulkan renderer's kwvk-naga.wasm (null
- * without it; fetched only with the Vulkan option), and the images, debian first.
+ * without it; fetched only with the Vulkan option), the TPM engine's
+ * kwtpm.wasm (null without it; fetched only with the TPM option), and the
+ * images, debian first.
  */
 declare module "virtual:unkernel-kernel" {
 	export const kernelUrl: URL;
 	export const kernelSmpUrl: URL | null;
 	export const glUrl: URL | null;
 	export const vkShaderUrl: URL | null;
+	export const tpmUrl: URL | null;
 	export const distros: { name: string; url: string; size: number; imageId?: string }[];
 }

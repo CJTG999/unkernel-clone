@@ -46,6 +46,7 @@ import { SharedServer, applyEvdev } from "./worker-shared.ts";
 import { ShmShareServer, type ShmInfo } from "./shm.ts";
 import { serialTransfer, type SerialDown } from "./serial.ts";
 import { btTransfer, type BtDown } from "./bluetooth.ts";
+import { tpmTransfer, type TpmDown } from "./tpm.ts";
 import { usbTransfer, type UsbBackend, type UsbDeviceKey } from "./usb.ts";
 import { VirglGpuBackend, type GpuInit, type GpuLink, type GpuReply, type GpuRequest } from "./gl-gpu.ts";
 import { SnapshotCommitError, awakeTimeout, receivedSnapshot, sentSnapshot, snapshotTransfer, type KernelSnapshot, type SnapshotHoldDecision, type SnapshotOptions } from "./snapshot.ts";
@@ -331,6 +332,8 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		if (btOut.push(m) === 1) queueMicrotask(flushBt);
 		if (btOut.length >= 64) flushBt();
 	};
+	// kwtpm's commands for the owner's engine: one at a time (the chip's lock), so each goes at once.
+	const onTpm = (m: TpmDown) => post({ t: "tpm", ops: [m] }, tpmTransfer([m]));
 
 	const onOutput = (bytes: Uint8Array) => {
 		pending.push(bytes);
@@ -474,6 +477,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				shm: !!spec.shm,
 				serial: spec.serial ? { ports: spec.serial, raw: { send: onSerial } } : false,
 				bluetooth: spec.bluetooth ? { raw: { send: onBt } } : false,
+				tpm: spec.tpm ? { raw: { send: onTpm } } : false,
 				usb: spec.usb ? { ports: spec.usb, bridge: { post: (m) => post({ t: "usb", m }, usbTransfer(m)), openLocal: options.openUsb } } : false,
 				gpu: !!spec.gpu,
 				gpuBackend: spec.gpu === "virgl" ? new VirglGpuBackend(gpuLink, (msg) => post({ t: "log", msg })) : undefined,
@@ -734,6 +738,9 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			break;
 		case "serial":
 			if (instance) for (const m of msg.ops) instance.kernel.serial.receive(m);
+			break;
+		case "tpm":
+			if (instance) for (const m of msg.ops) instance.kernel.tpm.receive(m);
 			break;
 		case "bt":
 			if (instance) for (const m of msg.ops) instance.kernel.bluetooth.receive(m);

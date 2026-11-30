@@ -43,6 +43,12 @@ export interface LoadOptions {
 	 * without one, or a compiled Module, is used as it is.
 	 */
 	smp?: boolean;
+	/**
+	 * The bytes compiled, after decompression and the SMP patch (the TPM's
+	 * measured boot hashes them). Set, the kernel is never compiled while it
+	 * streams.
+	 */
+	onBytes?: (bytes: Uint8Array) => void;
 }
 
 /** Why loading or booting failed: the step that failed. */
@@ -221,6 +227,7 @@ export async function loadKernelModule(src: KernelSource, opts: LoadOptions = {}
 				throw new BootError("compile", `Deriving the SMP kernel from the bundle failed: ${(e as Error).message}`, { cause: e });
 			}
 		}
+		opts.onBytes?.(bytes);
 		try {
 			return await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
 		} catch (e) {
@@ -237,7 +244,7 @@ export async function loadKernelModule(src: KernelSource, opts: LoadOptions = {}
 		r = src;
 	}
 	const url = r.url || (isLocation(src) ? String(src) : "");
-	if (opts.smp || typeof WebAssembly.compileStreaming !== "function" || !r.body) return compile(await readResponse(r, url, { ...opts, what: "kernel" }));
+	if (opts.smp || opts.onBytes || typeof WebAssembly.compileStreaming !== "function" || !r.body) return compile(await readResponse(r, url, { ...opts, what: "kernel" }));
 	// Progress counts the bytes as they arrive (a .wasm.gz's, against its Content-Length).
 	const [counted, readError] = withProgress(r, url, { ...opts, what: "kernel" });
 	try {

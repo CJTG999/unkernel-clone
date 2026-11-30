@@ -18,6 +18,7 @@ import { nodeDevices } from "./devices.ts";
 import { loadTailscale } from "../core/tailscale-load.ts";
 import { spawnNodeCpu } from "./cpu.ts";
 import { spawnNodeSampler } from "./sampler.ts";
+import { nodeTpm } from "./tpm.ts";
 import { spawnNodeWorker } from "./worker.ts";
 
 /** A file: URL, or a string without a URL scheme (a path). */
@@ -61,5 +62,7 @@ export function nodePlatform(bundledKernel: URL): Platform {
 		distroSpec: nodeDistroSpec,
 		// net.tailscale: the client is a chunk of its own, imported only then.
 		tailscale: loadTailscale,
+		// The `tpm` option's engine, next to the kernel (from source, js/kwtpm.wasm -> the tpm/ build).
+		tpm: () => nodeTpm(new URL("./kwtpm.wasm", bundledKernel)),
 	};
 }

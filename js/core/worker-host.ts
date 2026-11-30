@@ -25,6 +25,7 @@ import { VsockHost, type VsockStats } from "./vsock.ts";
 import { ShmClient, ShmError, ShmInPlace, type ShmCall, type ShmCallResult, type ShmLocal } from "./shm.ts";
 import { SerialHost, serialPorts, type SerialOption } from "./serial.ts";
 import { BluetoothHost, type BluetoothOption } from "./bluetooth.ts";
+import { TpmHost, tpmTransfer, type TpmOption, type TpmPlatform } from "./tpm.ts";
 import { UsbRemote, usbPorts, usbTransfer, type UsbOption } from "./usb.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
@@ -66,6 +67,8 @@ export function checkWorkerOptions(platform: Platform, opts: CreateKernelOptions
 		throw new BootError("support", `createKernel({ worker: true }): distro is a BlockDevice object, which cannot cross to the worker; pass its path or URL, or a spec ({ kind: "file", path } on Node, { kind: "http", url })`);
 	if (opts.net && !isNetSpec(opts.net))
 		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice or NetBackend object, which cannot cross to the worker; ${NET_HINT}`);
+	if (typeof opts.tpm === "object" && opts.tpm.measure)
+		throw new BootError("support", "createKernel({ worker: true }): tpm.measure is inline only (the measurements need the kernel's bytes and its boot on one thread)");
 	if (typeof opts.vsock === "object" && opts.vsock.raw)
 		throw new BootError("support", "createKernel({ worker: true }): vsock.raw (the guest's packets in a callback) is inline only; use vm.vsock, which works in worker mode");
 }
@@ -173,6 +176,10 @@ export interface WorkerKernelOptions {
 	serial?: boolean | number | SerialOption;
 	/** kwbt: the controller (BluetoothHost and the controller object) runs here, the kernel's end in the worker. */
 	bluetooth?: boolean | BluetoothOption;
+	/** kwtpm: the engine and the record (TpmHost) run here, the kernel's end in the worker. */
+	tpm?: boolean | TpmOption;
+	/** The real TPM engine (Platform.tpm). */
+	tpmPlatform?: TpmPlatform;
 	/** kwusb: the devices run in the worker (WebUSB opened there) or on this thread over messages (UsbRemote). */
 	usb?: boolean | number | UsbOption;
 	/** The shared transport's control block (worker-shared.ts), also sent in the boot spec; absent: messages. */
@@ -261,6 +268,7 @@ export class WorkerKernel implements KernelHandle {
 	#shm: ShmClient | undefined;
 	#serial: SerialHost | undefined;
 	#bluetooth: BluetoothHost | undefined;
+	#tpm: TpmHost | undefined;
 	#usb: UsbRemote | undefined;
 	#shmCalls = new Map<number, { resolve: (v: ShmCallResult) => void; reject: (e: Error) => void }>();
 	#nextShm = 1;
@@ -389,6 +397,8 @@ export class WorkerKernel implements KernelHandle {
 		}
 		// The controller runs here (Web Bluetooth's objects cannot be posted); its packets cross as "bt" batches.
 		if (opts.bluetooth) this.#bluetooth = new BluetoothHost({ log: opts.log, send: (ops) => post({ t: "bt", ops }) });
+		// The engine runs here, never in the kernel's worker; its responses cross as "tpm" batches.
+		if (opts.tpm) this.#tpm = new TpmHost({ ...(typeof opts.tpm === "object" && opts.tpm), log: opts.log, platform: opts.tpmPlatform, send: (ops) => post({ t: "tpm", ops }, tpmTransfer(ops)) });
 		const nUsb = usbPorts(opts.usb);
 		if (nUsb) this.#usb = new UsbRemote(nUsb, (m, transfer) => post({ t: "usb", m }, transfer ?? usbTransfer(m)), opts.log);
 		this.exited = new Promise((r) => (this.#resolveExit = r));
@@ -514,6 +524,9 @@ export class WorkerKernel implements KernelHandle {
 			break;
 		case "serial":
 			if (this.#serial) for (const op of m.ops) this.#serial.receive(op);
+			break;
+		case "tpm":
+			if (this.#tpm) for (const op of m.ops) this.#tpm.receive(op);
 			break;
 		case "bt":
 			if (this.#bluetooth) for (const op of m.ops) this.#bluetooth.receive(op);
@@ -692,6 +705,7 @@ export class WorkerKernel implements KernelHandle {
 		this.#shm?.shutdown();
 		this.#serial?.shutdown();
 		this.#bluetooth?.shutdown();
+		void this.#tpm?.shutdown();
 		this.#usb?.shutdown();
 		if (!this.#isStarted) this.#rejectStarted(new BootError("boot", res.reason, { cause: res.error }));
 		this.#out.close();
@@ -1002,6 +1016,11 @@ export class WorkerKernel implements KernelHandle {
 		return this.#bluetooth;
 	}
 
+	/** With the tpm option: the guest's TPM, as inline (TpmHost). The engine runs on this thread's side; commands come from the worker. */
+	get tpm(): TpmHost | undefined {
+		return this.#tpm;
+	}
+
 	/**
 	 * With the usb option: the guest's USB devices. The devices' end runs in
 	 * the worker, next to the kernel; a WebUSB device the worker can open
@@ -1182,7 +1201,7 @@ export class WorkerKernel implements KernelHandle {
 	stats(): InstanceStats {
 		const s = this.#stats!;
 		const vsock: VsockStats | undefined = this.#vsock ? { ...this.#vsock.stats } : undefined;
-		return { ...s, vsock, shm: this.#shm?.stats, serial: this.#serial?.stats, bluetooth: this.#bluetooth?.stats, usb: this.#usb?.stats, uptimeMs: this.#result || !s.uptimeMs ? s.uptimeMs : s.uptimeMs + performance.now() - this.#statsAt };
+		return { ...s, vsock, shm: this.#shm?.stats, serial: this.#serial?.stats, bluetooth: this.#bluetooth?.stats, usb: this.#usb?.stats, tpm: this.#tpm && { ...this.#tpm.stats }, uptimeMs: this.#result || !s.uptimeMs ? s.uptimeMs : s.uptimeMs + performance.now() - this.#statsAt };
 	}
 }
 
@@ -1219,7 +1238,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const endpoint = platform.spawnWorker!();
 	const vm = new WorkerKernel(endpoint, {
 		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError,
-		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
+		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, tpm: opts.tpm, tpmPlatform: platform.tpm?.(), usb: opts.usb, shared,
 		console: consoleRing, gpu,
 	});
 	// A snapshot's host file systems are served here again before the worker resumes the kernel.
@@ -1230,6 +1249,16 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		} catch (e) {
 			vm.abandon((e as Error)?.message ?? String(e));
 			throw new BootError("boot", `snapshot: host file systems: ${(e as Error)?.message ?? e}`, { cause: e });
+		}
+	}
+	// A restored kernel has the chip: the engine runs before the worker resumes it.
+	const tpmPart = opts.restore?.devices?.tpm?.part;
+	if (tpmPart && vm.tpm) {
+		try {
+			await vm.tpm.prepareRestore(tpmPart);
+		} catch (e) {
+			vm.abandon((e as Error)?.message ?? String(e));
+			throw new BootError("boot", `snapshot: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
 	}
 	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
@@ -1279,6 +1308,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			shm: !!opts.shm,
 			serial: serialPorts(opts.serial) || undefined,
 			bluetooth: !!opts.bluetooth || undefined,
+			tpm: !!opts.tpm || undefined,
 			usb: usbPorts(opts.usb) || undefined,
 			gpu: gpu ? "virgl" : !!opts.gpu,
 			shared,

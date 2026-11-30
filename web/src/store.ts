@@ -13,11 +13,11 @@ export type State = "checking" | "loading" | "booting" | "running" | "halted" | 
 export type CheckResult = "pass" | "fail" | "warn" | "info";
 /**
  * A section of the system apps (sysapps.ts): Settings has boot (Machine),
- * distro, storage, network, display, desktop, session, keys and about; System has
+ * distro, storage, network, display, serial, bluetooth, usb, tpm, desktop, session, keys and about; System has
  * status, env, log and errors. guest, the old dialog's Guest tab, is an alias of storage.
  */
 export type Tab = "status" | "env" | "log" | "errors" | "keys" | "guest"
-	| "boot" | "distro" | "storage" | "network" | "display" | "serial" | "bluetooth" | "usb" | "desktop" | "session" | "about";
+	| "boot" | "distro" | "storage" | "network" | "display" | "serial" | "bluetooth" | "usb" | "tpm" | "desktop" | "session" | "about";
 
 export interface Check { id: string; label: string; r: CheckResult; value: string; note: string }
 
@@ -263,6 +263,8 @@ export interface Options {
 	gl: "on" | "off";
 	/** Guest Vulkan (?vk=), Debian only; on by default where WebGPU is. */
 	vk: "on" | "off";
+	/** The TPM (?tpm=1), off by default. */
+	tpm: "on" | "off";
 	/** Tailscale (?tailscale=1), off by default; its login server, that server's key and the node's host name (?tsserver=, ?tsserverkey=, ?tshost=). */
 	tailscale: "on" | "off";
 	tsserver: string;

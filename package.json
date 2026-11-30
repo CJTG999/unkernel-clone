@@ -33,6 +33,7 @@
     "./virgl.mjs": "./dist/virgl.mjs",
     "./virgl.wasm": "./dist/virgl.wasm",
     "./kwvk-naga.wasm": "./dist/kwvk-naga.wasm",
+    "./kwtpm.wasm": "./dist/kwtpm.wasm",
     "./package.json": "./package.json"
   },
   "types": "./dist/node.d.mts",
@@ -51,7 +52,7 @@
   "scripts": {
     "build": "obuild",
     "typecheck": "tsc -p .",
-    "test": "pnpm typecheck && pnpm test:block && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
+    "test": "pnpm typecheck && pnpm test:block && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host && pnpm test:tpm-host",
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",
     "test:net": "node --test test/net.test.ts",
     "test:tty": "node --test test/tty.test.ts",
@@ -74,6 +75,8 @@
     "test:bluetooth": "node --test test/bluetooth-host.test.ts test/bluetooth.test.ts",
     "test:usb-host": "node --test test/usb-host.test.ts",
     "test:usb": "node --test test/usb-host.test.ts test/usb.test.ts",
+    "test:tpm-host": "node --test test/tpm-host.test.ts test/tpm-engine.test.ts",
+    "test:tpm": "node --test test/tpm-host.test.ts test/tpm-engine.test.ts test/tpm.test.ts",
     "unkernel": "node js/cli.ts",
     "dev": "pnpm -C web dev",
     "build:web": "pnpm -C web build",

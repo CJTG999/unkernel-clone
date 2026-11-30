@@ -44,6 +44,7 @@ import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.t
 import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
+import { IRQ_TPM, TpmDevice, type TpmDown } from "./tpm.ts";
 import { IRQ_USB, UsbDevice } from "./usb.ts";
 import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import { VirtioHost } from "./virtio.ts";
@@ -228,6 +229,14 @@ export interface KernelConfig {
 	/** Where kwbt's requests go (BluetoothHost.receive(), or the worker's message to its owner). */
 	onBluetooth?: (m: BtDown) => void;
 	/**
+	 * Offer kwtpm (tpm.ts): the guest's /dev/tpm0 and /dev/tpmrm0, served by
+	 * the engine behind `onTpm`. Default false: wasm_driver_tpm_init answers
+	 * -ENODEV and the kernel registers nothing.
+	 */
+	tpm?: boolean;
+	/** Where kwtpm's commands go (TpmHost.receive(), or the worker's message to its owner). */
+	onTpm?: (m: TpmDown) => void;
+	/**
 	 * Offer kwusb (usb.ts): a root hub with this many ports (1..8). Default
 	 * 0: wasm_driver_usb_init answers -ENODEV and the kernel registers no
 	 * controller. The devices' end (UsbHost) is set on `usb.end`.
@@ -408,6 +417,8 @@ export class Kernel {
 	serial: SerialDevice;
 	/** kwbt's kernel end (bluetooth.ts): packets in flight, the attached id, events; the controller is BluetoothHost's. */
 	bluetooth: BluetoothDevice;
+	/** kwtpm's kernel end (tpm.ts): the command in flight and its response; the engine is TpmHost's. */
+	tpm: TpmDevice;
 	/** kwusb's kernel end (usb.ts): the URBs in flight, their completions and the port status; the devices are UsbHost's. */
 	usb: UsbDevice;
 	memory!: WebAssembly.Memory;
@@ -521,6 +532,7 @@ export class Kernel {
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
 		this.bluetooth = new BluetoothDevice({ enabled: opts.bluetooth, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_BT), send: opts.onBluetooth });
 		this.usb = new UsbDevice({ ports: opts.usbPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_USB) });
+		this.tpm = new TpmDevice({ enabled: opts.tpm, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_TPM), send: opts.onTpm });
 		if (opts.gpu) {
 			const gpu = new VirtioGpu({ memory: () => this.memory, display: this.display, backend: opts.gpuBackend, log: this.log });
 			this.virtio.add(gpu);
@@ -940,8 +952,8 @@ export class Kernel {
 	}
 
 	/** Which devices this machine has, as a snapshot records them (DeviceSnapshots keys). */
-	devicesPresent(): Record<"display" | "sound" | "soundIn" | "camera" | "vsock" | "shm" | "network" | "gpu", boolean> {
-		return { display: this.display.enabled, sound: this.sound.enabled, soundIn: this.sound.captureEnabled, camera: this.camera.enabled, vsock: this.vsock.enabled, shm: this.shm.enabled, network: !!this.opts.net, gpu: !!this.gpu };
+	devicesPresent(): Record<"display" | "sound" | "soundIn" | "camera" | "vsock" | "shm" | "network" | "gpu" | "tpm", boolean> {
+		return { display: this.display.enabled, sound: this.sound.enabled, soundIn: this.sound.captureEnabled, camera: this.camera.enabled, vsock: this.vsock.enabled, shm: this.shm.enabled, network: !!this.opts.net, gpu: !!this.gpu, tpm: this.tpm.enabled };
 	}
 
 	/** The host side of each configured device, at the snapshot point (null: its driver had not started). */
@@ -959,6 +971,7 @@ export class Kernel {
 		if (this.serial.enabled) d.serial = this.serial.probed ? this.serial.saveState() : null;
 		if (this.bluetooth.enabled) d.bluetooth = this.bluetooth.probed ? this.bluetooth.saveState() : null;
 		if (this.usb.enabled) d.usb = this.usb.probed ? this.usb.saveState() : null;
+		if (this.tpm.enabled) d.tpm = this.tpm.probed ? this.tpm.saveState() : null;
 		return d;
 	}
 
@@ -982,6 +995,7 @@ export class Kernel {
 		if (d.bluetooth) this.bluetooth.restoreState(d.bluetooth);
 		// No device survives: the slots that had one show a disconnect (with or without the option now).
 		if (d.usb) this.usb.restoreState(d.usb);
+		if (d.tpm) this.tpm.restoreState(d.tpm);
 		if (d.network && this.opts.net) {
 			this.netMac = Uint8Array.from(d.network.mac);
 			this.opts.net.attach?.(this);
@@ -1004,7 +1018,7 @@ export class Kernel {
 		}
 		const busy = [this.block.inflight || this.block.done.length ? "block requests" : "",
 			this.netRx.length ? "network frames" : "", this.vsock.blocker(),
-			this.shm.busy ? "shm requests" : "", this.virtio.blocker()].filter(Boolean);
+			this.shm.busy ? "shm requests" : "", this.virtio.blocker(), this.tpm.busy ? "a TPM command" : ""].filter(Boolean);
 		if (busy.length) {
 			w.reject(new Error(`snapshot: ${busy.join(", ")} in flight`));
 			return -EBUSY;
@@ -1031,11 +1045,14 @@ export class Kernel {
 		try {
 			this.onSnapshot?.(snap);
 		} catch {}
-		if (w.commit) return this.holdForCommit(w, snap, sealed.map((s) => s.done));
+		const durable = sealed.map((s) => s.done.catch((e) => { throw new Error(`saving a disk failed: ${(e as Error)?.message ?? e}`); }));
+		// The engine's state comes from its host after every command sent before this point.
+		if (snap.devices.tpm) durable.push(this.tpm.snapshotPart().then((part) => { snap.devices.tpm = { ...snap.devices.tpm!, part }; }));
+		if (w.commit) return this.holdForCommit(w, snap, durable);
 		// The kernel parks for good at its next suspension point, before any task runs.
 		if (w.stop) this.stop({ reason: "stopped after a snapshot" });
-		Promise.all(sealed.map((s) => s.done)).then(() => w.resolve(snap),
-			(e) => w.reject(new Error(`snapshot: saving a disk failed: ${(e as Error)?.message ?? e}`)));
+		Promise.all(durable).then(() => w.resolve(snap),
+			(e) => w.reject(new Error(`snapshot: ${(e as Error)?.message ?? e}`)));
 		return 0;
 	}
 
@@ -1064,9 +1081,7 @@ export class Kernel {
 		const given = new Promise<never>((_, reject) => ac.signal.addEventListener("abort", () => reject(ac.signal.reason as Error), { once: true }));
 		given.catch(() => {});
 		try {
-			await Promise.race([sealed.catch((e: unknown) => {
-				throw new Error(`saving a disk failed: ${(e as Error)?.message ?? e}`);
-			}), given]);
+			await Promise.race([sealed, given]);
 			await Promise.race([Promise.resolve().then(() => w.commit!(snap, ac.signal)), given]);
 		} catch (e) {
 			cancel();
@@ -1191,6 +1206,7 @@ export class Kernel {
 		Object.assign(unkernel, this.virtio.imports());
 		Object.assign(unkernel, this.serial.imports());
 		Object.assign(unkernel, this.bluetooth.imports());
+		Object.assign(unkernel, this.tpm.imports());
 		Object.assign(unkernel, this.usb.imports());
 		Object.assign(unkernel, this.jit.imports());
 

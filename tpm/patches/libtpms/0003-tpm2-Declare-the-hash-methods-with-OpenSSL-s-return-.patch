@@ -1,0 +1,74 @@
+From 7bbf32e3caf18a5b055e4e989a64948a4897eb12 Mon Sep 17 00:00:00 2001
+From: vakharwalad23 <vakharwala.d@gmail.com>
+Date: Mon, 30 Nov 2026 10:39:25 +0530
+Subject: [PATCH] tpm2: Declare the hash methods with OpenSSL's return types
+
+The hash method table holds OpenSSL's SHA*_Init, SHA*_Update and
+SHA*_Final, which return int, and memcpy, which returns void *, but
+calls them through pointers to functions returning void. Calling a
+function through a pointer of another type is undefined behaviour. It
+happens to work on the usual native targets, but WebAssembly checks the
+type of every indirect call, and the first hash traps with "indirect
+call signature mismatch". Declare the methods with the return types of
+the functions stored in the table; the callers ignore the results as
+before.
+---
+ src/tpm2/crypto/openssl/TpmToOsslHash.h | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/src/tpm2/crypto/openssl/TpmToOsslHash.h b/src/tpm2/crypto/openssl/TpmToOsslHash.h
+index 13a9385..d255ae2 100644
+--- a/src/tpm2/crypto/openssl/TpmToOsslHash.h
++++ b/src/tpm2/crypto/openssl/TpmToOsslHash.h
+@@ -134,18 +134,18 @@ typedef const BYTE* PCBYTE;
+ // library form.
+ //
+ // Initialize the hash context
+-#  define HASH_START_METHOD_DEF void(HASH_START_METHOD)(PANY_HASH_STATE state)
++#  define HASH_START_METHOD_DEF int(HASH_START_METHOD)(PANY_HASH_STATE state)
+ #  define HASH_START(hashState) ((hashState)->def->method.start)(&(hashState)->state);
+ 
+ // Add data to the hash
+ #  define HASH_DATA_METHOD_DEF						\
+-    void(HASH_DATA_METHOD)(PANY_HASH_STATE state, PCBYTE buffer, size_t size)
++    int(HASH_DATA_METHOD)(PANY_HASH_STATE state, PCBYTE buffer, size_t size)
+ #  define HASH_DATA(hashState, dInSize, dIn)				\
+     ((hashState)->def->method.data)(&(hashState)->state, dIn, dInSize)
+ 
+ // Finalize the hash and get the digest
+ #  define HASH_END_METHOD_DEF						\
+-    void(HASH_END_METHOD)(BYTE * buffer, PANY_HASH_STATE state)
++    int(HASH_END_METHOD)(BYTE * buffer, PANY_HASH_STATE state)
+ #  define HASH_END(hashState, buffer)					\
+     ((hashState)->def->method.end)(buffer, &(hashState)->state)
+ 
+@@ -153,7 +153,7 @@ typedef const BYTE* PCBYTE;
+ // Note: For import, export, and copy, memcpy() is used since there is no
+ // reformatting necessary between the internal and external forms.
+ #  define HASH_STATE_COPY_METHOD_DEF	     \
+-    void(HASH_STATE_COPY_METHOD)(					\
++    void *(HASH_STATE_COPY_METHOD)(					\
+ 									PANY_HASH_STATE to, PCANY_HASH_STATE from, size_t size)
+ #  define HASH_STATE_COPY(hashStateOut, hashStateIn)		      \
+     ((hashStateIn)->def->method.copy)(&(hashStateOut)->state,		\
+@@ -163,7 +163,7 @@ typedef const BYTE* PCBYTE;
+ // Copy (with reformatting when necessary) an internal hash structure to an
+ // external blob
+ #  define HASH_STATE_EXPORT_METHOD_DEF					\
+-    void(HASH_STATE_EXPORT_METHOD)(BYTE * to, PCANY_HASH_STATE from, size_t size)
++    void *(HASH_STATE_EXPORT_METHOD)(BYTE * to, PCANY_HASH_STATE from, size_t size)
+ #  define HASH_STATE_EXPORT(to, hashStateFrom)		       \
+     ((hashStateFrom)->def->method.copyOut)(				\
+ 									&(((BYTE*)(to))[offsetof(HASH_STATE, state)]), \
+@@ -173,7 +173,7 @@ typedef const BYTE* PCBYTE;
+ // Copy from an external blob to an internal formate (with reformatting when
+ // necessary
+ #  define HASH_STATE_IMPORT_METHOD_DEF					\
+-    void(HASH_STATE_IMPORT_METHOD)(PANY_HASH_STATE to, const BYTE* from, size_t size)
++    void *(HASH_STATE_IMPORT_METHOD)(PANY_HASH_STATE to, const BYTE* from, size_t size)
+ #  define HASH_STATE_IMPORT(hashStateTo, from)			       \
+     ((hashStateTo)->def->method.copyIn)(				\
+ 									&(hashStateTo)->state, \
+-- 
+2.53.0
+
