@@ -1,0 +1,30 @@
+From dce6b372728d0919bc9306fb5a5c55782833c2fe Mon Sep 17 00:00:00 2001
+From: vakharwalad23 <vakharwala.d@gmail.com>
+Date: Mon, 30 Nov 2026 10:39:25 +0530
+Subject: [PATCH] tpm2: Detect the byte order when building for WASI
+
+wasm32-wasi (WebAssembly with the WASI system interface) is little
+endian, and wasi-libc's <endian.h> (from musl) defines __BYTE_ORDER the
+way glibc does. Treat __wasi__ like Linux so that BIG_ENDIAN_TPM gets
+defined.
+---
+ src/tpm2/TpmProfile_Common.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/tpm2/TpmProfile_Common.h b/src/tpm2/TpmProfile_Common.h
+index 15fb8f6..91294b8 100644
+--- a/src/tpm2/TpmProfile_Common.h
++++ b/src/tpm2/TpmProfile_Common.h
+@@ -89,7 +89,8 @@
+ #else
+ # include <endian.h>
+ #endif
+-#if defined __linux__ || defined __CYGWIN__ || defined __gnu_hurd__
++#if defined __linux__ || defined __CYGWIN__ || defined __gnu_hurd__ \
++   || defined __wasi__
+  #if __BYTE_ORDER == __LITTLE_ENDIAN
+   #define  BIG_ENDIAN_TPM       NO
+  #endif
+-- 
+2.53.0
+

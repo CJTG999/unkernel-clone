@@ -33,6 +33,7 @@
     "./virgl.mjs": "./dist/virgl.mjs",
     "./virgl.wasm": "./dist/virgl.wasm",
     "./kwvk-naga.wasm": "./dist/kwvk-naga.wasm",
+    "./kwtpm.wasm": "./dist/kwtpm.wasm",
     "./package.json": "./package.json"
   },
   "types": "./dist/node.d.mts",

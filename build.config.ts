@@ -24,6 +24,9 @@
 //                                 with new URL("./kwvk-naga.wasm", import.meta.url); optional
 //                                 (a warning without it, and createKernel({ vk }) fails at the
 //                                 guest's first Vulkan instance)
+//   vendor/build/tpm/kwtpm.wasm -> dist/kwtpm.wasm
+//                                 the TPM 2.0 engine (tpm/build.sh; UNKERNEL_TPM_WASM=file
+//                                 takes another); optional (a warning without it)
 //   js/node/worker-entry.ts       the kernel worker (createKernel({ worker: true })) on
 //   js/web/web-worker-entry.ts    Node and in browsers, each bundled into one minified ES
 //                                 module and inlined as a string where js/node/worker.ts
@@ -54,6 +57,7 @@ const WASM = process.env.UNKERNEL_BUNDLE || "vendor/build/bundle/unkernel.wasm";
 const GL_DIR = process.env.UNKERNEL_GL || "vendor/build/gl-wasm";
 const GL_FILES = ["virgl.mjs", "virgl.wasm"];
 const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
+const TPM_WASM = process.env.UNKERNEL_TPM_WASM || "vendor/build/tpm/kwtpm.wasm";
 
 /**
  * Worker entries and the module that starts each one with
@@ -218,6 +222,8 @@ export default defineBuildConfig({
 			for (const f of GL_FILES) await copyFile(path.resolve(ctx.pkgDir, GL_DIR, f), path.join(dist, f));
 			if ((await stat(path.resolve(ctx.pkgDir, VK_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, VK_WASM), path.join(dist, "kwvk-naga.wasm"));
 			else console.warn(`unkernel: ${VK_WASM} is missing (vk/naga): dist/ has no Vulkan translator, createKernel({ vk }) fails at the guest's first Vulkan instance`);
+			if ((await stat(path.resolve(ctx.pkgDir, TPM_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, TPM_WASM), path.join(dist, "kwtpm.wasm"));
+			else console.warn(`unkernel: ${TPM_WASM} is missing (tpm/build.sh): dist/ has no TPM engine`);
 			// The files an entry loads (itself and its chunks) and its bare imports.
 			const reach = async (entry: string) => {
 				const files = new Map<string, string>(), bare: Array<[string, string]> = [];

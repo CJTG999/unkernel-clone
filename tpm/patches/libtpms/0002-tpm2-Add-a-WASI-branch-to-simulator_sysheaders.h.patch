@@ -1,0 +1,33 @@
+From 898d7c6eec62f02d6f19b26e37f8013395b77a73 Mon Sep 17 00:00:00 2001
+From: vakharwalad23 <vakharwala.d@gmail.com>
+Date: Mon, 30 Nov 2026 10:39:25 +0530
+Subject: [PATCH] tpm2: Add a WASI branch to simulator_sysheaders.h
+
+WASI does not define __unix__, so building for wasm32-wasi stopped at
+"Unsupported platform". It has no sockets and no pthreads, which the
+library does not use: include only unistd.h and errno.h and provide
+ZeroMemory and SOCKET.
+---
+ src/tpm2/simulator_sysheaders.h | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/tpm2/simulator_sysheaders.h b/src/tpm2/simulator_sysheaders.h
+index 1b2064c..c66a5e0 100644
+--- a/src/tpm2/simulator_sysheaders.h
++++ b/src/tpm2/simulator_sysheaders.h
+@@ -103,6 +103,12 @@ typedef int socklen_t;
+ #  define INT_PTR             intptr_t
+ typedef int SOCKET;
+ #  define _strcmpi            strcasecmp
++#elif defined(__wasi__)
++// WASI has no sockets and no threads; the TPM library needs neither
++#  include <unistd.h>
++#  include <errno.h>
++#  define ZeroMemory(ptr, sz) (memset((ptr), 0, (sz)))
++typedef int SOCKET;
+ #else
+ #  error "Unsupported platform."
+ #endif  // _MSC_VER
+-- 
+2.53.0
+
