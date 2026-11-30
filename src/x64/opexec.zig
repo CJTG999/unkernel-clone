@@ -73,6 +73,15 @@ inline fn sextVal(v: u64, bits: u8) u64 {
     };
 }
 
+/// The immediate of a store_r with register code 0xff (mov [mem], imm): the last sz bytes of the instruction at raw,
+/// sign-extended for a 64-bit store
+pub fn storeImm(o: Op, raw: [*]const u8) u64 {
+    const at = raw + o.len - o.sz;
+    if (o.sz == 1) return at[0];
+    const v = std.mem.readInt(u32, at[0..4], .little);
+    return if ((o.aux >> 6) == 3) @bitCast(@as(i64, @as(i32, @bitCast(v)))) else v;
+}
+
 inline fn readGprCode(r: *const Regs, code: u8) u64 {
     if (code >= 16) return (r.gpr[code - 16] >> 8) & 0xff;
     return r.gpr[code];
@@ -115,6 +124,24 @@ inline fn calcEa(s: c.St, op: Op) u64 {
     if (addr32) addr &= 0xffff_ffff;
     const segment: u8 = if (op.h == .lea_m) 0 else if (fs_seg) 5 else if (base_code == 4 or base_code == 5 or base_code == 12 or base_code == 13) 3 else 4;
     return c.segmentAddress(s, segment, addr);
+}
+
+/// rol / ror by a count of 1 to size-1 (decoded so): CF and OF as alu.execShift sets them, the other flags kept
+inline fn execRotateOp(r: *Regs, d_reg: u8, right: bool, size: u8, cnt: u64) void {
+    const m = widthMask(size);
+    const sb = signBit(size);
+    const v0 = r.gpr[d_reg] & m;
+    const sh: u6 = @intCast(cnt);
+    const v = if (size == 64)
+        (if (right) std.math.rotr(u64, v0, sh) else std.math.rotl(u64, v0, sh))
+    else
+        @as(u64, if (right) std.math.rotr(u32, @truncate(v0), sh) else std.math.rotl(u32, @truncate(v0), sh));
+    const msb = (v & sb) != 0;
+    const cf = if (right) msb else (v & 1) != 0;
+    // (OF for a count of 1; cleared otherwise, as alu.execShift does)
+    const of = if (right) msb != (((v >> @intCast(size - 2)) & 1) != 0) else msb != cf;
+    r.gpr[d_reg] = v;
+    r.rflags = (r.rflags & ~(c.CF | c.OF)) | (if (cf) c.CF else 0) | (if (cnt == 1 and of) c.OF else 0);
 }
 
 inline fn execShiftOp(r: *Regs, op_d: u8, kind: u8, size: u8, raw_cnt: u64) void {
@@ -662,7 +689,7 @@ pub fn runOps(
                 alu.setLogicFlags(r, r.gpr[o[0].d] & o[0].imm, o[0].sz);
             },
             .shift_ri => {
-                execShiftOp(r, o[0].d, o[0].aux, o[0].sz, o[0].imm);
+                if (o[0].aux >= 3) execRotateOp(r, o[0].d, o[0].aux == 4, o[0].sz, o[0].imm) else execShiftOp(r, o[0].d, o[0].aux, o[0].sz, o[0].imm);
             },
             .shift_rc => {
                 execShiftOp(r, o[0].d, o[0].aux, o[0].sz, r.gpr[c.RCX] & 0xff);
@@ -718,7 +745,53 @@ pub fn runOps(
                     2 => c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap),
                     3 => c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap),
                 };
-                writeGprSized(r, o[0].d, o[0].sz, val);
+                if (o[0].sz == 8) writeGpr8Code(r, o[0].d, val) else writeGprSized(r, o[0].d, o[0].sz, val);
+            },
+            .alu_rm => {
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
+                const val: u64 = if (o[0].sz == 64)
+                    (c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap))
+                else
+                    (c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap));
+                const reg: u4 = @truncate(o[0].d);
+                const kind = o[0].d >> 4;
+                if (kind < 8) {
+                    const res = alu.aluOp(r, @truncate(kind), r.gpr[reg], val, o[0].sz);
+                    if (res.write) writeGprSized(r, reg, o[0].sz, res.val);
+                } else if (kind == 8) {
+                    _ = alu.aluOp(r, 7, val, r.gpr[reg], o[0].sz);
+                } else {
+                    alu.setLogicFlags(r, val & r.gpr[reg], o[0].sz);
+                }
+            },
+            .cmov_rm => {
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
+                const val: u64 = if (o[0].sz == 64)
+                    (c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap))
+                else
+                    (c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap));
+                const reg: u4 = @truncate(o[0].d);
+                if (c.evalCc(r.rflags, @truncate(o[0].d >> 4))) {
+                    writeGprSized(r, reg, o[0].sz, val);
+                } else if (o[0].sz == 32) {
+                    r.gpr[reg] &= 0xffff_ffff;
+                }
+            },
+            .alu8_r => {
+                const a = readGprCode(r, o[0].d) & 0xff;
+                const b = if ((o[0].sz & 16) != 0) o[0].imm & 0xff else readGprCode(r, o[0].e) & 0xff;
+                if ((o[0].sz & 15) == 8) alu.setLogicFlags(r, a & b, 8) else _ = alu.aluOp(r, 7, a, b, 8);
+            },
+            .alu8_m => {
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
+                const m: u64 = c.readMem(s, u8, va) catch |err| return accessError(s, err, o, cap);
+                const other: u64 = if ((o[0].sz & 16) != 0) o[0].d else readGprCode(r, o[0].d) & 0xff;
+                const a = if ((o[0].sz & 32) != 0) other else m;
+                const b = if ((o[0].sz & 32) != 0) m else other;
+                if ((o[0].sz & 15) == 8) alu.setLogicFlags(r, a & b, 8) else _ = alu.aluOp(r, 7, a, b, 8);
             },
             .load_s => {
                 const raw_va = calcEa(s, o[0]);
@@ -737,7 +810,7 @@ pub fn runOps(
                 const raw_va = calcEa(s, o[0]);
                 const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const wlog: u2 = @truncate(o[0].aux >> 6);
-                const v = readGprCode(r, o[0].d);
+                const v = if (o[0].d == 0xff) storeImm(o[0], raw_base + (o[0].off - first_op[0].off)) else readGprCode(r, o[0].d);
                 switch (wlog) {
                     0 => c.writeMem(s, u8, va, @truncate(v)) catch |err| return accessError(s, err, o, cap),
                     1 => c.writeMem(s, u16, va, @truncate(v)) catch |err| return accessError(s, err, o, cap),

@@ -27,6 +27,17 @@ pub const H = enum(u8) {
     load_u,
     load_s,
     store_r,
+    /// reg op= [mem] (d: reg | kind << 4, kind 0-7 the ALU op), cmp [mem], reg (kind 8), test [mem], reg (kind 9);
+    /// 32 or 64 bits, memory operand as load_u's (aux: wlog << 6 | idx_seg)
+    alu_rm,
+    /// cmp or test of two bytes: d and e register codes as gpr8Code gives (or e unused with an immediate in imm);
+    /// sz: kind (7 cmp, 8 test) | 16 when the second operand is imm. Flags only.
+    alu8_r,
+    /// the same with a byte in memory (aux: idx_seg, e and imm: the address as load_u's): d is an imm8 or a register
+    /// code; sz: kind | 16 (d is an imm8) | 32 (the memory byte is the second operand, the register the first)
+    alu8_m,
+    /// cmovcc reg, [mem] (d: reg | cc << 4; 32 or 64 bits; memory operand as load_u's): the load always happens
+    cmov_rm,
     push_r,
     pop_r,
     load_v,
@@ -220,6 +231,30 @@ fn fpScalarEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, op: u8, pp: u2, len: u8,
     return vecOpEnc(d_reg, s1, s2, is_vex, 0, .fp_s, fpScalarKind(op) | (@as(u64, @intFromBool(pp == 3)) << 2), len, off);
 }
 
+fn alu8Mem(me: MemEnc, d_val: u8, sz: u8, len: u8, off: u16) Dec {
+    return .{
+        .op = .{ .h = .alu8_m, .d = d_val, .e = me.e, .sz = sz, .len = len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+        .ends = false,
+    };
+}
+
+fn aluRm(insn: d.Insn, me: MemEnc, kind: u8, off: u16) Dec {
+    const wbits: u8 = if (insn.op_size == 64) 3 else 2;
+    return .{
+        .op = .{
+            .h = .alu_rm,
+            .d = insn.regField() | (kind << 4),
+            .e = me.e,
+            .sz = insn.op_size,
+            .len = insn.len,
+            .aux = (wbits << 6) | me.idx_seg,
+            .off = off,
+            .imm = me.disp,
+        },
+        .ends = false,
+    };
+}
+
 fn vecOpEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecKind, imm: u64, len: u8, off: u16) Dec {
     const sz: u8 = (@as(u8, @intFromBool(is_vex)) << 7) | (@as(u8, l) << 6) | @intFromEnum(kind);
     return .{
@@ -350,7 +385,35 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = true,
                 };
             },
-            0x85 => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+            0x38, 0x3a, 0x84 => {
+                // cmp r/m8, r8; cmp r8, r/m8; test r/m8, r8
+                const kind: u8 = if (insn.op == 0x84) 8 else 7;
+                const reg = gpr8Code(insn.regField(), insn.has_rex);
+                if (insn.isReg()) {
+                    const rm = gpr8Code(insn.rmField(), insn.has_rex);
+                    const a = if (insn.op == 0x3a) reg else rm;
+                    const b = if (insn.op == 0x3a) rm else reg;
+                    return .{ .op = .{ .h = .alu8_r, .d = a, .e = b, .sz = kind, .len = insn.len, .off = off }, .ends = false };
+                } else if (encodeMem(insn, next_raw, false)) |me| {
+                    return alu8Mem(me, reg, kind | (if (insn.op == 0x3a) @as(u8, 32) else 0), insn.len, off);
+                }
+            },
+            0x3c, 0xa8 => {
+                // cmp al, imm8; test al, imm8
+                return .{ .op = .{ .h = .alu8_r, .d = 0, .sz = (if (insn.op == 0xa8) @as(u8, 8) else 7) | 16, .len = insn.len, .off = off, .imm = insn.imm & 0xff }, .ends = false };
+            },
+            0x80, 0xf6 => if (((insn.modrm >> 3) & 7) == (if (insn.op == 0x80) @as(u8, 7) else 0)) {
+                // cmp r/m8, imm8; test r/m8, imm8
+                const kind: u8 = if (insn.op == 0xf6) 8 else 7;
+                if (insn.isReg()) {
+                    return .{ .op = .{ .h = .alu8_r, .d = gpr8Code(insn.rmField(), insn.has_rex), .sz = kind | 16, .len = insn.len, .off = off, .imm = insn.imm & 0xff }, .ends = false };
+                } else if (encodeMem(insn, next_raw, false)) |me| {
+                    return alu8Mem(me, @truncate(insn.imm), kind | 16, insn.len, off);
+                }
+            },
+            0x85 => if (!insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+                if (encodeMem(insn, next_raw, false)) |me| return aluRm(insn, me, 9, off);
+            } else if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 return .{
                     .op = .{ .h = .test_rr, .d = insn.rmField(), .e = insn.regField(), .sz = insn.op_size, .len = insn.len, .off = off },
                     .ends = false,
@@ -369,6 +432,15 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                             .off = off,
                             .imm = me.disp,
                         },
+                        .ends = false,
+                    };
+                }
+            },
+            0x8a => if (!insn.isReg()) {
+                // mov r8, [mem]: load_u of a byte with sz 8, d a register code as gpr8Code gives (merged)
+                if (encodeMem(insn, next_raw, false)) |me| {
+                    return .{
+                        .op = .{ .h = .load_u, .d = gpr8Code(insn.regField(), insn.has_rex), .e = me.e, .sz = 8, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                         .ends = false,
                     };
                 }
@@ -427,7 +499,17 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = false,
                 };
             },
-            0xc7 => if (insn.isReg() and ((insn.modrm >> 3) & 7) == 0 and (insn.op_size == 32 or insn.op_size == 64)) {
+            0xc6, 0xc7 => if (!insn.isReg() and ((insn.modrm >> 3) & 7) == 0 and (insn.op == 0xc6 or insn.op_size == 32 or insn.op_size == 64)) {
+                // mov [mem], imm8 / imm32: store_r with register code 0xff, the immediate (sz bytes) read from the
+                // instruction's last bytes (opexec.storeImm, mem.zig)
+                if (encodeMem(insn, next_raw, false)) |me| {
+                    const wbits: u8 = if (insn.op == 0xc6) 0 else if (insn.op_size == 64) 3 else 2;
+                    return .{
+                        .op = .{ .h = .store_r, .d = 0xff, .e = me.e, .sz = if (insn.op == 0xc6) 1 else 4, .len = insn.len, .aux = (wbits << 6) | me.idx_seg, .off = off, .imm = me.disp },
+                        .ends = false,
+                    };
+                }
+            } else if (insn.op == 0xc7 and insn.isReg() and ((insn.modrm >> 3) & 7) == 0 and (insn.op_size == 32 or insn.op_size == 64)) {
                 const iv = if (insn.op_size == 64) sextVal(insn.imm, 32) else insn.imm & 0xffff_ffff;
                 return .{
                     .op = .{ .h = .mov_ri, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .off = off, .imm = iv },
@@ -436,6 +518,21 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             },
             0xc1, 0xd1, 0xd3 => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
+                if (sub <= 1 and insn.op != 0xd3) {
+                    // rol / ror by a constant: shift_ri kinds 3 and 4 (only CF and OF change)
+                    const raw_cnt: u8 = if (insn.op == 0xd1) 1 else @truncate(insn.imm);
+                    const cnt = raw_cnt & (if (insn.op_size == 64) @as(u8, 63) else @as(u8, 31));
+                    if (cnt == 0) {
+                        return .{ .op = if (insn.op_size == 32)
+                            .{ .h = .mov_rr, .d = insn.rmField(), .e = insn.rmField(), .sz = 32, .len = insn.len, .off = off }
+                        else
+                            .{ .h = .nop, .len = insn.len, .off = off }, .ends = false };
+                    }
+                    return .{
+                        .op = .{ .h = .shift_ri, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = 3 + @as(u8, sub), .off = off, .imm = cnt },
+                        .ends = false,
+                    };
+                }
                 if (sub >= 4) {
                     const kind: u8 = if (sub == 5) 1 else if (sub == 7) 2 else 0;
                     if (insn.op == 0xd3) {
@@ -507,7 +604,13 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0x33,
             0x39,
             0x3b,
-            => if (insn.isReg() and !insn.p_lock and (insn.op_size == 32 or insn.op_size == 64)) {
+            => if (!insn.isReg() and ((insn.op & 2) != 0 or insn.op == 0x39) and (insn.op_size == 32 or insn.op_size == 64)) {
+                // op reg, [mem] and cmp [mem], reg: the memory operand only read
+                if (encodeMem(insn, next_raw, false)) |me| {
+                    const opk: u8 = @truncate((insn.op >> 3) & 7);
+                    return aluRm(insn, me, if (insn.op == 0x39) 8 else opk, off);
+                }
+            } else if (insn.isReg() and !insn.p_lock and (insn.op_size == 32 or insn.op_size == 64)) {
                 const opk: u8 = @truncate((insn.op >> 3) & 7);
                 const to_reg = (insn.op & 2) != 0;
                 const dst_r = if (to_reg) insn.regField() else insn.rmField();
@@ -540,7 +643,15 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0x0d, 0x18, 0x1c...0x1f => {
                 return .{ .op = .{ .h = .nop, .len = insn.len, .off = off }, .ends = false };
             },
-            0x40...0x4f => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+            0x40...0x4f => if (!insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+                if (encodeMem(insn, next_raw, false)) |me| {
+                    const wbits: u8 = if (insn.op_size == 64) 3 else 2;
+                    return .{
+                        .op = .{ .h = .cmov_rm, .d = insn.regField() | ((insn.op & 0xf) << 4), .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = (wbits << 6) | me.idx_seg, .off = off, .imm = me.disp },
+                        .ends = false,
+                    };
+                }
+            } else if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 return .{
                     .op = .{ .h = .cmov_rr, .d = insn.regField(), .e = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @truncate(insn.op & 0xf), .off = off },
                     .ends = false,
