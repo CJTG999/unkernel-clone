@@ -121,6 +121,26 @@ Khronos Vulkan headers (Apache-2.0 OR MIT). It speaks wland's
 out by hand after wland's `protocol/wland-external-buffer-v1.xml`
 (MPL-2.0; [wland](https://github.com/pithings/wland)).
 
+## The TPM engine (`kwtpm.wasm`)
+
+[libtpms](https://github.com/stefanberger/libtpms) 0.10.2 with
+[tpm/patches/libtpms](tpm/patches/libtpms) on
+[OpenSSL](https://www.openssl.org/) 3.5.9's libcrypto, compiled to wasm by
+[Zig](https://ziglang.org/) 0.16 (its wasi-libc) with unkernel's glue
+([tpm/kwtpm.c](tpm/kwtpm.c), MIT); the parts keep their own licenses.
+
+- **libtpms**: its library and TPM 1.2 code BSD-3-Clause, (c) Copyright IBM
+  Corporation 2006 - 2011; its TPM 2.0 code (from the TCG's TPM 2.0
+  reference implementation) under the TCG's BSD-style license, (c)
+  Copyright IBM Corp. and others, 2012-2016, Copyright Microsoft
+  Corporation and the Trusted Computing Group. Both texts are in libtpms's
+  [LICENSE](https://github.com/stefanberger/libtpms/blob/v0.10.2/LICENSE).
+- **OpenSSL**, Apache-2.0: Copyright (c) 1998-2025 The OpenSSL Project
+  Authors, Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson (its text:
+  <https://www.apache.org/licenses/LICENSE-2.0>).
+- **wasi-libc**, Apache-2.0 WITH LLVM-exception, MIT and CC0-1.0 (parts from
+  musl, MIT: Copyright (c) 2005-2020 Rich Felker, et al.).
+
 ## The distro images
 
 Alpine Linux and Debian images hold those distributions' packages, which

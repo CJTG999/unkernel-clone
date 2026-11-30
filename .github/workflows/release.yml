@@ -4,15 +4,16 @@
 # Release: build everything from source (patched wasm-ld, the UP and SMP
 # kernels, the data disk template, the base bundle unkernel.wasm with its
 # SMP patch, the distro images alpine.erofs and debian.erofs and their
-# index distros.json), the guest GL renderer (gl/wasm, virgl.wasm) and
-# the guest Vulkan renderer's translator (vk/naga, kwvk-naga.wasm),
+# index distros.json), the guest GL renderer (gl/wasm, virgl.wasm),
+# the guest Vulkan renderer's translator (vk/naga, kwvk-naga.wasm) and
+# the TPM engine (tpm/build.sh, kwtpm.wasm),
 # smoke-test it, build and pack the npm package (the base bundle, the
-# GL renderer and the translator, no distro image), and for a release publish it to npm
+# GL renderer, the translator and the TPM engine, no distro image), and for a release publish it to npm
 # (trusted publishing, with provenance) and publish a GitHub release (a
 # normal one, marked latest, its notes a compare link from the previous
 # v* tag) with the npm tarball, unkernel.wasm, distros.json, the images
-# it names, the GL renderer (virgl.mjs, virgl.wasm) and the Vulkan
-# translator (kwvk-naga.wasm) attached, and the page's own files
+# it names, the GL renderer (virgl.mjs, virgl.wasm), the Vulkan
+# translator (kwvk-naga.wasm) and the TPM engine (kwtpm.wasm) attached, and the page's own files
 # (unkernel-up.wasm and unkernel-smp.wasm, the bundle's two kernels, a
 # gzipped copy of every .wasm, <file>.wasm.gz, and page.json, which lists
 # what the page loads: web/scripts/page-assets.ts), for a page that loads
@@ -338,6 +339,13 @@ jobs:
           vk/build.sh naga
           ls -l vendor/build/vk/kwvk-naga.wasm
 
+      # The TPM engine the package carries (dist/kwtpm.wasm): libtpms and
+      # OpenSSL's libcrypto, both pinned (tpm/pins.sh), built by zig cc.
+      - name: Build the TPM engine
+        run: |
+          tpm/build.sh
+          ls -l vendor/build/tpm/kwtpm.wasm
+
       - name: Save downloads
         if: steps.downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -403,6 +411,7 @@ jobs:
           cmp dist/unkernel.wasm vendor/build/bundle/unkernel.wasm
           cmp dist/virgl.wasm vendor/build/gl-wasm/virgl.wasm
           cmp dist/kwvk-naga.wasm vendor/build/vk/kwvk-naga.wasm
+          cmp dist/kwtpm.wasm vendor/build/tpm/kwtpm.wasm
       # The api suite (~85 s) runs once, on the built package: the same code
       # as the sources, plus the packaging (its distro tests read
       # vendor/build/distro/alpine.erofs).
@@ -416,7 +425,8 @@ jobs:
       # image: the SDK downloads those by the tag), unkernel.wasm, distros.json,
       # the images it names (not the .ext4, .tar or .id files next to them) and
       # the GL renderer for the page (virgl.mjs, virgl.wasm), the Vulkan
-      # translator for the page (kwvk-naga.wasm), the third-party notices
+      # translator for the page (kwvk-naga.wasm), the TPM engine for the page
+      # (kwtpm.wasm), the third-party notices
       # those carry (THIRD-PARTY.md), and for a page that loads its files from
       # a mirror of these assets (CORS) rather than copying them into its
       # output: the bundle's UP and SMP kernels (unkernel-up.wasm,
@@ -442,7 +452,7 @@ jobs:
             echo "::error::the npm package is $size bytes (more than 20 MB)"
             exit 1
           fi
-          cp vendor/build/bundle/unkernel.wasm vendor/build/distro/distros.json vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm vendor/build/vk/kwvk-naga.wasm THIRD-PARTY.md out/
+          cp vendor/build/bundle/unkernel.wasm vendor/build/distro/distros.json vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm vendor/build/vk/kwvk-naga.wasm vendor/build/tpm/kwtpm.wasm THIRD-PARTY.md out/
           for f in $(node -p 'JSON.parse(require("node:fs").readFileSync("vendor/build/distro/distros.json", "utf8")).distros.map((d) => d.file).join(" ")'); do
             cp "vendor/build/distro/$f" out/
           done
