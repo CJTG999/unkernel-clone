@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vakharwalad23 <vakharwala.d@gmail.com>
+Date: Mon, 30 Nov 2026 11:08:32 +0530
+Subject: [PATCH] dm crypt: add a park point to dmcrypt_write
+
+dm-crypt starts a kernel thread per mapping, dmcrypt_write, which sleeps
+in TASK_INTERRUPTIBLE between batches of writes. An architecture that
+parks every task to take a snapshot (CONFIG_KW_PARK, arch/wasm) wakes
+such a thread and needs it to reach a kw_park_point(), or every park
+cycle fails while a mapping exists.
+
+Park right after the thread wakes, before it takes write_thread_lock
+again: it holds nothing there and its write tree is empty or another
+batch's, which the loop takes from the start, so resuming in
+dmcrypt_write() itself is all. Without CONFIG_KW_PARK this compiles to
+nothing.
+---
+ drivers/md/dm-crypt.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/md/dm-crypt.c b/drivers/md/dm-crypt.c
+--- a/drivers/md/dm-crypt.c
++++ b/drivers/md/dm-crypt.c
+@@ -25,6 +25,7 @@
+ #include <linux/fips.h>
+ #include <linux/workqueue.h>
+ #include <linux/kthread.h>
++#include <linux/kw_park.h>
+ #include <linux/backing-dev.h>
+ #include <linux/atomic.h>
+ #include <linux/scatterlist.h>
+@@ -1920,6 +1921,8 @@ static int dmcrypt_write(void *data)
+ 
+ 		schedule();
+ 
++		/* Woken, with nothing held: re-entering the loop is all. */
++		kw_park_point(dmcrypt_write, data);
+ 		spin_lock_irq(&cc->write_thread_lock);
+ 		goto continue_locked;
+ 
