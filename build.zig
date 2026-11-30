@@ -41,6 +41,7 @@ const x64_guests = [_][]const u8{
     "control-audit",
     "x87-audit",
     "x87-fp-audit",
+    "fpscalar",
 };
 const i386_guests = [_][]const u8{
     "hello32",
