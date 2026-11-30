@@ -121,6 +121,13 @@ block is shaped is the ISA's (a64/tier.md).
   block table cannot grow past 64K entries (region members are u16 block
   indexes); a nursery beyond 320K was no faster (a64/performance.md,
   Tenured ring).
+- **Code-store completion.** `writeHost` and `rmwPtr` notify before the
+  actual store. A reader can consume that notification and revalidate old
+  x86 code while the writer still holds the returned pointer. Every
+  instruction completion or fault path must call `Cpu.finishSmc()` rather
+  than clear `priv.smc` directly: it publishes the shared x86 code epoch
+  again after the write, before a later guest instruction can expose
+  completion. This applies to both ISAs and to raw-pointer atomics.
 - **FP** (`fpu.zig`). All five rounding modes and flags exact. RNE uses
   host-float fast paths with exact inexact detection. f64 FMA uses Boldo
   & Melquiond's emulated FMA (Dekker product, TwoSum, round to odd),

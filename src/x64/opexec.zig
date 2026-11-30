@@ -972,7 +972,7 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     const s: c.St = .{ .r = r, .h = h, .m = cpu };
     const next_va = c.maskVa(r, pc_va +% len);
     const ex = d.execInsn(s, insn, next_va) catch {
-        cpu.priv.smc = 0;
+        cpu.finishSmc();
         return 1;
     };
     switch (ex) {
@@ -982,17 +982,17 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
                 return 3;
             }
             if (cpu.priv.smc != 0 or cpu.priv.x64.debug_changed) {
-                cpu.priv.smc = 0;
+                cpu.finishSmc();
                 return 2;
             }
             return 0;
         },
         .jump => {
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             return 3;
         },
         .trap => {
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             return 1;
         },
     }

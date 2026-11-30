@@ -594,6 +594,35 @@ test "x64 jit: compiled self-loop polls irq_pending at back edge" {
     try t.expectEqual(@as(u64, 0x10000), m.regs.rip);
 }
 
+test "x64 jit: a code store publishes invalidation after the bytes change" {
+    var reader = try Machine.init(t.allocator, false);
+    defer reader.deinit();
+    var writer = try Machine.init(t.allocator, false);
+    defer writer.deinit();
+    reader.code(0x10000, &.{ 0x90, 0x90, 0x90, 0xb8, 1, 0, 0, 0, 0xcc });
+    _ = reader.mapPage(0x10000, PTE_R | PTE_W | PTE_X);
+    writer.cpu.phys_base = reader.cpu.phys_base;
+    kwemu.setPgd(writer.cpu, reader.root);
+    reader.regs.rip = 0x10000;
+    _ = reader.run(100);
+    try t.expectEqual(@as(u64, 1), reader.regs.gpr[state.RAX]);
+
+    // An aligned atomic RMW gets its pointer before changing memory. Let
+    // the other CPU retire the early epoch and validate the old bytes in
+    // that window; an instruction-boundary notification must invalidate
+    // that decode again after the writer has actually stored the new bytes.
+    const pointer = try writer.cpu.rmwPtr(u32, 0x10004);
+    reader.regs.rip = 0x10000;
+    _ = reader.run(100);
+    try t.expectEqual(@as(u64, 1), reader.regs.gpr[state.RAX]);
+    const aligned: *allowzero u32 = @alignCast(pointer);
+    @atomicStore(u32, aligned, 2, .seq_cst);
+    writer.cpu.finishSmc();
+    reader.regs.rip = 0x10000;
+    _ = reader.run(100);
+    try t.expectEqual(@as(u64, 2), reader.regs.gpr[state.RAX]);
+}
+
 test "x64 jit: compiled self-loop polls code epoch at back edge" {
     if (!jc.enabled) return error.SkipZigTest;
     for ([_]bool{ false, true }) |changed| {

@@ -226,7 +226,7 @@ pub fn stopEvent(cpu: *Cpu, kind: core.Kind, tier_: StopTier, block_pc: u64) u32
 
 pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
     const h = &cpu.priv.hart;
-    cpu.priv.smc = 0;
+    cpu.finishSmc();
     return switch (h.trap) {
         .syscall => event(cpu, .syscall, 0, 0, h.trap_val),
         .breakpoint => event(cpu, .breakpoint, 0, regs.rip, h.trap_val),
@@ -282,14 +282,14 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         if (blk.ninsn > left or first_op[0].h == .step_cross) {
             kwemu.count(cpu, "single_steps", 1);
             const e = d.step(s) catch |err| {
-                cpu.priv.smc = 0;
+                cpu.finishSmc();
                 if (err != error.PageFault) {
                     _ = c.accessTrap(s, err);
                     return trapEvent(cpu, regs);
                 }
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
             };
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             switch (e) {
                 .next => left -= 1,
                 .jump => {
@@ -361,13 +361,13 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const k: usize = (@intFromPtr(res.op) - @intFromPtr(first_op)) / @sizeOf(Op);
         if (res.next == .side) {
             left += blk.ninsn - (k + 1);
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             if (irq) |p| if (p.* != 0 and regs.interrupt_shadow == 0) return stopEvent(cpu, .interrupt, .decoded, blk_va);
             _ = epochCheck(cpu);
             continue;
         }
         left += blk.ninsn - k;
-        cpu.priv.smc = 0;
+        cpu.finishSmc();
         switch (res.next) {
             .done, .side, .cross => unreachable,
             .fault => {

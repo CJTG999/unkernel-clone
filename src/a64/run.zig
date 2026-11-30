@@ -74,12 +74,12 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
         if (left == 0) return tier.stopEvent(cpu, .budget, .budget, 0);
         if (regs.pc & 3 != 0) return event(cpu, .misaligned, 0, regs.pc, 0);
         const e = decode.step(s) catch {
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
         };
-        // Set by stores into pages the tier's block cache tracks and by
-        // IC IVAU; nothing here is decoded ahead, so just clear it.
-        cpu.priv.smc = 0;
+        // Finish code-store notifications even in reference mode: another
+        // CPU may have decoded x86 instructions from the page we wrote.
+        cpu.finishSmc();
         switch (e) {
             .next => {
                 left -= 1;

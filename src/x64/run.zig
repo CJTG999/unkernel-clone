@@ -63,7 +63,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
     while (true) {
         if (left == 0) return tier.stopEvent(cpu, .budget, .budget, 0);
         const e = d.step(s) catch |err| {
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             if (err != error.PageFault) {
                 _ = c.accessTrap(s, err);
                 return tier.trapEvent(cpu, regs);
@@ -71,7 +71,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
             cpu.ev = .{ .kind = @intFromEnum(core.Kind.fault), .access = cpu.priv.fault_access, .addr = cpu.priv.fault_addr, .insn = 0 };
             return @intFromEnum(core.Kind.fault);
         };
-        cpu.priv.smc = 0;
+        cpu.finishSmc();
         if (cpu.priv.x64.debug_changed and e != .trap) {
             left -= 1;
             return tier.stopEvent(cpu, .interrupt, .reference, 0);
