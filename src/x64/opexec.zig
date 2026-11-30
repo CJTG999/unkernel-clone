@@ -322,6 +322,31 @@ pub fn execVecOp(r: *Regs, op: Op) void {
 
     switch (vk) {
         .vmov => writeVecOut(r, dst, is_vex, is_256, b),
+        .fp_s => {
+            // lane 0 from the operation (or from b), the rest of the low 128 bits from a
+            out = a;
+            const is_f64 = (op.aux & 4) != 0;
+            if ((op.aux & 8) != 0) {
+                if (is_f64) out[0] = b[0] else setL32(&out, 0, getL32(b, 0));
+            } else if (is_f64) {
+                out[0] = switch (op.aux & 3) {
+                    0 => so.f64Op(r, a[0], b[0], .add),
+                    1 => so.f64Op(r, a[0], b[0], .sub),
+                    2 => so.f64Op(r, a[0], b[0], .mul),
+                    else => so.f64Op(r, a[0], b[0], .div),
+                };
+            } else {
+                const x = getL32(a, 0);
+                const y = getL32(b, 0);
+                setL32(&out, 0, switch (op.aux & 3) {
+                    0 => so.f32Op(r, x, y, .add),
+                    1 => so.f32Op(r, x, y, .sub),
+                    2 => so.f32Op(r, x, y, .mul),
+                    else => so.f32Op(r, x, y, .div),
+                });
+            }
+            writeVecOut(r, dst, is_vex, false, out);
+        },
         .vzero => {
             if (op.aux == 0) {
                 for (0..16) |i| c.zeroYmmHi(r, @intCast(i));
@@ -594,7 +619,7 @@ pub fn runOps(
 
     while (true) {
         c.beginInstruction(s);
-        switch (o[0].h) {
+        sw: switch (o[0].h) {
             .nop => {},
             .mov_rr => {
                 writeGprSized(r, o[0].d, o[0].sz, r.gpr[o[0].e]);
@@ -742,12 +767,48 @@ pub fn runOps(
                     r.gpr[o[0].d] = v;
                 }
             },
-            .load_v => {
+            .load_v => lv: {
                 const raw_va = calcEa(s, o[0]);
                 const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const is_vex = (o[0].sz & 0x80) != 0;
                 const is_256 = (o[0].sz & 0x3f) == 32;
                 const aligned = (o[0].aux & 0x80) != 0;
+                const nsc = o[0].sz & 0x0f;
+                if (nsc == 4 or nsc == 8) {
+                    const arith = (o[0].sz & 0x40) != 0;
+                    if (arith and (r.mxcsr & 0x1f80) != 0x1f80) continue :sw .generic;
+                    // movss / movsd load: bits 32 (64) to 127 become zero; VEX zeroes to 255.
+                    const x: u64 = if (nsc == 4)
+                        (c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap))
+                    else
+                        (c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap));
+                    if (arith) {
+                        // addss xmm, m32 and the like: lane 0 only
+                        const dst: u4 = @truncate(o[0].d);
+                        const k = o[0].aux >> 6;
+                        if (nsc == 8) {
+                            const a = r.ymm[dst][0];
+                            r.ymm[dst][0] = switch (k) {
+                                0 => so.f64Op(r, a, x, .add),
+                                1 => so.f64Op(r, a, x, .sub),
+                                2 => so.f64Op(r, a, x, .mul),
+                                else => so.f64Op(r, a, x, .div),
+                            };
+                        } else {
+                            const a = getL32(r.ymm[dst], 0);
+                            const y: u32 = @truncate(x);
+                            setL32(&r.ymm[dst], 0, switch (k) {
+                                0 => so.f32Op(r, a, y, .add),
+                                1 => so.f32Op(r, a, y, .sub),
+                                2 => so.f32Op(r, a, y, .mul),
+                                else => so.f32Op(r, a, y, .div),
+                            });
+                        }
+                        break :lv;
+                    }
+                    writeVecOut(r, @truncate(o[0].d), is_vex, false, .{ x, 0, 0, 0 });
+                    break :lv;
+                }
                 if (aligned and (va & (if (is_256) @as(u64, 31) else @as(u64, 15))) != 0) {
                     _ = c.gpf(s);
                     return .{ .next = .trap, .op = o, .left = cap };
@@ -770,7 +831,12 @@ pub fn runOps(
                     return .{ .next = .trap, .op = o, .left = cap };
                 }
                 const v = r.ymm[@truncate(o[0].d)];
-                if (is_256) {
+                const nsc = o[0].sz & 0x3f;
+                if (nsc == 4) {
+                    c.writeMem(s, u32, va, @truncate(v[0])) catch |err| return accessError(s, err, o, cap);
+                } else if (nsc == 8) {
+                    c.writeMem(s, u64, va, v[0]) catch |err| return accessError(s, err, o, cap);
+                } else if (is_256) {
                     c.writeMem256(s, va, v) catch |err| return accessError(s, err, o, cap);
                 } else {
                     c.writeMem128(s, va, .{ v[0], v[1] }) catch |err| return accessError(s, err, o, cap);
@@ -781,6 +847,9 @@ pub fn runOps(
                 }
             },
             .vec_op => {
+                // (scalar float with an exception unmasked: the reference executor raises #XM exactly)
+                if ((o[0].sz & 0x3f) == @intFromEnum(ops.VecKind.fp_s) and (o[0].aux & 8) == 0 and (r.mxcsr & 0x1f80) != 0x1f80)
+                    continue :sw .generic;
                 execVecOp(r, o[0]);
             },
             .jcc_exit => {
@@ -903,7 +972,9 @@ pub fn runOps(
             .generic => {
                 const cur_va = vpage + o[0].off;
                 const next_va = c.maskVa(r, cur_va +% o[0].len);
-                var rr: RawReader = .{ .ptr = raw_base + @as(usize, @intCast(o[0].imm)), .len = o[0].len };
+                // (an op that falls back here keeps other data in imm; its bytes follow the block's previous ones)
+                const raw_at: usize = if (o[0].h == .generic) @intCast(o[0].imm) else o[0].off - first_op[0].off;
+                var rr: RawReader = .{ .ptr = raw_base + raw_at, .len = o[0].len };
                 const insn = d.decode(&rr, is_compat) catch {
                     _ = c.ill(s, 0);
                     return .{ .next = .trap, .op = o, .left = cap };

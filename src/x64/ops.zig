@@ -119,6 +119,8 @@ pub const VecKind = enum(u8) {
     sha256msg1 = 55,
     sha256msg2 = 56,
     pmulld = 57,
+    /// scalar SSE float, lane 0 only. aux: bits 0-1 add/sub/mul/div, bit 2 f64, bit 3 move lane 0 instead.
+    fp_s = 58,
 };
 
 pub const Op = extern struct {
@@ -200,6 +202,22 @@ fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
         .idx_seg = (@as(u8, @intFromBool(fs_seg)) << 5) | idx,
         .disp = disp,
     };
+}
+
+/// add/sub/mul/div of opcode 58/5c/59/5e
+fn fpScalarKind(op: u8) u64 {
+    return switch (op) {
+        0x58 => 0,
+        0x5c => 1,
+        0x59 => 2,
+        else => 3,
+    };
+}
+
+/// An fp_s add/sub/mul/div between registers (pp 2 is ss, 3 is sd). With an exception unmasked in MXCSR the
+/// decoded tier runs it through the reference executor, which raises #XM exactly.
+fn fpScalarEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, op: u8, pp: u2, len: u8, off: u16) Dec {
+    return vecOpEnc(d_reg, s1, s2, is_vex, 0, .fp_s, fpScalarKind(op) | (@as(u64, @intFromBool(pp == 3)) << 2), len, off);
 }
 
 fn vecOpEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecKind, imm: u64, len: u8, off: u16) Dec {
@@ -609,7 +627,29 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                 const is_store = insn.op == 0x11 or insn.op == 0x29 or insn.op == 0x7f;
                 const aligned = insn.op == 0x28 or insn.op == 0x29 or ((insn.op == 0x6f or insn.op == 0x7f) and pp == 1);
                 const valid_pp = if (insn.op == 0x6f or insn.op == 0x7f) (pp == 1 or pp == 2) else (pp <= 1);
-                if (valid_pp) {
+                if (insn.op <= 0x11 and pp >= 2) {
+                    // movss / movsd: a register form merges lane 0; a load zeroes the rest of the xmm register.
+                    const f64b: u8 = @intFromBool(pp == 3);
+                    if (insn.isReg()) {
+                        const d_reg = if (is_store) insn.rmField() else insn.regField();
+                        const s_reg = if (is_store) insn.regField() else insn.rmField();
+                        return vecOpEnc(d_reg, d_reg, s_reg, false, 0, .fp_s, 8 | (f64b << 2), insn.len, off);
+                    } else if (encodeMem(insn, next_raw, false)) |me| {
+                        return .{
+                            .op = .{
+                                .h = if (is_store) .store_v else .load_v,
+                                .d = insn.regField(),
+                                .e = me.e,
+                                .sz = if (f64b != 0) 8 else 4,
+                                .len = insn.len,
+                                .aux = me.idx_seg,
+                                .off = off,
+                                .imm = me.disp,
+                            },
+                            .ends = false,
+                        };
+                    }
+                } else if (valid_pp) {
                     if (insn.isReg()) {
                         const d_reg = if (is_store) insn.rmField() else insn.regField();
                         const s_reg = if (is_store) insn.regField() else insn.rmField();
@@ -629,6 +669,26 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                             .ends = false,
                         };
                     }
+                }
+            },
+            0x58, 0x59, 0x5c, 0x5e => if (pp >= 2) {
+                if (insn.isReg()) {
+                    return fpScalarEnc(insn.regField(), insn.regField(), insn.rmField(), false, insn.op, pp, insn.len, off);
+                } else if (encodeMem(insn, next_raw, false)) |me| {
+                    // addss xmm, m32 and the like: a scalar load_v with sz bit 6 set, the operation in aux bits 6-7
+                    return .{
+                        .op = .{
+                            .h = .load_v,
+                            .d = insn.regField(),
+                            .e = me.e,
+                            .sz = 0x40 | @as(u8, if (pp == 3) 8 else 4),
+                            .len = insn.len,
+                            .aux = (@as(u8, @truncate(fpScalarKind(insn.op))) << 6) | me.idx_seg,
+                            .off = off,
+                            .imm = me.disp,
+                        },
+                        .ends = false,
+                    };
                 }
             },
             0x54, 0x55, 0x56, 0x57, 0xdb, 0xdf, 0xeb, 0xef => if (insn.isReg()) {
@@ -777,7 +837,31 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         const is_store = insn.op == 0x11 or insn.op == 0x29 or insn.op == 0x7f;
                         const aligned = insn.op == 0x28 or insn.op == 0x29 or ((insn.op == 0x6f or insn.op == 0x7f) and pp == 1);
                         const valid_pp = if (insn.op == 0x6f or insn.op == 0x7f) (pp == 1 or pp == 2) else (pp <= 1);
-                        if (valid_pp) {
+                        if (insn.op <= 0x11 and pp >= 2) {
+                            // vmovss / vmovsd: register forms take the upper lanes from vvvv; a load zeroes to bit 255.
+                            const f64b: u8 = @intFromBool(pp == 3);
+                            if (insn.isReg()) {
+                                const d_reg = if (is_store) insn.rmField() else insn.regField();
+                                const s_reg = if (is_store) insn.regField() else insn.rmField();
+                                return vecOpEnc(d_reg, insn.vex_vvvv, s_reg, true, 0, .fp_s, 8 | (f64b << 2), insn.len, off);
+                            } else if (insn.vex_vvvv == 0) {
+                                if (encodeMem(insn, next_raw, false)) |me| {
+                                    return .{
+                                        .op = .{
+                                            .h = if (is_store) .store_v else .load_v,
+                                            .d = insn.regField(),
+                                            .e = me.e,
+                                            .sz = (@as(u8, 1) << 7) | (if (f64b != 0) @as(u8, 8) else 4),
+                                            .len = insn.len,
+                                            .aux = me.idx_seg,
+                                            .off = off,
+                                            .imm = me.disp,
+                                        },
+                                        .ends = false,
+                                    };
+                                }
+                            }
+                        } else if (valid_pp) {
                             if (insn.isReg()) {
                                 const d_reg = if (is_store) insn.rmField() else insn.regField();
                                 const s_reg = if (is_store) insn.regField() else insn.rmField();
@@ -798,6 +882,9 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                                 };
                             }
                         }
+                    },
+                    0x58, 0x59, 0x5c, 0x5e => if (pp >= 2 and insn.isReg()) {
+                        return fpScalarEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.op, pp, insn.len, off);
                     },
                     0x54, 0x55, 0x56, 0x57, 0xdb, 0xdf, 0xeb, 0xef => if (insn.isReg()) {
                         const is_int = insn.op >= 0xdb;
