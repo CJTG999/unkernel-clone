@@ -453,7 +453,7 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   empty `blockIO` (crun then wants the io controller; the UP kernel's
   cgroup2 has only pids). So containers can open any device node they
   make, and Docker drops `--memory` with a warning. The SMP kernel (2 or
-  more CPUs) has bpf(2) and the cpuset, cpu and memory controllers
+  more CPUs) has a bpf(2) for device filters and the cpuset, cpu and memory controllers
   (config.md); Docker has not been run on it. On the default bridge, `-p` publishes
   a container port on the Debian guest, where the shell and the page's
   Preview can reach it on loopback. Explicit `--network host` uses the

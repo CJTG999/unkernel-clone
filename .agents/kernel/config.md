@@ -135,35 +135,38 @@
 - A Kubernetes node, in `kw_smp.config` only (k3s does not start without
   the cpuset controller, which needs SMP), so the UP kernel stays as it
   is: the cgroup v2 memory, CPU and cpuset controllers with CPU limits
-  (MEMCG, CGROUP_SCHED, CFS_BANDWIDTH, CPUSETS); BPF_SYSCALL and
-  CGROUP_BPF (runc's device filter; a generic patch leaves BPF arena maps
-  out with VMALLOC_FLAT, whose missing `get_vm_area` they import
-  otherwise); KEYS (the kubelet sets `kernel.keys` sysctls);
-  BRIDGE_NETFILTER, IP_NF_IPTABLES with IP_NF_TARGET_REJECT, the MARK,
-  comment and statistic xtables (kube-proxy: without statistic, a service
-  with two endpoints fails every rule it loads), NFT_CT and NFT_MASQ,
-  NF_CONNTRACK_PROCFS; VXLAN (flannel's default backend across machines).
-  The SMP `vmlinux32.wasm` grows 1,296,750 bytes (9,789,485 to
-  11,086,235), +459,652 gzip -n -9, three Wasm pages to the minimum of
-  `env.memory` (183 to 186), no new imports; of that, BPF is about 70%
-  (verifier 344 KB and BTF 155 KB of objects). The bundle's SMP patch
-  grows from 1.58 to 2.61 MB (the bundle +1.03 MB raw, +642 KB gzip),
-  and making the SMP kernel from it takes about 15 ms more. MEMCG puts
-  `memcg_data` in every `struct page` (FLATMEM: the whole memmap at
-  boot), 4.2 MiB less RAM at 2 GiB. Boot to a first command on 2 CPUs
-  561 to 584 ms (median of 7, Alpine); the kernel's own init within 2 ms.
-  Checked on 2 CPUs: the controllers `cpuset cpu memory pids`, the
-  conntrack table, a VXLAN link (2026-11-30, LLVM 22.1.8 and Binaryen
-  133). Runtime cost (memcg charging, the ingress and egress hooks BPF
-  turns on) is not measured.
+  (MEMCG, CGROUP_SCHED, CFS_BANDWIDTH, CPUSETS); BPF_CGDEV_ONLY, a bpf(2)
+  for runc's device filter and nothing else (a generic patch: cgroup
+  device programs on the interpreter, with a verifier of their own, no
+  maps or helpers; BPF_SYSCALL with CGROUP_BPF instead costs 938 KB more,
+  332 KB gzip, mostly the verifier and BTF); KEYS (the kubelet sets
+  `kernel.keys` sysctls); BRIDGE_NETFILTER, IP_NF_IPTABLES with
+  IP_NF_TARGET_REJECT, the MARK, comment and statistic xtables
+  (kube-proxy: without statistic, a service with two endpoints fails
+  every rule it loads), NFT_CT and NFT_MASQ, NF_CONNTRACK_PROCFS; VXLAN
+  (flannel's default backend across machines). The SMP `vmlinux32.wasm`
+  grows 358,629 bytes (9,789,485 to 10,148,114), +127,612 gzip -n -9, one
+  Wasm page to the minimum of `env.memory` (183 to 184), no new imports.
+  The bundle's SMP patch grows from 1.58 to 2.14 MB (0.87 to 0.93 MB
+  gzip; the bundle 4.90 to 4.97 MB gzip). MEMCG puts `memcg_data` in
+  every `struct page` (FLATMEM: the whole memmap at 2 GiB, 56 to 64
+  bytes, with no padding to reuse), 4.2 MiB less RAM at 2 GiB; SPARSEMEM
+  would not help with one memory range. Boot to a first command on 2
+  CPUs as on main (505 against 510 ms, median of 7, Alpine; the machine
+  was busy). Checked on 2 CPUs: the controllers
+  `cpuset cpu memory pids`, a runc container on cgroup v2 (`/dev/null`
+  works, a block device node it makes is EPERM), the device program's
+  load, attach, query, deny and detach, the conntrack table, a VXLAN link
+  (2026-11-30, LLVM 22.1.8 and Binaryen 133). Runtime cost (memcg
+  charging) is not measured.
 - `FRAME_WARN=3072`: clang's wasm backend gives each variadic call its own
   16-byte stack slot (`snmp_seq_show` 2304 bytes, all others under 1024).
   The kernel builds without warnings; keep it that way.
 
 ## What is off
 
-- IPV6, modules, swap and kallsyms are off; BPF_SYSCALL and KEYS are off
-  in the UP kernel (the SMP kernel has them, above). SECCOMP and SECCOMP_FILTER are on (filters run on the BPF
+- IPV6, modules, swap, kallsyms and BPF_SYSCALL are off (the SMP kernel
+  has BPF_CGDEV_ONLY, above); KEYS is off in the UP kernel. SECCOMP and SECCOMP_FILTER are on (filters run on the BPF
   interpreter; syscalls a filter always allows skip it).
 - IKCONFIG/IKCONFIG_PROC: clang crashes on `kernel/configs.o`.
 

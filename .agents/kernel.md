@@ -45,7 +45,8 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 - One patch per piece, in this order: generic changes (Joel's two, stock
   LLVM, the mm changes (`VMALLOC_FLAT`, percpu-km with it, BPF arena
   maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
-  for callers in the kernel), 9p `metatimeout`, the kthread park
+  for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
+  device filters only), 9p `metatimeout`, the kthread park
   points, the random vmfork reseed, the sched, kthread, workqueue and
   csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
@@ -459,7 +460,7 @@ the quick loop and never builds SMP.
   `base.cpio` (uncompressed: `--no-gzip` in `bundle_base`), its command
   line and the data disk template in custom sections (`unkernel.initrd`,
   `unkernel.cmdline`, `unkernel.datadisk`), and `unkernel.kernel.smp.kwpatch`, a patch from the
-  UP kernel to the SMP one (`tools/kwdiff.mjs`, 1.3 MiB) that the runtime
+  UP kernel to the SMP one (`tools/kwdiff.mjs`, 2.0 MiB) that the runtime
   applies when asked for more than one CPU (js.md, CPU threads). There is
   no wasm64 bundle. bundle.mjs refuses two kernels that are not the UP and
   SMP builds of one tree: their banners must differ only in `SMP`, kwemu's
