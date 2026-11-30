@@ -110,7 +110,7 @@ pub fn build(b: *std.Build) void {
         if (b.args) |args| run_inventory.addArgs(args);
         b.step("isa-audit", "Audit independent x64/i386 encoding representatives from an Intel XED TSV").dependOn(&run_inventory.step);
     }
-    const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod);
+    const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod, stats);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
     // compiler-rt: the x86 front end's 128-bit and x87 arithmetic.
     lib_wasm.bundle_compiler_rt = true;
@@ -119,7 +119,7 @@ pub fn build(b: *std.Build) void {
     obj_wasm.bundle_compiler_rt = true;
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm.getEmittedBin(), "kwemu.o").step);
     b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/kw_emu.h"), "kw_emu.h").step);
-    const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod) });
+    const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod, stats) });
     b.getInstallStep().dependOn(&b.addInstallArtifact(lib_native, .{ .dest_dir = .{ .override = .{ .custom = "lib/native" } } }).step);
 
     // Test harness ("kernel" driving the C ABI only), native and wasm64,
@@ -131,17 +131,17 @@ pub fn build(b: *std.Build) void {
     const lib_wasm_jit = if (jit) lib_wasm else b.addLibrary(.{
         .name = "kwemu-jit",
         .linkage = .static,
-        .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod),
+        .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, stats),
     });
     lib_wasm_jit.bundle_compiler_rt = true;
-    const hl: HarnessLibs = .{ .native = native, .wasm64 = wasm64, .optimize = optimize, .lib_optimize = lib_optimize, .kw_h_native = kw_h_native, .kw_h_wasm = kw_h_wasm, .opts = kw_opts_mod, .opts_jit = kw_opts_jit_mod, .lib_native = lib_native, .lib_wasm = lib_wasm, .lib_wasm_jit = lib_wasm_jit };
+    const hl: HarnessLibs = .{ .stats = stats, .native = native, .wasm64 = wasm64, .optimize = optimize, .lib_optimize = lib_optimize, .kw_h_native = kw_h_native, .kw_h_wasm = kw_h_wasm, .opts = kw_opts_mod, .opts_jit = kw_opts_jit_mod, .lib_native = lib_native, .lib_wasm = lib_wasm, .lib_wasm_jit = lib_wasm_jit };
     for (addHarnesses(b, hl, "kwemu-harness", harness_a64)) |h| b.installArtifact(h);
     const x64_harnesses = addHarnesses(b, hl, "kwemu-x64-harness", harness_x64);
     const x64_install = b.step("install-x64", "Install the x86 test harnesses and guests (zig build test-x64 runs them)");
     for (x64_harnesses) |h| x64_install.dependOn(&b.addInstallArtifact(h, .{}).step);
     // The object a kernel links with the JIT (kernel/build.sh's default), so
     // that test/a64-test.mjs can check its imports too.
-    const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod) });
+    const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, stats) });
     obj_wasm_jit.bundle_compiler_rt = true;
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm_jit.getEmittedBin(), "kwemu-jit.o").step);
 
@@ -166,6 +166,7 @@ pub fn build(b: *std.Build) void {
             .cpu_features_add = std.Target.x86.featureSet(&.{ .aes, .sha, .pclmul, .rdrnd, .rdseed, .fsgsbase, .xsaveopt, .xsavec }),
         });
         for (x64_guests) |name| addX64Guest(b, x64_install, x64_target, "x64", name, b.fmt("test/guest/x64/{s}.c", .{name}));
+        addX64Guest(b, x64_install, x64_target, "x64", "kbench", "test/guest/kbench.c");
         addEd25519Guest(b, x64_install, x64_target, "x64");
         const i386_target = b.resolveTargetQuery(.{
             .cpu_arch = .x86,
@@ -175,6 +176,7 @@ pub fn build(b: *std.Build) void {
             .cpu_features_add = std.Target.x86.featureSet(&.{ .sse, .sse2, .sse3, .ssse3, .sse4_1, .sse4_2, .avx, .avx2, .fma, .f16c, .bmi, .bmi2, .aes, .sha, .pclmul, .popcnt, .lzcnt, .movbe, .xsave, .xsaveopt, .xsavec }),
         });
         for (i386_guests) |name| addX64Guest(b, x64_install, i386_target, "i386", name, b.fmt("test/guest/i386/{s}.c", .{name}));
+        addX64Guest(b, x64_install, i386_target, "i386", "kbench", "test/guest/kbench.c");
         addX64Guest(b, x64_install, i386_target, "i386", "isa-audit", "test/guest/x64/isa-audit.c");
         addX64Guest(b, x64_install, i386_target, "i386", "fp-audit", "test/guest/x64/fp-audit.c");
         addX64Guest(b, x64_install, i386_target, "i386", "rng-audit", "test/guest/x64/rng-audit.c");
@@ -262,6 +264,8 @@ pub fn build(b: *std.Build) void {
     // x86-64 and i386: unit tests, and the guests under kwemu against this
     // machine's CPU (an x86 host).
     const test_x64_step = b.step("test-x64", "Run the x86 unit tests (native, and wasm64 with the JIT) and the x86-64/i386 guests against this x86 machine's CPU");
+    const test_x64_units = b.step("test-x64-unit", "Run the native and Wasm x86 unit tests, with and without host SIMD");
+    test_x64_step.dependOn(test_x64_units);
     {
         const unit_x64 = b.addTest(.{
             .name = "x64-unit",
@@ -304,9 +308,9 @@ pub fn build(b: *std.Build) void {
         x64_e2e.step.dependOn(b.getInstallStep());
         x64_e2e.step.dependOn(x64_install);
         x64_e2e.has_side_effects = true;
-        test_x64_step.dependOn(&b.addRunArtifact(unit_x64).step);
-        test_x64_step.dependOn(&unit_x64_wasm_run.step);
-        test_x64_step.dependOn(&unit_x64_wasm_nosimd.step);
+        test_x64_units.dependOn(&b.addRunArtifact(unit_x64).step);
+        test_x64_units.dependOn(&unit_x64_wasm_run.step);
+        test_x64_units.dependOn(&unit_x64_wasm_nosimd.step);
         test_x64_step.dependOn(&x64_e2e.step);
     }
 }
@@ -330,6 +334,7 @@ fn harnessOptions(b: *std.Build, x64: bool) *std.Build.Module {
 }
 
 const HarnessLibs = struct {
+    stats: bool,
     native: std.Build.ResolvedTarget,
     wasm64: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
@@ -361,7 +366,7 @@ fn addHarnesses(b: *std.Build, l: HarnessLibs, name: []const u8, which: *std.Bui
             .root_source_file = b.path("src/emu/harness_wasm.zig"),
             .target = l.wasm64,
             .optimize = l.lib_optimize,
-            .strip = l.lib_optimize != .Debug,
+            .strip = l.lib_optimize != .Debug and !l.stats,
             .imports = &.{ .{ .name = "kw_h", .module = l.kw_h_wasm }, .{ .name = "kwemu_options", .module = l.opts }, .{ .name = "harness_options", .module = which } },
         }),
     });
@@ -374,7 +379,7 @@ fn addHarnesses(b: *std.Build, l: HarnessLibs, name: []const u8, which: *std.Bui
             .root_source_file = b.path("src/emu/harness_wasm.zig"),
             .target = l.wasm64,
             .optimize = l.lib_optimize,
-            .strip = l.lib_optimize != .Debug,
+            .strip = l.lib_optimize != .Debug and !l.stats,
             .imports = &.{ .{ .name = "kw_h", .module = l.kw_h_wasm }, .{ .name = "kwemu_options", .module = l.opts_jit }, .{ .name = "harness_options", .module = which } },
         }),
     });
@@ -395,14 +400,14 @@ fn kwHeader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     return tc.createModule();
 }
 
-fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kw_h: *std.Build.Module, opts: *std.Build.Module) *std.Build.Module {
+fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kw_h: *std.Build.Module, opts: *std.Build.Module, stats: bool) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("src/libkwemu.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,
         .stack_protector = false,
-        .strip = optimize != .Debug,
+        .strip = optimize != .Debug and !stats,
         .imports = &.{ .{ .name = "kw_h", .module = kw_h }, .{ .name = "kwemu_options", .module = opts } },
     });
 }

@@ -211,10 +211,10 @@ pub const JitStats = extern struct {
     hb_gen: [40]u64 = @splat(0),
     /// How compiled code is entered and left, regions included (see jc.Jx).
     jx: [64]u64 = @splat(0),
-    /// `generic` ops by word with the Rd and Rn fields cleared (A64,
-    /// `countGenWord`): `gen_words_n` open-addressed entries of three words
-    /// (the key | 1 << 32, executions, of those calls from compiled code);
-    /// the last entry counts what finds no free entry.
+    /// Generic operations: A64 words with Rd/Rn cleared (tag 1 << 32),
+    /// or x86 encoding families (tag 2 << 32). Open-addressed triples hold
+    /// the tagged key, interpreted executions and calls from compiled code.
+    /// The last entry counts what finds no free entry.
     gen_words: [3 * gen_words_n]u64 = @splat(0),
 };
 

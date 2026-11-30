@@ -43,6 +43,9 @@ pub const H = enum(u8) {
     step_cross,
     trap_ill,
     goto,
+    alu_m,
+    jmp_m,
+    call_m,
 };
 
 pub const BitKind = enum(u8) {
@@ -418,8 +421,10 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             },
             0xc1, 0xd1, 0xd3 => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
-                if (sub >= 4) {
-                    const kind: u8 = if (sub == 5) 1 else if (sub == 7) 2 else 0;
+                if (sub <= 1 or sub >= 4) {
+                    // 0/1/2: SHL/SHR/SAR; 3/4: ROL/ROR. Rotates preserve
+                    // SZAP, unlike shifts; both mask the count to 5/6 bits.
+                    const kind: u8 = if (sub <= 1) 3 + @as(u8, sub) else if (sub == 5) 1 else if (sub == 7) 2 else 0;
                     if (insn.op == 0xd3) {
                         return .{
                             .op = .{ .h = .shift_rc, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = kind, .off = off },
@@ -472,6 +477,14 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         .ends = true,
                     };
                 }
+            } else if (!insn.p_66 or !insn.is_compat) {
+                const sub: u3 = @truncate((insn.modrm >> 3) & 7);
+                if (sub == 2 or sub == 4) {
+                    if (encodeMem(insn, next_raw, false)) |me| return .{
+                        .op = .{ .h = if (sub == 2) .call_m else .jmp_m, .e = me.e, .sz = if (insn.is_compat) 32 else 64, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+                        .ends = true,
+                    };
+                }
             },
             0x01,
             0x03,
@@ -489,15 +502,22 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0x33,
             0x39,
             0x3b,
-            => if (insn.isReg() and !insn.p_lock and (insn.op_size == 32 or insn.op_size == 64)) {
+            => if (!insn.p_lock and (insn.op_size == 32 or insn.op_size == 64)) {
                 const opk: u8 = @truncate((insn.op >> 3) & 7);
                 const to_reg = (insn.op & 2) != 0;
-                const dst_r = if (to_reg) insn.regField() else insn.rmField();
-                const src_r = if (to_reg) insn.rmField() else insn.regField();
-                return .{
-                    .op = .{ .h = .alu_rr, .d = dst_r, .e = src_r, .sz = insn.op_size, .len = insn.len, .aux = opk, .off = off },
-                    .ends = false,
-                };
+                if (insn.isReg()) {
+                    const dst_r = if (to_reg) insn.regField() else insn.rmField();
+                    const src_r = if (to_reg) insn.rmField() else insn.regField();
+                    return .{
+                        .op = .{ .h = .alu_rr, .d = dst_r, .e = src_r, .sz = insn.op_size, .len = insn.len, .aux = opk, .off = off },
+                        .ends = false,
+                    };
+                } else if (to_reg) {
+                    if (encodeMem(insn, next_raw, false)) |me| return .{
+                        .op = .{ .h = .alu_m, .d = @as(u8, insn.regField()) | (opk << 4), .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+                        .ends = false,
+                    };
+                }
             },
             0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d => if (insn.op_size == 32 or insn.op_size == 64) {
                 const opk: u8 = @truncate((insn.op >> 3) & 7);

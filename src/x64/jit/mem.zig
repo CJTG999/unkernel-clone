@@ -22,6 +22,7 @@ pub const kinds = [_]H{
     .pop_r,
     .load_v,
     .store_v,
+    .alu_m,
 };
 
 pub const Ext = struct {};
@@ -30,13 +31,13 @@ const lt0 = cm.l_mem;
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .lea_m, .load_u, .load_s, .store_r, .push_r, .pop_r => true,
+        .lea_m, .load_u, .load_s, .store_r, .push_r, .pop_r, .alu_m => true,
         .load_v, .store_v => true,
         else => false,
     };
 }
 
-fn memAddrUse(o: Op) Use {
+pub fn memAddrUse(o: Op) Use {
     var rb: u16 = 0;
     const base_code: u8 = o.e & 0x1f;
     const idx_code: u8 = o.aux & 0x1f;
@@ -48,6 +49,16 @@ fn memAddrUse(o: Op) Use {
     };
 }
 
+/// Read a scalar operand without changing any architectural register or
+/// flags. A failed check hands back before the instruction executes.
+pub fn loadScalar(e: *Emit, o: Op, at: At, size: u64) void {
+    emitVaRaw(e, o, cm.l_va);
+    segmentCheck(e, at, memorySegment(o), size, false);
+    alignmentCheck(e, at, size);
+    e.tlbCheck(at.k, at.pc, jc.tlb_r_off, size);
+    e.mem(if (size == 4) W.i64_load32_u else W.i64_load, 0, 0);
+}
+
 pub fn usage(o: Op) Use {
     return switch (o.h) {
         .lea_m => memAddrUse(o).with(.{ .write = cm.xbit(o.d) }),
@@ -57,6 +68,14 @@ pub fn usage(o: Op) Use {
         .pop_r => .{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP) | cm.xbit(o.d), .flags_read = true },
         .load_v => memAddrUse(o).with(.{ .vwrite = cm.vbit(o.d) }),
         .store_v => memAddrUse(o).with(.{ .vread = cm.vbit(o.d) }),
+        .alu_m => memAddrUse(o).with(.{
+            .read = cm.xbit(o.d & 15),
+            .write = if (o.d >> 4 == 7) 0 else cm.xbit(o.d & 15),
+            // A fault must expose the flags preceding the load, including
+            // a preceding lazy producer even when this op overwrites them.
+            .flags_read = true,
+            .flags_write = true,
+        }),
         else => unreachable,
     };
 }
@@ -285,6 +304,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 }
             }
             cm.setGprSized(e, o.d, o.sz);
+        },
+        .alu_m => {
+            const size: u64 = o.sz >> 3;
+            loadScalar(e, o, at, size);
+            e.set(lt0);
+            jit.alu.emitAluCore(e, @truncate(o.d >> 4), o.sz, o.d & 15, null, lt0);
         },
         .store_r => {
             const wlog: u2 = @truncate(o.aux >> 6);

@@ -12,6 +12,34 @@ const Op = ops.Op;
 const Cpu = kwemu.Cpu;
 const Regs = c.Regs;
 
+fn countGeneric(cpu: *Cpu, insn: d.Insn, from_jit: bool) void {
+    if (!kwemu.stats_on) return;
+    kwemu.count(cpu, "generic_ops", 1);
+    // Group by encoding family and register/memory form, without operand
+    // values. Unlike A64, x86 register fields have no fixed bit positions.
+    const raw: u32 = @as(u32, @intFromEnum(insn.map)) << 8 | insn.op |
+        @as(u32, @intFromBool(insn.is_vex)) << 10 |
+        @as(u32, insn.vex_pp) << 11 |
+        @as(u32, @intFromBool(insn.p_66)) << 13 |
+        @as(u32, @intFromBool(insn.p_f2)) << 14 |
+        @as(u32, @intFromBool(insn.p_f3)) << 15 |
+        @as(u32, @intFromBool(insn.isReg())) << 16 |
+        @as(u32, (insn.modrm >> 3) & 7) << 17;
+    const key = @as(u64, raw) | 2 << 32;
+    const table = &cpu.priv.stats.jit.gen_words;
+    var i: usize = @intCast((raw *% 0x9e37_79b1) >> 24);
+    for (0..16) |_| {
+        if (i == kwemu.gen_words_n - 1) i = 0;
+        if (table[3 * i] == 0) table[3 * i] = key;
+        if (table[3 * i] == key) {
+            table[3 * i + 1 + @intFromBool(from_jit)] += 1;
+            return;
+        }
+        i += 1;
+    }
+    table[3 * (kwemu.gen_words_n - 1) + 1 + @as(usize, @intFromBool(from_jit))] += 1;
+}
+
 pub const Next = enum { done, side, fault, trap, cross };
 
 pub const Result = struct {
@@ -117,11 +145,28 @@ inline fn calcEa(s: c.St, op: Op) u64 {
     return c.segmentAddress(s, segment, addr);
 }
 
+fn branchTarget(s: c.St, op: Op) c.Error!u64 {
+    if (op.h == .jmp_r or op.h == .call_r) return c.maskVa(s.r, s.r.gpr[op.d]);
+    const va = calcEa(s, op);
+    return if (op.sz == 32) try c.readMem(s, u32, va) else try c.readMem(s, u64, va);
+}
+
 inline fn execShiftOp(r: *Regs, op_d: u8, kind: u8, size: u8, raw_cnt: u64) void {
     const mask_cnt: u64 = if (size == 64) 63 else 31;
     const count: u8 = @intCast(raw_cnt & mask_cnt);
     if (count == 0) {
         if (size == 32) r.gpr[op_d] &= 0xffff_ffff;
+        return;
+    }
+    if (kind >= 3) {
+        const old = r.gpr[op_d];
+        const v = if (size == 32)
+            @as(u64, if (kind == 3) std.math.rotl(u32, @truncate(old), count) else std.math.rotr(u32, @truncate(old), count))
+        else if (kind == 3) std.math.rotl(u64, old, count) else std.math.rotr(u64, old, count);
+        writeGprSized(r, op_d, size, v);
+        const cf = if (kind == 3) (v & 1) else (v >> @intCast(size - 1));
+        const of = if (kind == 3) (v >> @intCast(size - 1)) ^ cf else (v >> @intCast(size - 1)) ^ (v >> @intCast(size - 2));
+        r.rflags = (r.rflags & ~(c.CF | c.OF)) | cf | (if (count == 1) (of & 1) << 11 else 0);
         return;
     }
     const m = widthMask(size);
@@ -594,6 +639,7 @@ pub fn runOps(
 
     while (true) {
         c.beginInstruction(s);
+        if (kwemu.stats_on) cpu.priv.stats.op_hist[@intFromEnum(o[0].h)] += 1;
         switch (o[0].h) {
             .nop => {},
             .mov_rr => {
@@ -619,6 +665,17 @@ pub fn runOps(
             .alu_ri => {
                 const res = alu.aluOp(r, @truncate(o[0].aux), r.gpr[o[0].d], o[0].imm, o[0].sz);
                 if (res.write) writeGprSized(r, o[0].d, o[0].sz, res.val);
+            },
+            .alu_m => {
+                const op = o[0];
+                const va = calcEa(s, op);
+                const value: u64 = if (op.sz == 32)
+                    c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap)
+                else
+                    c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap);
+                const dst = op.d & 15;
+                const result = alu.aluOp(r, @truncate(op.d >> 4), r.gpr[dst], value, op.sz);
+                if (result.write) writeGprSized(r, dst, op.sz, result.val);
             },
             .test_rr => {
                 alu.setLogicFlags(r, r.gpr[o[0].d] & r.gpr[o[0].e], o[0].sz);
@@ -862,8 +919,8 @@ pub fn runOps(
                 }
                 return .{ .next = .done, .op = o, .left = cap };
             },
-            .jmp_r => {
-                const tgt = c.maskVa(r, r.gpr[o[0].d]);
+            .jmp_r, .jmp_m => {
+                const tgt = branchTarget(s, o[0]) catch |err| return accessError(s, err, o, cap);
                 if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                 const tgt_key = tgt | (@as(u64, @intFromBool(is_compat)) << 63);
                 if (tgt_key == block_key and cap >= ninsn and tier.quiet(cpu)) {
@@ -874,9 +931,9 @@ pub fn runOps(
                 r.rip = tgt;
                 return .{ .next = .done, .op = o, .left = cap };
             },
-            .call_r => {
+            .call_r, .call_m => {
                 const step: u64 = o[0].sz >> 3;
-                const tgt = c.maskVa(r, r.gpr[o[0].d]);
+                const tgt = branchTarget(s, o[0]) catch |err| return accessError(s, err, o, cap);
                 if (!c.validBranchTarget(r, tgt)) return accessError(s, error.GeneralProtection, o, cap);
                 const ret_pc = c.maskVa(r, vpage + o[0].off + o[0].len);
                 const new_sp = c.maskVa(r, r.gpr[c.RSP] -% step);
@@ -908,6 +965,7 @@ pub fn runOps(
                     _ = c.ill(s, 0);
                     return .{ .next = .trap, .op = o, .left = cap };
                 };
+                countGeneric(cpu, insn, false);
                 const ex = d.execInsn(s, insn, next_va) catch |err| return accessError(s, err, o, cap);
                 switch (ex) {
                     .next => {
@@ -962,6 +1020,7 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     const raw_base: [*]const u8 = @ptrCast(first_op + b.n);
     var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
     const insn = d.decode(&rr, r.is_compat != 0) catch return 1;
+    countGeneric(cpu, insn, true);
     const is_trap = switch (insn.map) {
         .one => insn.op == 0xcc or insn.op == 0xcd or insn.op == 0xce or insn.op == 0xf4,
         .of => insn.op == 0x05 or insn.op == 0x0b or insn.op == 0x34 or insn.op == 0xb9 or insn.op == 0xff,

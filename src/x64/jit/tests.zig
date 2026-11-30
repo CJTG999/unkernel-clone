@@ -1079,6 +1079,148 @@ test "x64 jit: regression edge cases (shift-1 OF, sbb signed Jcc, generic loop e
     }
 }
 
+test "x64 jit: ROL/ROR counts, flag preservation, lazy inputs and CL destination alias" {
+    const values = [_]u64{ 0, 1, 0xffff_ffff_ffff_ffff, 0x8000_0000_0000_0001, 0xffff_ffff_8000_0000, 0x1234_5678_9abc_def0 };
+    const counts = [_]u8{ 0, 1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 255 };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for ([_]u8{ 32, 64 }) |width| {
+            if (compat and width == 64) continue;
+            for ([_]u8{ 0, 1 }) |direction| for ([_]u8{ 0, 1 }) |dst| for ([_]bool{ false, true }) |cl| for ([_]bool{ false, true }) |lazy| for (counts) |count| {
+                var bytes: [16]u8 = undefined;
+                var n: usize = 0;
+                if (lazy) {
+                    // ADD edx,ebx makes SZAP lazy before the partial flag writer.
+                    bytes[n..][0..2].* = .{ 0x01, 0xda };
+                    n += 2;
+                }
+                if (width == 64) {
+                    bytes[n] = 0x48;
+                    n += 1;
+                }
+                bytes[n] = if (cl) 0xd3 else 0xc1;
+                bytes[n + 1] = 0xc0 | (direction << 3) | dst;
+                n += 2;
+                if (!cl) {
+                    bytes[n] = count;
+                    n += 1;
+                }
+                bytes[n] = 0xcc;
+                n += 1;
+                for (&ms) |*m| m.code(0x10000, bytes[0..n]);
+                for (values) |value| for ([_]u64{ 0x202, 0xad7 }) |flags| {
+                    for (&ms) |*m| {
+                        var regs: Regs = .{};
+                        // Retain the mode's segment caches established by init.
+                        if (compat) {
+                            regs = m.regs;
+                            regs.gpr = @splat(0);
+                        }
+                        regs.rip = 0x10000;
+                        regs.rflags = flags;
+                        regs.gpr[state.RBX] = 0x7fff_ffff;
+                        regs.gpr[state.RDX] = 1;
+                        regs.gpr[state.RCX] = count;
+                        regs.gpr[dst] = if (cl and dst == state.RCX) (value & ~@as(u64, 255)) | count else value;
+                        m.regs = regs;
+                    }
+                    const a = ms[0].run(100);
+                    const b = ms[1].runRef(100);
+                    try expectEqMachines(&ms[0], &ms[1], a, b);
+                };
+            };
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
+
+test "x64 jit: memory-source ALU preserves aliases, carry and fault state" {
+    for ([_]bool{ false, true }) |compat| for ([_]u8{ 32, 64 }) |width| {
+        if (compat and width == 64) continue;
+        for (0..8) |operation| for (0..6) |scenario| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.mapData(0x20000, 1, PTE_R | PTE_W);
+                const data = m.bytes((m.slot(0x20000).* >> 10) << 12);
+                @memset(data, 0xff);
+                var bytes: [16]u8 = undefined;
+                // Lazy ADD flags must be available to ADC/SBB, and must
+                // survive a fault in any of the eight memory-source ops.
+                bytes[0..2].* = .{ 0x01, 0xda };
+                var n: usize = 2;
+                if (width == 64) {
+                    bytes[n] = 0x48;
+                    n += 1;
+                }
+                bytes[n] = 0x03 + @as(u8, @intCast(operation)) * 8;
+                bytes[n + 1] = if (scenario == 5) 0x3f else 0x07; // dst==base (RDI), or RAX
+                bytes[n + 2] = 0xcc;
+                m.code(0x10000, bytes[0 .. n + 3]);
+                m.regs.rip = 0x10000;
+                m.regs.rflags = 0x202 | (if (scenario == 4) @as(u64, 0x40000) else 0);
+                m.regs.gpr[state.RAX] = 0xffff_ffff_8000_0000;
+                m.regs.gpr[state.RBX] = 0xffff_ffff;
+                m.regs.gpr[state.RDX] = 1;
+                m.regs.gpr[state.RDI] = switch (scenario) {
+                    1 => 0x20fff, // straddles into an unmapped page
+                    2 => 0x21000, // first byte unmapped
+                    3 => if (compat) 0xffff_fffd else 0x0000_7fff_ffff_fffd,
+                    4 => 0x20001, // AC fault with otherwise valid pages
+                    else => 0x20000,
+                };
+            }
+            const a = ms[0].run(100);
+            const b = ms[1].runRef(100);
+            try expectEqMachines(&ms[0], &ms[1], a, b);
+            if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        };
+    };
+}
+
+test "x64 jit: indirect memory branches preserve source, target and stack fault priority" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |call| for (0..8) |scenario| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x20000, 1, PTE_R | PTE_W);
+            m.setupStack(0x40000);
+            m.code(0x18000, &.{0xcc});
+            const stack_source = scenario == 5 or scenario == 7;
+            const bytes: []const u8 = if (stack_source)
+                (if (call) &.{ 0x01, 0xda, 0xff, 0x14, 0x24 } else &.{ 0x01, 0xda, 0xff, 0x24, 0x24 })
+            else
+                (if (call) &.{ 0x01, 0xda, 0xff, 0x17 } else &.{ 0x01, 0xda, 0xff, 0x27 });
+            m.code(0x10000, bytes);
+            m.regs.rip = 0x10000;
+            m.regs.rflags = 0xad7 | (if (scenario == 6) @as(u64, 0x40000) else 0);
+            m.regs.gpr[state.RBX] = 0xffff_ffff;
+            m.regs.gpr[state.RDX] = 1;
+            m.regs.gpr[state.RDI] = switch (scenario) {
+                1 => 0x21000,
+                2 => 0x20fff,
+                6 => 0x20001,
+                else => 0x20000,
+            };
+            const target: u64 = if (scenario == 3 and !compat) 0x0000_8000_0000_0000 else 0x18000;
+            const va = if (stack_source) m.regs.gpr[state.RSP] else m.regs.gpr[state.RDI];
+            if (scenario != 1 and scenario != 2) {
+                const page = m.bytes((m.slot(va).* >> 10) << 12);
+                const at: usize = @intCast(va & 0xfff);
+                if (compat) std.mem.writeInt(u32, page[at..][0..4], @truncate(target), .little) else std.mem.writeInt(u64, page[at..][0..8], target, .little);
+            }
+            if (scenario == 3 and compat) m.regs.seg_limit[1] = 0x17fff;
+            if (scenario == 4) m.slot(m.regs.gpr[state.RSP]).* &= ~PTE_W;
+            if (scenario == 7 and compat) m.regs.seg_attr[2] = 0;
+        }
+        const a = ms[0].run(100);
+        const b = ms[1].runRef(100);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    };
+}
+
 test "x64 jit: compatibility indirect targets honor CS limits before stack changes" {
     const cases = [_][]const u8{ &.{ 0xff, 0xe0 }, &.{ 0xff, 0xd0 }, &.{ 0xff, 0x27 }, &.{ 0xff, 0x17 }, &.{0xc3} };
     for (cases) |code| {

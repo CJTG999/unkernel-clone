@@ -1,0 +1,216 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Copyright (C) 2026 Jeremy Su -->
+
+# Native x86 performance investigation
+
+The native x86 front end retains the reference executor and uses the
+shared kwemu MMU, decoded block cache and Wasm JIT. Box64 is a comparison
+workload running through the AArch64 front end in the same kernel.
+It is never part of the native executor.
+
+The acceptance target is the fastest correct result from Box64 0.3.4 and
+0.4.3 for every comparable workload in upstream PR #100, while preserving
+startup and compatibility. This target is not yet met. The original
+maintainer's scripts and input files are unavailable; reconstructed
+workloads cover the published categories and sizes, but cannot establish
+an exact reproduction of that table. PR #111 and `test/x64-audit.md`
+define the correctness baseline.
+
+## Measurement rules
+
+Run builds and measurements on a physical x86-64 host. Use the same Node,
+guest executables, inputs, kernel configuration and runtime flags for
+each comparison. Keep timings separate from statistics and CPU profiling
+builds, whose counters measurably affect generic instruction execution.
+Do not run builds, audits or other benchmark jobs alongside a timed run.
+
+`x64-bench.mjs` measures the CPU harness without Linux. It checks stdout,
+exit status, guest instruction count and JIT errors against physical
+execution. Each sample uses a fresh Wasm instance. Round zero is retained
+as warmup; at least three measured rounds rotate variant order. Optional
+inspector profiles run in an additional round excluded from the median.
+`variableInstructions` is only for a workload with variable diagnostic
+output such as CoreMark's elapsed time; deterministic workloads must have
+identical retirement counts. `compareLines` selects validated outputs
+when a workload also prints elapsed time.
+
+`x86-kernel-bench.mjs` measures full guest processes. Every configured
+engine runs the same executable and input on every configured kernel.
+Each of three boots records first and immediately repeated executions;
+kernel and engine order rotate between boots. These labels describe this
+sequence, not a claim of completely cold host or guest caches. Box64's
+default cache behavior remains enabled in disposable guest RAM. Wrong
+output, a signal, a timeout or a kernel panic invalidates the sample.
+A configuration with any invalid sample is reported as `INVALID`;
+it cannot count as a speed win. Raw stdout hashes, stderr, timing samples,
+input hashes, specifications, Node/V8 versions and hardware are retained
+in JSON. Binary output, including gzip, is compared byte for byte.
+
+CoreMark must receive `0 0 0x66 3000`: setting `ITERATIONS` at build time
+does not prevent the argument-based port from auto-calibrating when
+invoked without arguments. Check both the reported iteration count and
+the list/matrix/state/final CRCs. A 3000-iteration elapsed time comparison
+does not claim an official CoreMark score when the minimum duration is
+not reached.
+
+## Reproduce the inputs
+
+Use Node 24, Zig 0.16.0, the project's patched linker/Binaryen toolchain,
+`dpkg-deb`, Git and Python 3. Prepare the normal base initramfs and two
+kernel binaries before measuring, and retain separate original and
+modified CPU harness installation prefixes. All paths below are relative
+to the checkout; choose output paths in the JSON specification explicitly.
+
+```sh
+zig build install-x64 --prefix vendor/perf-after
+test/x86-perf-image.py python:3.13-slim vendor/perf-python-amd64 --arch amd64
+test/x86-perf-image.py python:3.13-slim vendor/perf-python-arm64 --arch arm64
+test/x86-perf-image.py node:24-slim vendor/perf-node-amd64 --arch amd64
+test/x86-perf-prepare.sh vendor/perf-python-arm64
+python3 test/x86-perf-workloads.py vendor/build/x86-perf \
+  vendor/perf-python-amd64 vendor/perf-node-amd64 \
+  vendor/perf-baseline/kernel.wasm vendor/build/kernel/vmlinux32.wasm
+node test/x86-kernel-bench.mjs vendor/build/x86-perf/applications.json \
+  vendor/build/x86-perf/applications-results.json
+```
+
+The image downloader resolves official Docker Hub images without a
+container daemon or emulator and records the selected platform manifest
+in `.oci-manifest.json`. For another run of the same inputs, replace the
+mutable image tag with `python@sha256:...` or `node@sha256:...` from that
+record. Layer and configuration sizes and digests are verified. Extraction
+does not run package hooks. Existing unrelated output roots are rejected.
+The preparation script pins both Box64 Debian packages by SHA256 and
+CoreMark by source revision. Application inputs are deterministic and
+their actual bytes are hashed, including every regular file in the
+runtime roots. The benchmark copies files into RAM and uses no persistent
+guest disk. Guest `/bin/sh` in these disposable copies is an AArch64 shell
+so Box64 can run its host CPU discovery command; the spawn workload
+explicitly executes x86 dash.
+
+The selected platform manifests on 2026-12-01 were:
+
+| Root | Manifest SHA256 |
+| --- | --- |
+| python 3.13 slim, amd64 | `e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d` |
+| python 3.13 slim, arm64 | `23b1477718ab33f0a4ce93553ba085a09ac7ea65171c7f4af028a9aca223ab5d` |
+| node 24 slim, amd64 | `e0e989b967dacc279681ed81774b2ce9eeebbb0efb8e0c427573235bebf1eda1` |
+
+The generated application specification includes CoreMark 3000, gzip -6
+on 8 MiB, sha256sum on 4 MiB, numeric sort of 200,000 lines, Python integer
+and mixed library workloads, Node CPU and crypto workloads, Python and
+Node startup, and dash spawning 40 external `true` processes. It tests
+both Box64 releases with their defaults and with `DYNAREC_CALLRET=1`.
+This is an explicit set of measured settings, not an exhaustive search
+of Box64's configuration space.
+
+For a CPU-only comparison, write a specification such as:
+
+```json
+{
+  "rounds": 5,
+  "variants": [
+    { "name": "before-decoded", "mode": "decoded", "prefix": "vendor/perf-before" },
+    { "name": "before-jit", "mode": "jit", "prefix": "vendor/perf-before" },
+    { "name": "after-decoded", "mode": "decoded", "prefix": "vendor/perf-after" },
+    { "name": "after-jit", "mode": "jit", "prefix": "vendor/perf-after" }
+  ],
+  "workloads": [
+    { "name": "x64-sha", "elf": "vendor/build/x86-perf/assets/bench/kbench-x64", "args": ["sha", "1"] },
+    { "name": "i386-sha", "elf": "vendor/build/x86-perf/assets/bench/kbench-i386", "args": ["sha", "1"] }
+  ]
+}
+```
+
+```sh
+node test/x64-bench.mjs vendor/build/x86-perf/harness.json \
+  vendor/build/x86-perf/harness-results.json
+```
+
+Use a separate `-Dkwemu-stats=true` installation prefix and a `profiles`
+directory in the specification for diagnosis. Statistics builds preserve
+Wasm function names and report decoded operation and generic encoding
+families as well as compiled instruction and handback counts.
+
+## Measured execution paths
+
+2026-12-01: Intel Core Ultra 7 270K Plus, 24 logical CPUs, Node 24.21.0,
+Zig 0.16.0, LLVM 23.1.5, patched LLD 22.1.8 and Binaryen 133. Timing
+builds use ReleaseFast and no statistics. Portable kbench uses generic
+x86-64/i686, `-O2`, and disabled loop/SLP vectorization for both versions.
+The table shows five rotated measured rounds, median wall milliseconds,
+before and after register rotations, memory-source register ALU operations
+and memory-indirect branches were added to the decoded/JIT tiers.
+
+| Workload | Before decoded | After decoded | Before JIT | After JIT |
+| --- | ---: | ---: | ---: | ---: |
+| x64 mem 2 | 80.47 | 63.83 | 27.74 | 14.17 |
+| x64 fib 27 | 39.13 | 38.90 | 7.99 | 8.74 |
+| x64 sha 1 | 923.17 | 268.62 | 561.34 | 31.69 |
+| x64 interp 5 | 1076.17 | 714.63 | 665.49 | 253.73 |
+| x64 fp 1 | 233.36 | 230.95 | 217.21 | 212.33 |
+| i386 mem 2 | 443.06 | 416.97 | 254.48 | 232.48 |
+| i386 fib 27 | 42.40 | 41.65 | 11.25 | 11.22 |
+| i386 sha 1 | 1150.42 | 423.26 | 705.89 | 167.68 |
+| i386 interp 5 | 1269.47 | 882.42 | 843.04 | 394.38 |
+| i386 fp 1 | 295.67 | 302.10 | 281.11 | 289.30 |
+
+These gains do not establish the Box64 acceptance target. The short x64
+fib run becomes slower and i386 FP also becomes slower; longer runs and
+profiles are needed to distinguish fixed compilation costs from sustained
+execution regressions. Scalar FP remains on the reference SIMD helper.
+No instruction count, output or JIT compilation validation failed in this
+CPU-only table.
+
+A statistics/profile CoreMark 3000 run retires 1,098,207,098 instructions,
+including 137,676,430 generic operations and 4,709,927 reference single
+steps. Its most frequent remaining generic families are byte immediate
+ALU (42.51 M), byte TEST register (16.87 M), byte XOR register (13.90 M),
+byte TEST immediate (13.33 M), memory immediate ALU (12.75 M), word memory
+CMP (8.77 M) and accumulator byte CMP (5.89 M). V8 samples put decoding,
+generic dispatch and operand access among the largest costs. Statistics
+accounting itself is visible, so those samples guide source investigation
+and are not used as timing claims. The portable FP case executes 3.105 M
+generic operations out of 4.76 M instructions, with scalar SIMD execution
+and exact FP helpers prominent in the samples. The portable interpreter
+case still calls memory ALU and multiply helpers 2.5 M times.
+
+The added rotations preserve count masking, zero-count behavior and the
+reference executor's CF/OF rules without changing SZAP. Memory-source
+ALU operations validate the load before changing flags or the destination.
+Memory-indirect branches validate the source and target before changing
+the stack. All use the existing MMU and precise fault handback paths.
+The reference instruction executor remains the oracle. Shared code-store
+completion and compatibility-mode CS-limit corrections also have explicit
+regressions.
+
+## Correctness evidence and remaining limits
+
+2026-12-01, the same physical host and Node 24.21.0:
+
+- Normal and atomics x86 builds: 196 physical guest comparisons each;
+  50 Wasm JIT unit tests each with SIMD enabled and disabled, no failures.
+- Normal and atomics AArch64 builds: 77 guest comparisons each against
+  qemu-aarch64; 138 Wasm JIT units pass with one expected skip per SIMD
+  configuration. Native unit/fuzz and import checks also pass.
+- XED inventory: 62,914,560 patterns, 194,147 representatives, 86 explicitly
+  unprobed templates; zero decode, length or unclassified-UD mismatches.
+  Physical VEX audit: 50,688 combinations over 99 forms, no mismatches.
+  This inventory preceded the shared code-store completion correction;
+  encoding/dispatch code did not change in that correction.
+- The modified kernel matrix passes 76/79. All code-coherence, atomic,
+  mixed-ISA and fault checks pass. Three four-CPU scheduling-placement
+  assertions remain unresolved. An original-kernel control passes 79/79;
+  that control alone does not prove these intermittent failures unrelated.
+- All four UP/SMP, JIT/no-JIT shadow-stack audits and five kernel
+  patch/lowering/bundle checks pass. Disposable amd64 Alpine SSH and
+  Python comparisons pass on one/two CPUs, JIT and no JIT.
+- API suite: 156 pass, three optional skips with two guest CPUs and four
+  concurrent tests. Default host-sized concurrency previously had two
+  snapshot/audio timing failures, retained as a verification limitation.
+
+Application comparison results and a final rerun after subsequent changes
+remain outstanding. i386 has CPU-harness coverage; the unified Linux
+kernel still has no CONFIG_COMPAT for i386 tasks. Tests on an x86 host do
+not establish x86 memory ordering on a physical AArch64 host. Browser
+tests have not been run. No existing ISA tests are removed or relaxed.

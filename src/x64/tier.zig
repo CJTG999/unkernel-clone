@@ -326,6 +326,18 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 first_op = arena + cpu.opIndex(blk.op);
                 const code: u32 = @intCast(ret & 0xff);
                 if (kwemu.stats_on) {
+                    const st = &cpu.priv.stats.jit;
+                    const charged = b.ninsn +% (jl -% (ret >> 8));
+                    st.insns += if (code >= jc.code_side)
+                        charged - (blk.ninsn - (code - jc.code_side + 1))
+                    else if (code >= jc.code_done)
+                        charged
+                    else
+                        charged - (blk.ninsn - code);
+                    if (code < jc.code_done) {
+                        st.handbacks += 1;
+                        st.hb[@intFromEnum(first_op[code].h)] += 1;
+                    }
                     xk = jit.C.countExit(cpu, blk, code);
                     xb = blk;
                 }

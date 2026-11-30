@@ -85,7 +85,7 @@ pub fn usage(o: Op) Use {
         },
         .test_rr => .{ .read = cm.xbit(o.d) | cm.xbit(o.e), .flags_write = true },
         .test_ri => .{ .read = cm.xbit(o.d), .flags_write = true },
-        .shift_ri => .{ .read = cm.xbit(o.d), .write = cm.xbit(o.d), .flags_write = true },
+        .shift_ri => .{ .read = cm.xbit(o.d), .write = cm.xbit(o.d), .flags_read = o.aux >= 3, .flags_write = true },
         .shift_rc => .{ .read = cm.xbit(o.d) | cm.xbit(state.RCX), .write = cm.xbit(o.d), .flags_read = true, .flags_write = true },
         .imul_rr => .{ .read = cm.xbit(o.d) | cm.xbit(o.e), .write = cm.xbit(o.d), .flags_read = true, .flags_write = true },
         .imul_ri => .{ .read = cm.xbit(o.e), .write = cm.xbit(o.d), .flags_read = true, .flags_write = true },
@@ -150,7 +150,8 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
 fn writesAll6(o: Op) bool {
     return switch (o.h) {
         .alu_rr, .alu_ri => o.aux != 2 and o.aux != 3,
-        .test_rr, .test_ri, .shift_ri => true,
+        .test_rr, .test_ri => true,
+        .shift_ri => o.aux < 3,
         .neg_not_r => o.aux != 0,
         else => false,
     };
@@ -429,7 +430,7 @@ fn exactCond(e: *Emit, cc: u4) void {
     if ((cc & 1) != 0) e.op(W.i32_eqz);
 }
 
-fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_reg: u8) void {
+pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_reg: u32) void {
     const is_32 = size == 32;
     const getDst = struct {
         fn f(em: *Emit, reg: u8, sz32: bool) void {
@@ -441,11 +442,11 @@ fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_reg:
         }
     }.f;
     const getRhs = struct {
-        fn f(em: *Emit, imm: ?u64, rreg: u8, sz32: bool) void {
+        fn f(em: *Emit, imm: ?u64, rreg: u32, sz32: bool) void {
             if (imm) |iv| {
                 em.k64(if (sz32) (iv & 0xffff_ffff) else iv);
             } else {
-                em.get(cm.localGpr(rreg));
+                em.get(rreg);
                 if (sz32) {
                     em.k64(0xffff_ffff);
                     em.op(W.i64_and);
@@ -624,6 +625,7 @@ fn emitLogicPzs(e: *Emit, is_32: bool) void {
 }
 
 fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
+    if (kind >= 3) return emitRotate(e, dst_reg, kind == 4, size, cnt_imm);
     const is_32 = size == 32;
     const sh_mask: u64 = if (is_32) 31 else 63;
 
@@ -850,6 +852,81 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
     e.close();
 }
 
+fn emitRotate(e: *Emit, dst: u8, right: bool, size: u8, immediate: ?u64) void {
+    // A rotate changes only CF/OF. Materialize preceding lazy arithmetic
+    // flags before reusing its temporaries or overwriting the destination.
+    exactNow(e);
+    const narrow = size == 32;
+    if (immediate) |count| {
+        e.k64(count);
+    } else {
+        e.get(cm.localGpr(state.RCX));
+        e.k64(if (narrow) 31 else 63);
+        e.op(W.i64_and);
+    }
+    e.set(lt1);
+    e.get(cm.localGpr(dst));
+    if (narrow) e.op(W.i32_wrap);
+    e.get(lt1);
+    if (narrow) e.op(W.i32_wrap);
+    e.op(if (narrow) (if (right) W.i32_rotr else W.i32_rotl) else (if (right) W.i64_rotr else W.i64_rotl));
+    if (narrow) e.op(W.i64_ext_u);
+    e.tee(l_res);
+    e.set(cm.localGpr(dst));
+
+    // Even a zero-count 32-bit rotate zero-extends its destination; it
+    // leaves every flag unchanged. The immediate decoder folds that case.
+    if (immediate == null) {
+        e.get(lt1);
+        e.op(W.i64_eqz);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
+    }
+    e.get(l_res);
+    if (right) {
+        e.k64(size - 1);
+        e.op(W.i64_shr_u);
+    }
+    e.k64(1);
+    e.op(W.i64_and);
+    e.set(l_cf);
+    e.get(cm.l_rflags);
+    e.k64(~@as(u64, state.CF | state.OF));
+    e.op(W.i64_and);
+    e.get(l_cf);
+    e.op(W.i64_or);
+    e.set(cm.l_rflags);
+
+    if (immediate == null or immediate.? == 1) {
+        if (immediate == null) {
+            e.get(lt1);
+            e.k64(1);
+            e.op(W.i64_eq);
+            e.open(W.@"if", W.void_t);
+        }
+        e.get(l_res);
+        e.k64(size - 1);
+        e.op(W.i64_shr_u);
+        if (right) {
+            e.get(l_res);
+            e.k64(size - 2);
+            e.op(W.i64_shr_u);
+        } else {
+            e.get(l_cf);
+        }
+        e.op(W.i64_xor);
+        e.k64(1);
+        e.op(W.i64_and);
+        e.k64(11);
+        e.op(W.i64_shl);
+        e.get(cm.l_rflags);
+        e.op(W.i64_or);
+        e.set(cm.l_rflags);
+        if (immediate == null) e.close();
+    }
+    if (immediate == null) e.close();
+}
+
 fn emitImulSigned(e: *Emit, dst_reg: u8, a_reg: u8, b_imm: ?u64, b_reg: u8, size: u8) void {
     exactNow(e);
     if (size == 32) {
@@ -1032,7 +1109,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             }
             cm.setGprSized(e, o.d, o.sz);
         },
-        .alu_rr => emitAluCore(e, @truncate(o.aux), o.sz, o.d, null, o.e),
+        .alu_rr => emitAluCore(e, @truncate(o.aux), o.sz, o.d, null, cm.localGpr(o.e)),
         .alu_ri => emitAluCore(e, @truncate(o.aux), o.sz, o.d, o.imm, 0),
         .test_rr => {
             e.get(cm.localGpr(o.d));

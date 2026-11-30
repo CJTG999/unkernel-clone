@@ -26,6 +26,8 @@ pub const kinds = [_]H{
     .ret_op,
     .jmp_r,
     .call_r,
+    .jmp_m,
+    .call_m,
     .goto,
 };
 
@@ -33,7 +35,7 @@ pub const Ext = struct {};
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .jcc_exit, .jcc_side, .jmp_f, .call_f, .ret_op, .jmp_r, .call_r, .goto => true,
+        .jcc_exit, .jcc_side, .jmp_f, .call_f, .ret_op, .jmp_r, .call_r, .jmp_m, .call_m, .goto => true,
         else => false,
     };
 }
@@ -46,6 +48,8 @@ pub fn usage(o: Op) Use {
         .ret_op => .{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true },
         .jmp_r => .{ .read = cm.xbit(o.d) },
         .call_r => .{ .read = cm.xbit(o.d) | cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true },
+        .jmp_m => mem.memAddrUse(o).with(.{ .flags_read = true }),
+        .call_m => mem.memAddrUse(o).with(.{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true }),
         else => unreachable,
     };
 }
@@ -173,9 +177,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.k64(jc.code_done);
             e.set(cm.l_code);
         },
-        .jmp_r => {
+        .jmp_r, .jmp_m => {
             jit.sync(e);
-            e.get(cm.localGpr(o.d));
+            if (o.h == .jmp_m) mem.loadScalar(e, o, at, o.sz >> 3) else e.get(cm.localGpr(o.d));
             if (isCompatBlock(at.b)) {
                 e.k64(0xffff_ffff);
                 e.op(W.i64_and);
@@ -187,10 +191,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.k64(jc.code_done);
             e.set(cm.l_code);
         },
-        .call_r => {
+        .call_r, .call_m => {
             const step: u64 = o.sz >> 3;
             const ret_va = stripKey(at.b.end_pc);
-            e.get(cm.localGpr(o.d));
+            if (o.h == .call_m) mem.loadScalar(e, o, at, step) else e.get(cm.localGpr(o.d));
             if (isCompatBlock(at.b)) {
                 e.k64(0xffff_ffff);
                 e.op(W.i64_and);
@@ -240,7 +244,7 @@ pub fn targets(o: Op, b: *const Block) [2]?u64 {
         .jcc_side, .jmp_f, .goto => .{ keyOf(b, o.imm), null },
         .jcc_exit => .{ keyOf(b, o.imm), keyOf(b, stripKey(b.end_pc)) },
         .call_f => .{ keyOf(b, o.imm), keyOf(b, stripKey(b.end_pc)) },
-        .call_r => .{ keyOf(b, stripKey(b.end_pc)), null },
+        .call_r, .call_m => .{ keyOf(b, stripKey(b.end_pc)), null },
         else => .{ null, null },
     };
 }
@@ -253,11 +257,11 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
                 if (rg.memberAt(pt)) |t| e.targetIf(rg, t);
             }
         },
-        .ret_op, .jmp_r, .call_r => for (0..rg.n) |t| e.targetIf(rg, t),
+        .ret_op, .jmp_r, .call_r, .jmp_m, .call_m => for (0..rg.n) |t| e.targetIf(rg, t),
         else => {},
     }
 }
 
 pub fn indirect(last: Op) bool {
-    return last.h == .ret_op or last.h == .jmp_r or last.h == .call_r;
+    return last.h == .ret_op or last.h == .jmp_r or last.h == .call_r or last.h == .jmp_m or last.h == .call_m;
 }
