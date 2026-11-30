@@ -128,6 +128,18 @@
   (`wasm_driver_usb_*`) (2026-11-29, LLVM 22.1.8 and Binaryen 133). Of the
   objects, usbcore is about 257 KB, the four serial drivers with
   usbserial 126 KB, kwusb 15 KB.
+- kwtpm (devices.md): TCG_TPM (the TPM core: `/dev/tpm0`, the resource
+  manager's `/dev/tpmrm0`, sysfs) and TCG_KWTPM; SECURITYFS (which TCG_TPM
+  implies, for the event log) and TCG_TPM2_HMAC off. +39,247 bytes lowered
+  (8,926,112 to 8,965,359), +13,863 gzip -n -9 (2,990,204 to 3,004,067),
+  four new imports (`wasm_driver_tpm_*`) (2026-11-30, clang 22.1.2, LLD
+  22.1.8, Binaryen 133).
+- dm-crypt for LUKS volumes (devices.md, kwtpm): MD with BLK_DEV_MD off,
+  BLK_DEV_DM, DM_CRYPT (which selects CBC, ESSIV and the AES library) and
+  the AES and XTS ciphers. +191,541 bytes lowered (8,965,775 to
+  9,157,316), +69,279 gzip -n -9 (3,004,205 to 3,073,484), no new imports
+  (2026-11-30). KEYS stays off (cryptsetup passes the volume key in the dm
+  table); its write thread needs the park point patch (parking.md).
 - COREDUMP (ELF_CORE follows): the notes come from the ptrace regsets
   (`CORE_DUMP_USE_REGSET`, as arm64), so `gdb prog core` works; +23.5 KB
   lowered (8,553,809 to 8,577,327 bytes), +9.1 KB gzip, +25 KB wasm64,

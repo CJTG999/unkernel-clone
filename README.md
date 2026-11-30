@@ -205,6 +205,7 @@ npx unkernel --data my-data.img              # changes persist on a /data disk, 
 npx unkernel --display --sound               # a framebuffer and a sound card
 npx unkernel --mem 1024 --no-net             # more memory, no network
 npx unkernel --mount .:/work                 # this directory at /work in the guest (:ro for read-only)
+npx unkernel --tpm-state tpm.json --tpm-key tpm.key   # a TPM 2.0 whose state persists, sealed with the key
 npx unkernel --forward 8000:80               # host 127.0.0.1:8000 to port 80 in the guest
 npx unkernel --timeout 60 --input '{8}uname -a\n{2}poweroff\n'   # scripted: wait, type, wait, type
 npx unkernel --help                          # everything else
@@ -270,8 +271,8 @@ sound](#display-input-and-sound) (kwfb, kwinput, kwsnd), a
 [camera](#display-input-and-sound) (kwcam, V4L2),
 [vsock](#talk-over-vsock) (kwvsock), [shared memory](#share-memory)
 (kwshm), [serial ports](#serial-ports) (kwserial),
-[Bluetooth](#bluetooth) (kwbt, an HCI transport) and a [USB host
-controller](#usb-devices) (kwusb).
+[Bluetooth](#bluetooth) (kwbt, an HCI transport), a [USB host
+controller](#usb-devices) (kwusb) and a [TPM 2.0](#a-tpm-20) (kwtpm).
 
 ### 📊 Benchmarks
 
@@ -629,6 +630,50 @@ transfers stay off your thread.
 `FakeUsbBackend` is a test device (the CLI's `--usb`). The page has no USB
 controls yet.
 
+### A TPM 2.0
+
+```js
+import { createKernel, fileTpmStore, keySealer } from "unkernel/node";
+
+const vm = await createKernel({ distro, tpm: true });   // /dev/tpm0 and /dev/tpmrm0, ephemeral
+await createKernel({ distro, tpm: { store: fileTpmStore("tpm.json"), sealer: keySealer(key) } });
+// in the guest: apk add tpm2-tools (or apt install tpm2-tools); tpm2_getrandom --hex 16
+```
+
+The guest gets a real TPM 2.0 through the kernel's own TPM core, so
+tpm2-tools, tpm2-tss, `systemd-cryptenroll --tpm2-device=auto`, clevis and
+tpm2-pkcs11 work unchanged. Its engine is
+[libtpms](https://github.com/stefanberger/libtpms) (TPM 2.0 revision 1.83,
+the engine behind swtpm) compiled to wasm (`kwtpm.wasm`, about 390 KB with
+brotli), fetched only with `tpm` and run in a worker of its own, outside the
+kernel's memory. The chip appears once the engine runs (and, for a passkey,
+once `vm.tpm.unlock()` opened its state), so the boot never waits for it.
+
+`true` is an ephemeral TPM. With a `store` (`fileTpmStore()` on Node,
+`idbTpmStore()` in browsers) its state persists, encrypted with AES-256-GCM
+under a random data key that each sealer wraps: `keySealer(32 bytes)` (the
+CLI's `--tpm-key FILE`), `recoverySealer(code)` (`generateRecoveryCode()`)
+and, in browsers, `passkeySealer()`, which derives its key from a passkey's
+WebAuthn PRF output and needs a click (`vm.tpm.unlock()`). A response that
+changed the TPM's state waits until the store has it, and snapshots keep
+the TPM's volatile state (PCRs, loaded keys), sealed the same way. With
+`measure: true` the host extends PCRs 4, 8 and 9 with the kernel, the
+command line, the initramfs and the distro before the guest sees the TPM,
+and `vm.tpm.eventLog()` gives a verifier what it measured
+([test/tpm/verify-quote.mjs](test/tpm/verify-quote.mjs) checks a
+`tpm2_quote` against it). The page has it in Settings > TPM, sealed by your
+passkey.
+
+What it protects, and what it does not: the stored state (a copied disk,
+IndexedDB or state file) is useless without the key or the passkey, and the
+guest, root included, reaches the TPM's secrets only through TPM commands,
+as with a chip. It is a software TPM sealed by hardware, not a hardware TPM:
+while unlocked, its keys are in the memory of the tab or process that runs
+it, so a compromised page, browser or extension (or whoever serves the
+page's JavaScript) can read them; someone who can write the store can roll
+it back to an older state; there is no manufacturer certificate for its
+endorsement key, and the measurements come from the page itself.
+
 ### Display, input and sound
 
 ```js
@@ -882,9 +927,10 @@ The npm package ships a Linux kernel (GPL-2.0) with a small base system
 (Alpine's static busybox, GPL-2.0, and unkernel's own tools), so it is `MIT
 AND GPL-2.0-only`. It also ships the guest GL renderer (`virgl.wasm`:
 virglrenderer and Emscripten's runtime, MIT, with unkernel's glue,
-GPL-2.0-or-later) and the guest Vulkan translator (`kwvk-naga.wasm`: naga
+GPL-2.0-or-later), the guest Vulkan translator (`kwvk-naga.wasm`: naga
 and its Rust dependencies, MIT or Apache-2.0, with unkernel's glue,
-GPL-2.0-or-later). [THIRD-PARTY.md](THIRD-PARTY.md), in the package and on
+GPL-2.0-or-later) and the TPM engine (`kwtpm.wasm`: libtpms, BSD, and
+OpenSSL's libcrypto, Apache-2.0, with unkernel's glue, MIT). [THIRD-PARTY.md](THIRD-PARTY.md), in the package and on
 the page at `/licenses.md`, lists what is not unkernel's, with the notices
 its licenses ask for. The distro images it downloads hold the distributions'
 packages, which keep their own licenses. The

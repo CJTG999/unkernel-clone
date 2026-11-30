@@ -1735,6 +1735,47 @@ parts that are easy to get wrong.
   H4StreamController; in `pnpm test`), and `pnpm test:bluetooth`, which adds
   the kernel end to end (`test/bluetooth.test.ts` with
   `test/bluetooth/kwbt.c`).
+## TPM (`js/core/tpm.ts`, `tpm-engine.ts`, `js/node/tpm.ts`, `js/web/tpm.ts`)
+
+- Two halves, as Bluetooth: TpmDevice (the kernel's end, in Kernel: the
+  four `wasm_driver_tpm_*` imports, IRQ 15; kernel/devices.md, kwtpm) and
+  TpmHost (the owner's end, `vm.tpm`), joined by TpmDown and TpmUp; in
+  worker mode they cross as "tpm" batches and TpmHost stays on the owner.
+  TpmHost starts when the driver probes ("init"), so nothing is fetched for
+  a kernel without kwtpm.
+- The engine (TpmBackend) is libtpms in a worker of its own
+  (WorkerTpmBackend, `serveTpmEngine()` in tpm-engine.ts; the entries'
+  `Platform.tpm`: kwtpm.wasm next to the kernel on Node, next to the web
+  entry in browsers, inlined workers in WORKERS), never on a kernel thread:
+  an RSA key takes 50-600 ms in wasm. FakeTpmBackend answers canned
+  responses (the CLI's `--tpm=fake`). A fresh boot sends TPM2_Startup and,
+  with `measure`, the PCR extends (`tpmMeasurements()`: the kernel's bytes,
+  so its loader compiles them without streaming) before READY.
+- The record (JSON in a TpmStore): the permanent state under AES-256-GCM
+  with a random data key (AAD: uid and generation), and slots that wrap the
+  data key (AES-KW) under each sealer's key (HKDF-SHA256 of the key file's
+  bytes, a recovery code, or a passkey's PRF output; salt the uid).
+  `memoryTpmStore()` (the default) is ephemeral and needs no sealer; any
+  other store without one is refused unless `insecure`. Stores take a lock
+  (`<path>.lock` with the pid; Web Lock `kwtpm:<name>`), one machine each.
+  A response whose command changed the permanent state is sent only after
+  `store.save()` resolved. Code never clears a store; only the user's Clear
+  (`deleteIdbTpmStore()`).
+- passkeySealer: one discoverable credential per record, user verification
+  required, PRF salt `"kwtpm-prf-v1:" + uid`; WebAuthn starts before any
+  other await so the click's activation holds (create() at enrolment, then
+  a get() where create() gave no PRF output); `prefetch(uid, ids)` takes the
+  gesture early for a restore. An authenticator without PRF is refused
+  (NotSupportedError).
+- Snapshots: TpmDevice is busy (-EBUSY at the snapshot point) while a
+  command is in flight. `snapshotPart()` asks TpmHost, through the same
+  ordered channel, for the volatile state (sealed under the data key, with
+  the record's uid and generation; an ephemeral TPM's both blobs plain), and
+  that promise joins the disks' in Kernel.snapshotPoint(). A restore runs
+  `prepareRestore()` before the kernel resumes and refuses a record whose
+  generation moved on; a part without volatile state (taken while locked)
+  starts the engine as at boot.
+
 ## USB (`js/core/usb.ts`, `usb-fake.ts`, `js/web/usb.ts`)
 
 - The host side of kwusb (a host controller with USB 2.0 and USB 3 root
