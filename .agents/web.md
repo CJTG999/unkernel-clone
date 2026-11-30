@@ -2521,7 +2521,8 @@ that window: an app runs once at a time. One being installed has a bar,
 and picking it shows its installer. One the page cannot run
 (`unavailable()`: its `needs`, display, net, sound or wayland, ruled out
 by the page's options, serial by a browser without Web Serial
-(`webSerialBlocker()`), or `packages` that leave out this boot's distro)
+(`webSerialBlocker()`), `cpus` by a boot on fewer CPUs, or `packages`
+that leave out this boot's distro)
 is dimmed, with why. An app with `hidden` set is left out (Browser, which
 opens by itself, among them).
 
@@ -2652,6 +2653,36 @@ docker shim, kernel/guest.md) came later too: with Docker installed, its
 command pulled and ran hello-world in 6 s (Node SDK, 1 GiB, data disk, the
 host's network, 2026-11-19); the first run adds the shim's install
 (about 1 min).
+
+Kubernetes (`apps/linux/k3s.ts`, described at its top; Debian, `needs.cpus`
+2: k3s refuses to start without the cpuset controller, which only the SMP
+kernel has, kernel/config.md) is k3s's arm64 binary, which the page
+fetches from its mirror (71 MiB), and `k8s.sh`, a menu: Run a node (`k3s
+server` with traefik, servicelb, metrics-server, local-storage and the
+Gateway API CRDs left out; the node and pods, then a sample nginx
+Deployment with a NodePort Service on 30080, opened in the Browser with
+the guest's `open`) or Join a cluster (a server URL and token, then `k3s
+agent`). k3s runs in its own session (log `/var/log/k3s.log`), with its
+data directory on the data disk (`/data/distros/debian/k3s`, else a
+tmpfs). Joining: the guest only connects out, which is enough to register
+and run pods (logs and exec go through k3s's tunnel to the server); pod
+traffic between nodes is flannel's VXLAN over UDP, which Wisp does not
+carry, so it needs Tailscale (the script then sets `--node-ip` and
+`--flannel-iface tailscale0`), and the script says so. Measured with the
+CLI (2 CPUs, 2 GiB, data disk, the host's network, 2026-11-30): node Ready
+57 s after the first start (which unpacks k3s, 214 MiB), CoreDNS running
+at 63 s, the sample rolled out 28 s later; a restart 25 s to CoreDNS
+running; about 450 MiB used with the sample running (k3s-server 450 MiB
+RSS, containerd 185 MiB), 450 MiB on the data disk. In the page (headless
+Chromium, the dev server, 2 CPUs, 2 GiB, a new data disk, Wisp; a scratch
+script, not in the repository, 2026-11-30): the installer took 2 s, the
+node was Ready in 59 s, CoreDNS running at 102 s, the sample answering 20 s
+later and shown in the Browser after the `open` question. Two CLI guests (one the
+server, its 6443 forwarded to the host, `advertise-address` and `tls-san`
+set to 10.0.2.2; the other joined through the app's join): the agent
+registered in 25 s, a pod ran on it, logs and exec worked; cross-node pod
+traffic did not (both guests are 10.0.2.15 to flannel). Not tried:
+joining a real remote server, over Wisp or Tailscale.
 
 `?showcase` runs `src/showcase.ts` once the guest is up: a
 fast, hands-off tour of the apps, leaving out the web servers (described at its top).
