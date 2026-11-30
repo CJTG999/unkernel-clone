@@ -57,7 +57,11 @@ parts that are easy to get wrong.
   import.meta.url)`, for `fetchDistro()`) themselves. `dist/web.mjs` (not a
   chunk) computes `new URL("./virgl.mjs", import.meta.url)`, no entry
   imports `virgl.mjs` statically (only `createKernel({ gl })` imports it,
-  by that URL), and `dist/virgl.mjs` finds `virgl.wasm` next to itself.
+  by that URL), `dist/web.mjs` computes `new URL("./virgl.wasm",
+  import.meta.url)` too, which it hands to virgl.mjs (`locateFile`) so
+  that bundlers, which copy virgl.mjs as an asset without looking inside,
+  emit virgl.wasm as well, and `dist/virgl.mjs` finds `virgl.wasm` next to
+  itself (for `gl.module` without `gl.wasm`).
 - It inlines the kernel workers (Packaging, below) and the CPU workers
   (`js/node/cpu-entry.ts`, started by `js/node/cpu.ts`, and
   `js/web/web-cpu-entry.ts`, started by `js/web/cpu.ts`; CPU threads,
@@ -1171,7 +1175,8 @@ parts that are easy to get wrong.
 
 - `createKernel({ gl })` (gl.md has the whole path): `prepareGl()`, before
   the boot, makes the renderer's `GlLoader` (the platform's `virgl.mjs`,
-  web entry: `Platform.glModule`, `bundledGlUrl`; or `gl.module`) and, with
+  web entry: `Platform.glModule`, `bundledGlUrl` with `bundledGlWasmUrl`;
+  or `gl.module`, with `gl.wasm`) and, with
   `gpu`, virtio-gpu's `GpuRenderer`; after the boot `startGl()` makes a
   `GlHost` (`vm.gl`) on the thread that owns the VM, in both modes, since
   vsock is served there. It listens on vsock port 1019 (`GL_PORT`) and
