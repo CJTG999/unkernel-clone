@@ -4,7 +4,8 @@
 // kwtpm with the real tools: boots Alpine (vendor/build/distro/alpine.erofs)
 // with the host's network and a TPM (libtpms, kwtpm.wasm), installs
 // tpm2-tools, and checks, through /dev/tpmrm0:
-//  - tpm2_getcap properties-fixed (a TPM 2.0, revision 1.83), tpm2_getrandom;
+//  - tpm2_getcap properties-fixed (a TPM 2.0, revision 1.83), tpm2_getrandom,
+//    also as the image's user (kwhotplug's mode for /dev/tpmrm0);
 //  - tpm2_createprimary (ECC, and RSA-2048, timed), tpm2_create of a sealed
 //    secret, tpm2_load, tpm2_unseal of it;
 //  - measured boot (inline): tpm2_pcrread of PCRs 4, 8 and 9 against the
@@ -62,6 +63,10 @@ try {
 	r = await sh("tpm2_getrandom --hex 16");
 	assert.match(r.stdout, /^[0-9a-f]{32}$/);
 	step("tpm2_getrandom", r.ms);
+	// The image's user, not root: kwhotplug gives /dev/tpmrm0 mode 0666 when the chip registers.
+	const u = await vm.exec("tpm2_getrandom", ["--hex", "8"], { env });
+	assert.match(u.stdout, /^[0-9a-f]{16}$/, `as the image's user: ${u.stderr}`);
+	step("tpm2_getrandom as the image's user", 0);
 
 	r = await sh("cd /tmp && tpm2_createprimary -Q -C o -g sha256 -G ecc -c prim.ctx");
 	step("tpm2_createprimary (ECC P-256)", r.ms);
