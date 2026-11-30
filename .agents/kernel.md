@@ -193,9 +193,12 @@ a patch re-export.
   with the P4D folded; kwemu walks them like hardware.
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
   of scattered pages returns NULL (nothing in this config hits that).
-  There is no `VMAP_STACK` and no stack guard; per-cpu memory is
-  `percpu-km`. Kernel shadow stacks are 32 KiB with `CONFIG_WASM_X86`,
-  16 KiB otherwise; overflow is not detected.
+  There is no `VMAP_STACK` and no production stack guard; per-cpu memory is
+  `percpu-km`. `CONFIG_WASM_X86` selects `THREAD_SIZE_ORDER = 3` at build
+  time, so every kernel task in that image has a 32 KiB shadow stack (not
+  only a task currently running x86); arm64-only images keep 16 KiB. The
+  x86 stack audit temporarily instruments lowered `vmlinux32.wasm` to catch
+  a bound violation, but it does not add a guard to production kernels.
 - uaccess (`copy_{to,from}_user`, `clear_user`, futex ops; fault.c) walks
   the user page tables in software and faults pages in;
   `get_user`/`put_user` (asm/uaccess.h) do a single load or store through
