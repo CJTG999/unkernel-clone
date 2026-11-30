@@ -599,6 +599,16 @@ pub fn execVecOp(r: *Regs, op: Op) void {
     }
 }
 
+/// (stats builds: generic instructions by encoding, in the gen_words table: op, map, pp, VEX, ModRM.reg, memory form)
+fn countGeneric(cpu: *Cpu, insn: d.Insn, from_jit: bool) void {
+    if (!kwemu.stats_on) return;
+    const pp: u32 = if (insn.is_vex) insn.vex_pp else if (insn.p_f2) 3 else if (insn.p_f3) 2 else if (insn.p_66) 1 else 0;
+    const reg: u32 = if (insn.has_modrm) (insn.modrm >> 3) & 7 else 0;
+    const mem: u32 = @intFromBool(insn.has_modrm and !insn.isReg());
+    const key: u32 = insn.op | (@as(u32, @intFromEnum(insn.map)) << 8) | (pp << 10) | (@as(u32, @intFromBool(insn.is_vex)) << 12) | (reg << 13) | (mem << 16) | (@as(u32, @intFromBool(insn.has_modrm)) << 17);
+    kwemu.countGenWord(cpu, key << 10, from_jit);
+}
+
 pub fn runOps(
     start_op: [*]const Op,
     first_op: [*]const Op,
@@ -979,6 +989,7 @@ pub fn runOps(
                     _ = c.ill(s, 0);
                     return .{ .next = .trap, .op = o, .left = cap };
                 };
+                countGeneric(cpu, insn, false);
                 const ex = d.execInsn(s, insn, next_va) catch |err| return accessError(s, err, o, cap);
                 switch (ex) {
                     .next => {
@@ -1033,6 +1044,7 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     const raw_base: [*]const u8 = @ptrCast(first_op + b.n);
     var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
     const insn = d.decode(&rr, r.is_compat != 0) catch return 1;
+    countGeneric(cpu, insn, true);
     const is_trap = switch (insn.map) {
         .one => insn.op == 0xcc or insn.op == 0xcd or insn.op == 0xce or insn.op == 0xf4,
         .of => insn.op == 0x05 or insn.op == 0x0b or insn.op == 0x34 or insn.op == 0xb9 or insn.op == 0xff,

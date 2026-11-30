@@ -545,6 +545,25 @@ pub const Machine = struct {
         m.print("[kwemu-stats] lookups_slow={d} revalidated={d} decoded={d} resets={d} blocks={d} block_insns={d} single_steps={d} walks r/w/x={d}/{d}/{d} generic={d}\n", .{
             st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
         });
+        // (generic instructions by encoding, the most executed first: see opexec.countGeneric)
+        const gw = st[11 + 192 + 2 + 192 + 40 + 64 ..][0 .. 3 * 256];
+        var shown: usize = 0;
+        while (shown < 40) : (shown += 1) {
+            var best: usize = 256;
+            var bn: u64 = 0;
+            for (0..256) |i| {
+                const n = gw[3 * i + 1] + gw[3 * i + 2];
+                if (gw[3 * i] != 0 and n > bn) {
+                    bn = n;
+                    best = i;
+                }
+            }
+            if (best == 256) break;
+            const k: u32 = @truncate((gw[3 * best] & 0xffff_ffff) >> 10);
+            m.print("[generic] {d:>12} op {x:0>2} map {d} pp {d} vex {d} reg {d} mem {d}\n", .{ bn, k & 0xff, (k >> 8) & 3, (k >> 10) & 3, (k >> 12) & 1, (k >> 13) & 7, (k >> 16) & 1 });
+            gw[3 * best + 1] = 0;
+            gw[3 * best + 2] = 0;
+        }
     }
 
     fn die(m: *Machine, sig: u8, comptime fmt: []const u8, args: anytype) void {
