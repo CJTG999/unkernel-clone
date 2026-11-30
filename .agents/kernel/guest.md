@@ -129,9 +129,23 @@ with one floor: an image from before kwbox does not boot on a base with it
   user's devices as udev's rules give them (no udev: `/dev/fb*`,
   `/dev/dri/card*` and `/dev/udmabuf` to video, `/dev/input/*` to input, `/dev/dsp*`,
   `/dev/snd/*` to audio, 0660, by group name; `/dev/fuse` and
-  `/dev/dri/renderD*` 0666; the drivers make them at boot, none later),
+  `/dev/dri/renderD*` 0666; the host's serial ports `/dev/ttyACM*` to
+  dialout but 0666, since the images' user is not in dialout; the drivers
+  make them at boot; kwusb's nodes, `/dev/bus/usb/*/*` and
+  `/dev/ttyUSB*`, come later, and kwhotplug, which rc starts, gives them
+  0666 and `/dev/ttyUSB*` the group dialout: `kwbox hotplug`,
+  `guest/src/kwhotplug.c`, a daemon on the kernel's uevent socket that
+  sets a node's mode on its "add" and scans `/dev` when it starts),
   udev's links `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`,
-  `drm.vblankoffdelay` 100 ms (kernel/devices.md, kwvirtio), and with
+  the camera's udev database entry (`/run/udev/data/c81:0` for kwcam's
+  `/dev/video0`: what v4l_id and 60-persistent-v4l.rules would give it,
+  `ID_V4L_PRODUCT=unkernel host camera`, `ID_V4L_CAPABILITIES=:capture:`,
+  `ID_PATH=platform-kwcam`, the uaccess tag, and its link
+  `/dev/v4l/by-path/platform-kwcam-video-index0`; libudev lists a device
+  node only once udev initialised it, so without it GStreamer's device
+  monitor (cheese), guvcview and PipeWire find no camera; only that entry:
+  no other device gets one, and `/run/udev/control`, which says udev runs,
+  stays absent, 2026-11-29), `drm.vblankoffdelay` 100 ms (kernel/devices.md, kwvirtio), and with
   `kw.wayland=1` wland's relay (`wland --boot`, above).
 - The image's user: every distro image has `user` (uid and gid 1000,
   `/home/user` mode 700, `install_user` in guest/lib/stage.sh; bash on
@@ -188,7 +202,9 @@ with one floor: an image from before kwbox does not boot on a base with it
   no display at all, such as one not started from a shell, gets wland's
   session first, where `/dev/kwshm` is; with a render node but no
   `libEGL.so.1` it says to install `libegl1 libegl-mesa0`, without which
-  Chromium renders in software; web.md, Wayland desktop). Programs the host starts without
+  Chromium renders in software; with a render node and libva's DRM
+  backend, `--hardware-video-device-path` names the node for VA-API
+  decode; web.md, Wayland desktop). Programs the host starts without
   a shell (`vm.exec()`, `vm.spawn()`) get no session: `/etc/environment`
   is static and kwtty sets none, `/etc/profile.d/kw-term.sh
   (busybox init's console is vt102, without colours: TERM becomes
@@ -579,7 +595,7 @@ of its own with its `main` renamed (`-Dmain=kwtty_main`, so each still
 builds alone, as `test/wasi-binfmt.ts` and `gl/bridge/build-guest.sh` do).
 136 KB against 348 KB as seven programs (vtest-bridge adds 12 KB to it, 67
 KB alone; 2026-11-22). Callers name it: `kwbox TOOL ARGS` with TOOL `tty`,
-`9p`, `vsock`, `shm`, `wasi`, `cmd` or `vtest` (the GL forwarder, which
+`9p`, `vsock`, `shm`, `wasi`, `cmd`, `hotplug` (kwhotplug, which rc starts) or `vtest` (the GL forwarder, which
 serves Mesa's vtest socket; `gl` would also name virtio-gpu's path, which
 has no forwarder), or `growfs DEV DIR` (in `kwbox.c`: grows the ext4 on
 DEV mounted at DIR to DEV's size; the base's `/init` runs it on `/data`). The tool runs with argv[0] and the process name (comm)
