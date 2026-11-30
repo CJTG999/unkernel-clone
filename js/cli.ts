@@ -32,9 +32,10 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 // 2026-11-22). Not in the SDK: only this entry turns it on.
 nodeModule.enableCompileCache?.();
 const {
-	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
+	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeTpmBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	fileTpmStore, keySealer,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -54,6 +55,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
+       [--tpm[=fake]] [--tpm-state FILE --tpm-key FILE|none] [--tpm-measure] [--tpm-event-log FILE]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
        [--restore FILE]
 
@@ -254,6 +256,15 @@ controller, VirtualLeController) whose only device is a fake BLE peripheral,
 a loopback characteristic that notifies what is written to it). BlueZ in the
 guest (apt install bluez; bluetoothctl) scans, connects and uses it. There is
 no real Bluetooth on Node; the page attaches the browser's Web Bluetooth.
+--tpm gives the guest a TPM 2.0 (kwtpm: /dev/tpm0 and /dev/tpmrm0; libtpms in a
+worker thread, kwtpm.wasm next to the kernel), ephemeral unless --tpm-state FILE
+keeps its state there, encrypted under the key in --tpm-key FILE (made with 32
+random bytes, 0600, if missing; or UNKERNEL_TPM_KEY, 64 hex digits). --tpm-key
+none stores it unencrypted (development only). --tpm=fake answers canned
+GetCapability and GetRandom responses instead (tests). --tpm-measure extends
+PCRs 4, 8 and 9 with the kernel, the command line, the initramfs and the distro
+before the guest sees the TPM; --tpm-event-log FILE writes what was measured
+(JSON) once the TPM is ready, for a verifier (test/tpm/verify-quote.mjs).
 --usb gives the guest a USB host controller (kwusb: a root hub with 4 ports)
 with the SDK's test device on port 1 (FakeUsbBackend: a vendor-class bulk
 loopback, an interrupt IN endpoint and an isochronous one, and a HID interface
@@ -515,6 +526,38 @@ const tailscale = tsArgs && {
 	...tsArgs,
 	state: tsStatePath && existsSync(tsStatePath) ? JSON.parse(readFileSync(tsStatePath, "utf8")) : undefined,
 };
+// --tpm: the record in --tpm-state, sealed with the key from --tpm-key or UNKERNEL_TPM_KEY.
+const tpmArg = args.find((a) => a === "--tpm" || a.startsWith("--tpm="));
+const tpmStatePath = opt("tpm-state");
+const tpmKeyArg = opt("tpm-key");
+const tpmEventLog = opt("tpm-event-log");
+const tpmFail = (msg: string): never => {
+	process.stderr.write(`[tpm] ${msg}\n`);
+	process.exit(1);
+};
+function tpmKey(): Uint8Array | undefined {
+	const hex = (t: string) => (/^[0-9a-f]{64,}$/i.test(t) ? Uint8Array.from(t.match(/../g)!, (h) => parseInt(h, 16)) : undefined);
+	if (tpmKeyArg && tpmKeyArg !== "none") {
+		if (!existsSync(tpmKeyArg)) {
+			writeFileSync(tpmKeyArg, crypto.getRandomValues(new Uint8Array(32)), { mode: 0o600 });
+			log(`[tpm] made the key file ${tpmKeyArg}: keep it apart from ${tpmStatePath ?? "the state"}`);
+		}
+		chmodSync(tpmKeyArg, 0o600);
+		const raw = new Uint8Array(readFileSync(tpmKeyArg));
+		return hex(new TextDecoder().decode(raw).trim()) ?? raw;
+	}
+	const env = process.env.UNKERNEL_TPM_KEY?.trim();
+	return env ? hex(env) ?? tpmFail("UNKERNEL_TPM_KEY must be 64 or more hex digits") : undefined;
+}
+const tpm = !tpmArg && !tpmStatePath ? undefined : tpmArg === "--tpm=fake" ? { backend: new FakeTpmBackend() } : (() => {
+	const key = tpmKey();
+	if (tpmStatePath && !key && tpmKeyArg !== "none") tpmFail("--tpm-state needs --tpm-key FILE (or UNKERNEL_TPM_KEY, or --tpm-key none)");
+	return {
+		...(tpmStatePath && { store: fileTpmStore(tpmStatePath) }),
+		...(key ? { sealer: keySealer(key) } : tpmStatePath && { insecure: true }),
+		measure: flag("tpm-measure"),
+	};
+})();
 const onTailscale = (e: TailscaleEvent) => {
 	if (e.type === "authurl") log(`[tailscale] to log in, visit ${e.url}`);
 	else if (e.type === "state" && tsStatePath) {
@@ -681,6 +724,7 @@ try {
 		serial: flag("serial") ? { attach: [new FakeSerialBackend()] } : undefined,
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
+		tpm,
 		mounts,
 		restore,
 		distro,
@@ -696,6 +740,14 @@ try {
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
+	if (tpmEventLog && vm.tpm) {
+		const t = vm.tpm;
+		const off = t.onChange((st) => {
+			if (st !== "ready") return;
+			off();
+			writeFileSync(tpmEventLog, JSON.stringify(t.eventLog(), null, 2) + "\n");
+		});
+	}
 	vmReady(vm);
 } catch (e) {
 	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);
