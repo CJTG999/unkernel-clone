@@ -4,8 +4,8 @@
 // ?showcase, in groups that Settings (Settings.tsx) shows in its sections:
 // MachineOptions (CPUs, memory, worker thread, JIT, verbose boot, kernel
 // command line), DistroOptions (distro, safe mode), StorageOptions (data disk),
-// NetworkOptions (Wisp), DisplayOptions (display, guest GL, guest Vulkan, sound) and
-// SessionOptions (suspend in the background, ask before closing); Tailscale's
+// NetworkOptions (Wisp), DisplayOptions (display, guest GL, guest Vulkan, sound), TpmOptions
+// (the TPM) and SessionOptions (suspend in the background, ask before closing); Tailscale's
 // are TailscaleSettings.tsx, on this file's controls. Reboot saves them in
 // localStorage and reloads (ui.nextSettings()).
 // Terminal style: on/off options are [x] check boxes, Network and Distro are
@@ -17,7 +17,8 @@
 // Guest GL (?gl=, on by default where the display is) is disabled, unticked, with the reason,
 // where the page cannot offer it (config.ts glBlocker()) or the Distro chosen is not one of
 // GL_DISTROS; its stored value stays. Guest Vulkan (?vk=, on by default) likewise, where the
-// page cannot offer it (config.ts vkBlocker()) or the Distro chosen is not one of VK_DISTROS.
+// page cannot offer it (config.ts vkBlocker()) or the Distro chosen is not one of VK_DISTROS,
+// and the TPM (?tpm=1, off by default) where the page cannot offer it (config.ts tpmBlocker()).
 // Suspend in the background (?autosuspend=, autosuspend.ts) offers off, at once, 30 s and 5 min,
 // plus a ?autosuspend= of other seconds; this device's default is marked.
 //
@@ -437,6 +438,21 @@ export function DisplayOptions() {
 					note={o.sound === "off" ? "Off: needs Sound" : "ALSA capture; the browser asks for the microphone only when a program records"} />
 				<Check id="opt-cam" name="cam" on="on" off="off" value={o.cam} label="Camera"
 					note="V4L2 /dev/video0; the browser asks for the camera only when a program streams" />
+			</Checks>
+		</OptionsForm>
+	);
+}
+
+/** TPM: the guest's TPM 2.0, its state kept in this browser and sealed by a passkey (TpmSettings.tsx has the rest). */
+export function TpmOptions() {
+	const cfg = KW.config;
+	const o = useStore((s) => s.options);
+	const note = cfg.tpmBlocked ? `Off: ${cfg.tpmBlocked}`
+		: "/dev/tpm0 for the guest (LUKS with systemd-cryptenroll, tpm2-tools), its state kept in this browser and sealed by a passkey";
+	return (
+		<OptionsForm>
+			<Checks>
+				<Check id="opt-tpm" name="tpm" on="on" off="off" value={o.tpm} label="TPM" blocked={!!cfg.tpmBlocked} note={note} />
 			</Checks>
 		</OptionsForm>
 	);

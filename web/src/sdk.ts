@@ -10,7 +10,7 @@
 import { createKernelOn, type CreateKernelOptions, type KernelHandle, type KernelInstance, type WorkerOption } from "../../js/core/instance.ts";
 import type { WorkerKernel } from "../../js/core/worker-host.ts";
 import { webPlatform } from "../../js/web/platform.ts";
-import { glUrl, kernelSmpUrl, kernelUrl, vkShaderUrl } from "virtual:unkernel-kernel";
+import { glUrl, kernelSmpUrl, kernelUrl, tpmUrl, vkShaderUrl } from "virtual:unkernel-kernel";
 
 export * from "../../js/core/index.ts";
 export { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "../../js/web/memory.ts";
@@ -28,6 +28,8 @@ export type { WebSerialPort } from "../../js/web/serial.ts";
 export { WEB_BLUETOOTH_BLOCKLIST, WebBluetoothCentral, webBluetooth, webBluetoothAvailable, webBluetoothBlocker } from "../../js/web/bluetooth.ts";
 export { WebUsbBackend, webUsb, webUsbBackend, webUsbBlocker } from "../../js/web/usb.ts";
 export type { WebUsbDevice } from "../../js/web/usb.ts";
+export { deleteIdbTpmStore, idbTpmStore, passkeySealer } from "../../js/web/tpm.ts";
+export type { PasskeySealer } from "../../js/web/tpm.ts";
 
 /**
  * The kernel the page runs on one CPU: the base bundle (vmlinux32.wasm +
@@ -54,13 +56,20 @@ export { glUrl };
  */
 export { vkShaderUrl };
 
+/**
+ * The TPM engine (kwtpm.wasm, libtpms), or null when the page's build has
+ * none: with createKernel({ tpm }) (the TPM option, config.ts) the SDK
+ * fetches it once the guest's driver probes.
+ */
+export { tpmUrl };
+
 const platform = webPlatform(kernelUrl, glUrl ?? undefined, vkShaderUrl ? {
 	shaderWasm: vkShaderUrl,
 	load: async () => {
 		const [host, shader] = await Promise.all([import("../../js/core/vk-host.ts"), import("../../js/core/vk-shader.ts")]);
 		return { VkRenderer: host.VkRenderer, loadVkShader: shader.loadVkShader as (wasm: never) => Promise<unknown> };
 	},
-} : undefined);
+} : undefined, tpmUrl ?? undefined);
 
 /**
  * js/web.ts's createKernel(), with the page's kernel as the default; with

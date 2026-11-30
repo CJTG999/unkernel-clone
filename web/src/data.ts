@@ -204,7 +204,16 @@ export async function exportDataDisk(disk: CowDisk): Promise<{ name: string; blo
 /** Download kwsparse parts (CowDisk.exportParts(), here or from the kernel worker) as a .kwsparse.gz file. */
 export async function downloadKwsparse(parts: BlobPart[], blocks: number): Promise<{ name: string; blocks: number; bytes: number }> {
 	const blob = await gzipBlob(parts);
-	const name = `kwdata-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.kwsparse.gz`;
+	const name = `kwdata-${fileStamp()}.kwsparse.gz`;
+	saveBlob(blob, name);
+	return { name, blocks, bytes: blob.size };
+}
+
+/** Now as a file name's part: 2026-11-30-12-34-56 (UTC). */
+export const fileStamp = (): string => new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+
+/** Save `blob` as the file `name` (the browser's download). */
+export function saveBlob(blob: Blob, name: string): void {
 	const a = document.createElement("a");
 	a.href = URL.createObjectURL(blob);
 	a.download = name;
@@ -212,7 +221,6 @@ export async function downloadKwsparse(parts: BlobPart[], blocks: number): Promi
 	a.click();
 	a.remove();
 	setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-	return { name, blocks, bytes: blob.size };
 }
 
 /** Stop a running disk's saves (and wait for one in flight) before its store is replaced. */

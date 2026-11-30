@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // What shows over the desktop, all in the alert family of Dialog.tsx: the
 // confirm dialog (ui.ask()), the paste dialog (the key bar's Paste where the
-// Clipboard API is unavailable), the Resume card after Suspend (and the
-// Continue card while paused) in the middle of the desktop, the card of a tab
+// Clipboard API is unavailable), the Resume card after Suspend (the Continue
+// card while paused, and before the restore of a session saved with the TPM,
+// Unlock and resume) in the middle of the desktop, the card of a tab
 // that gave way to the one with the data disk, and the toast, a
 // small notification under the top bar. The boot's progress is the top
 // bar's boot indicator (BootIndicator.tsx).
@@ -12,6 +13,7 @@ import { inSurface, isField } from "../focus.ts";
 import { KW } from "../kw.ts";
 import { useStore } from "../store.ts";
 import { fmtMiB } from "../format.ts";
+import { resumeFresh, resumeWithPasskey, useTpm } from "../tpm.ts";
 import { Alert, AlertButton, AlertContent, Dialog } from "./Dialog.tsx";
 import { Mark } from "./icons.tsx";
 
@@ -23,6 +25,12 @@ import { Mark } from "./icons.tsx";
  * the preview, the terminal windows), whose last screen shows dimmed behind
  * it; the dim takes no clicks, so the terminal still scrolls.
  *
+ * A session saved with the TPM, on the load that restores it (tpm.ts
+ * resumeUnlock()): the same card, before the restore, with Unlock and resume
+ * (#resume: the passkey's prompt starts in its click, and the restore needs
+ * no other) and Boot fresh (#resume-fresh), and why the last prompt came to
+ * nothing under them (#resume-card-note).
+ *
  * Focus: Resume takes it when the card appears (the stopped machine takes no
  * keys), so Enter or Space resumes; not from a field or dialog the user is
  * in. Continue does not: any key typed for the guest continues (boot.ts
@@ -32,14 +40,32 @@ export function ResumeCard() {
 	const suspended = useStore((s) => s.suspended);
 	const paused = useStore((s) => s.paused);
 	const bytes = useStore((s) => s.suspendedBytes);
+	const unlock = useTpm().resume;
 	const resume = useRef<HTMLButtonElement>(null);
+	const waiting = !!unlock;
 	useEffect(() => {
-		if (!suspended) return;
+		if (!suspended && !waiting) return;
 		// Not ownsKeys(): from a Dock or top bar button (a Suspend picked there) Resume takes the focus.
 		const a = document.activeElement;
 		if (inSurface(a) || isField(a)) return;
 		resume.current?.focus({ preventScroll: true });
-	}, [suspended]);
+	}, [suspended, waiting]);
+	if (unlock) {
+		return (
+			<div id="resume-card" className="pointer-events-none absolute inset-0 z-(--z-resume) grid place-items-center bg-black/30 px-4">
+				<section role="region" aria-labelledby="resume-card-title" className="alert pointer-events-auto">
+					<AlertContent id="resume-card" icon="pause" title="Suspended"
+						msg="The session was saved with its TPM, which your passkey opens: unlock it to resume. Boot fresh discards the session."
+						actions={<>
+							<AlertButton id="resume-fresh" disabled={unlock.asking} onClick={() => resumeFresh()}>Boot fresh</AlertButton>
+							<AlertButton id="resume" ref={resume} kind="primary" aria-describedby="resume-card-msg" disabled={unlock.asking} onClick={() => resumeWithPasskey()}>Unlock and resume</AlertButton>
+						</>}>
+						{unlock.note && <p id="resume-card-note" role="status" className="alert-hint mt-2.5 text-warn">{unlock.note}</p>}
+					</AlertContent>
+				</section>
+			</div>
+		);
+	}
 	if (!suspended && !paused) return null;
 	const msg = suspended
 		? `The system is saved in this browser${bytes ? ` (${fmtMiB(bytes)})` : ""}.`

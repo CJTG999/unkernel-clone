@@ -62,6 +62,14 @@
 // /_vk/kwvk-naga.wasm; a build emits it as /assets/kwvk-naga-<16 hex digits
 // of its sha256>.wasm.
 //
+// The TPM engine (createKernel({ tpm }), the page's TPM option): kwtpm.wasm
+// (tpm/build.sh), optional, picked the same way: KW_TPM=<dir> (KW_TPM=0:
+// none), else a local build's vendor/build/tpm/ with a local kernel, else
+// the release's (page.json's tpm) on the mirror, as it is (the SDK's
+// engine loader does not gunzip). Without it the page offers no TPM. The
+// dev server serves it at /_tpm/kwtpm.wasm; a build emits it as
+// /assets/kwtpm-<16 hex digits of its sha256>.wasm.
+//
 // The images' URLs: the dev server answers /distros/<name>.erofs itself
 // (vite.config.ts, server/range.ts; revalidated, since a local image is
 // rebuilt in place). A build names each by its content,
@@ -77,6 +85,7 @@
 //                             gives their image ids)
 //   KW_GL=<dir> | 0           the GL renderer (virgl.mjs, virgl.wasm) | none
 //   KW_VK=<dir> | 0           the Vulkan translator (kwvk-naga.wasm) | none
+//   KW_TPM=<dir> | 0          the TPM engine (kwtpm.wasm) | none
 //   KW_KERNEL_RELEASE=<tag>   this release instead of the newest (e.g. v0.2.0)
 //   KW_MIRROR=<url>           the release mirror (the base before /<tag>/<file>)
 //   KW_LOCAL=1 | 0            use a local build when there is one (default,
@@ -111,6 +120,9 @@ export const GL_FILES = ["virgl.mjs", "virgl.wasm"] as const;
 const LOCAL_VK = `${ROOT}vendor/build/vk/`;
 /** The guest Vulkan renderer's translator (vk/naga/build.sh; a release asset of the same name). */
 export const VK_FILE = "kwvk-naga.wasm";
+const LOCAL_TPM = `${ROOT}vendor/build/tpm/`;
+/** The TPM engine (tpm/build.sh; a release asset of the same name). */
+export const TPM_FILE = "kwtpm.wasm";
 const BASE_ASSET = "unkernel.wasm";
 const INDEX_ASSET = "distros.json";
 /** An image file: NAME.erofs or NAME.ext4 (distros.json's `file`). */
@@ -158,9 +170,13 @@ export interface PageSource {
 	/** Where the GL renderer comes from, or why there is none (logged). */
 	glWhy: string;
 	/** The guest Vulkan renderer's translator (see the top), or null: the page offers no Vulkan. */
-	vk: PageVk | null;
+	vk: PageWasm | null;
 	/** Where the translator comes from, or why there is none (logged). */
 	vkWhy: string;
+	/** The TPM engine (see the top), or null: the page offers no TPM. */
+	tpm: PageWasm | null;
+	/** Where the TPM engine comes from, or why there is none (logged). */
+	tpmWhy: string;
 	/**
 	 * The release mirror's URLs (see the top), or null: the page's own files.
 	 * With it, base is "" and the images' url is the mirror's (file "").
@@ -175,10 +191,11 @@ export interface PageRemote {
 	/** virgl.mjs (it loads virgl.wasm next to itself), or null. */
 	gl: string | null;
 	vk: string | null;
+	tpm: string | null;
 }
 
-/** The guest Vulkan renderer's translator: kwvk-naga.wasm. */
-export interface PageVk {
+/** One wasm file the page fetches on demand: the Vulkan translator (kwvk-naga.wasm), the TPM engine (kwtpm.wasm). */
+export interface PageWasm {
 	wasm: string;
 	sha256: string;
 }
@@ -317,7 +334,7 @@ async function localSource(base: string, images: PageImage[], why: string): Prom
 	const want = await wantAbi();
 	const { abi } = await bundleInfo(bytes);
 	if (abi !== want) log(`warning: ${rel(base)} has kwemu ABI ${abi ?? "unknown"}, this checkout's include/kw_emu.h has ${want} (a stale local build?)`);
-	return { why, kernel: { tag: "local", date: (await stat(base)).mtime.toISOString(), sha256: sha256(bytes) }, linux: banner(bytes), base, distros: images, gl: null, glWhy: "", vk: null, vkWhy: "", remote: null };
+	return { why, kernel: { tag: "local", date: (await stat(base)).mtime.toISOString(), sha256: sha256(bytes) }, linux: banner(bytes), base, distros: images, gl: null, glWhy: "", vk: null, vkWhy: "", tpm: null, tpmWhy: "", remote: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +428,8 @@ interface PageFile { file: string; size: number; sha256: string; gz?: { file: st
 interface PageJson {
 	tag: string | null; abi: number | null; base: string | null; linux: string;
 	kernel: PageFile; kernelSmp: PageFile | null; gl: PageFile[] | null; vk: PageFile | null; distros: IndexEntry[];
+	/** Absent in releases from before the TPM. */
+	tpm?: PageFile | null;
 }
 
 /** The release mirror's base (see the top). */
@@ -433,7 +452,7 @@ async function releaseSource(why: string): Promise<PageSource> {
 	const abi = await wantAbi();
 	const entries = checkIndex({ abi: j.abi, base: j.base, distros: j.distros }, r.tag, abi);
 	const okFile = (f: PageFile | null | undefined) => !!f && /^[a-z0-9.-]+$/.test(f.file) && Number.isSafeInteger(f.size) && /^[0-9a-f]{64}$/.test(f.sha256);
-	if (!okFile(j.kernel) || (j.kernelSmp && !okFile(j.kernelSmp)) || (j.vk && !okFile(j.vk)) || (j.gl && (j.gl.length !== GL_FILES.length || !j.gl.every(okFile))))
+	if (!okFile(j.kernel) || (j.kernelSmp && !okFile(j.kernelSmp)) || (j.vk && !okFile(j.vk)) || (j.tpm && !okFile(j.tpm)) || (j.gl && (j.gl.length !== GL_FILES.length || !j.gl.every(okFile))))
 		throw new Error(`release ${r.tag}: ${PAGE_ASSET}: a bad file entry`);
 	const url = (name: string) => `${MIRROR}/${encodeURIComponent(r.tag)}/${name}`;
 	// The gzipped copy where there is one (the SDK gunzips it).
@@ -445,10 +464,11 @@ async function releaseSource(why: string): Promise<PageSource> {
 	return {
 		why: `release ${r.tag} on the mirror ${MIRROR} (${why})`,
 		kernel: { tag: r.tag, date: r.date, sha256: r.assets?.get(BASE_ASSET)?.sha256 ?? "" },
-		linux: j.linux, base: "", distros, gl: null, vk: null,
+		linux: j.linux, base: "", distros, gl: null, vk: null, tpm: null,
 		glWhy: gl ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${GL_FILES.join(" and ")}`,
 		vkWhy: j.vk ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${VK_FILE}`,
-		remote: { kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gl: gl ? url(gl.file) : null, vk: j.vk ? pick(j.vk) : null },
+		tpmWhy: j.tpm ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${TPM_FILE}`,
+		remote: { kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gl: gl ? url(gl.file) : null, vk: j.vk ? pick(j.vk) : null, tpm: j.tpm ? url(j.tpm.file) : null },
 	};
 }
 
@@ -482,9 +502,9 @@ async function withGl(s: PageSource): Promise<PageSource> {
 	return { ...s, gl, glWhy: gl ? `a local build in ${rel(LOCAL_GL)}` : `no ${rel(LOCAL_GL)}${GL_FILES[0]} (gl/wasm/build.sh)` };
 }
 
-/** VK_FILE in `dir`, checked and hashed, or null when it is missing. */
-async function vkDir(dir: string): Promise<PageVk | null> {
-	const wasm = path.join(dir, VK_FILE);
+/** The wasm file `name` in `dir`, checked and hashed, or null when it is missing. */
+async function wasmIn(dir: string, name: string): Promise<PageWasm | null> {
+	const wasm = path.join(dir, name);
 	if (!(await isFile(wasm))) return null;
 	const bytes = new Uint8Array(await readFile(wasm));
 	checkWasm(bytes, rel(wasm));
@@ -496,13 +516,27 @@ async function withVk(s: PageSource): Promise<PageSource> {
 	const kv = process.env.KW_VK;
 	if (kv === "0") return { ...s, vk: null, vkWhy: "KW_VK=0" };
 	if (kv) {
-		const vk = await vkDir(path.resolve(kv));
+		const vk = await wasmIn(path.resolve(kv), VK_FILE);
 		if (!vk) throw new Error(`KW_VK=${kv}: no ${VK_FILE} there (vk/naga/build.sh)`);
 		return { ...s, vk, vkWhy: `KW_VK=${kv}` };
 	}
 	if (s.kernel.tag !== "local") return s;
-	const vk = await vkDir(LOCAL_VK);
+	const vk = await wasmIn(LOCAL_VK, VK_FILE);
 	return { ...s, vk, vkWhy: vk ? `a local build in ${rel(LOCAL_VK)}` : `no ${rel(LOCAL_VK)}${VK_FILE} (vk/naga/build.sh)` };
+}
+
+/** The page's TPM engine (see the top): KW_TPM, else a local kernel's vendor/build/tpm/, else the release's. */
+async function withTpm(s: PageSource): Promise<PageSource> {
+	const kt = process.env.KW_TPM;
+	if (kt === "0") return { ...s, tpm: null, tpmWhy: "KW_TPM=0" };
+	if (kt) {
+		const tpm = await wasmIn(path.resolve(kt), TPM_FILE);
+		if (!tpm) throw new Error(`KW_TPM=${kt}: no ${TPM_FILE} there (tpm/build.sh)`);
+		return { ...s, tpm, tpmWhy: `KW_TPM=${kt}` };
+	}
+	if (s.kernel.tag !== "local") return s;
+	const tpm = await wasmIn(LOCAL_TPM, TPM_FILE);
+	return { ...s, tpm, tpmWhy: tpm ? `a local build in ${rel(LOCAL_TPM)}` : `no ${rel(LOCAL_TPM)}${TPM_FILE} (tpm/build.sh)` };
 }
 
 async function choose(): Promise<PageSource> {
@@ -528,7 +562,7 @@ async function choose(): Promise<PageSource> {
 }
 
 const describe = (s: PageSource) => `${s.kernel.tag === "local" ? "a local build" : `release ${s.kernel.tag}`}${s.remote ? " (mirror)" : ""}, Linux ${s.linux || "?"}; ` +
-	s.distros.map((d) => `${d.name} ${mib(d.size)}`).join(", ") + `; GL renderer: ${s.gl || s.remote?.gl ? "yes" : "none"}; Vulkan translator: ${s.vk || s.remote?.vk ? "yes" : "none"}`;
+	s.distros.map((d) => `${d.name} ${mib(d.size)}`).join(", ") + `; GL renderer: ${s.gl || s.remote?.gl ? "yes" : "none"}; Vulkan translator: ${s.vk || s.remote?.vk ? "yes" : "none"}; TPM engine: ${s.tpm || s.remote?.tpm ? "yes" : "none"}`;
 
 let once: Promise<PageSource> | undefined;
 
@@ -537,7 +571,7 @@ let once: Promise<PageSource> | undefined;
  * dev server's; once per process; see the top). It logs the choice.
  */
 export function pageSource(dev: boolean): Promise<PageSource> {
-	return (once ??= choose().then(withGl).then(withVk).then((s) => {
+	return (once ??= choose().then(withGl).then(withVk).then(withTpm).then((s) => {
 		if (!s.remote) for (const d of s.distros) d.url = `/distros/${dev ? path.basename(d.file) : servedName(d)}`;
 		if (dev) log(`${describe(s)} (${s.why})`);
 		else {
@@ -555,6 +589,7 @@ export function pageSource(dev: boolean): Promise<PageSource> {
 			}
 			log(`  GL renderer: ${s.gl ? `${rel(path.dirname(s.gl.mjs))}/ (${s.glWhy})` : s.remote?.gl ? `${s.remote.gl} (${s.glWhy})` : `none (${s.glWhy})`}`);
 			log(`  Vulkan translator: ${s.vk ? `${rel(s.vk.wasm)} (${s.vkWhy})` : s.remote?.vk ? `${s.remote.vk} (${s.vkWhy})` : `none (${s.vkWhy})`}`);
+			log(`  TPM engine: ${s.tpm ? `${rel(s.tpm.wasm)} (${s.tpmWhy})` : s.remote?.tpm ? `${s.remote.tpm} (${s.tpmWhy})` : `none (${s.tpmWhy})`}`);
 			log(line);
 		}
 		return s;

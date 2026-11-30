@@ -19,6 +19,8 @@
 // - Bluetooth: the guest's adapter and the browser's BLE devices (at once:
 //   bluetooth.ts);
 // - USB devices: WebUSB devices on the guest's root hub (at once: usb.ts);
+// - TPM: the option, then the TPM's state, Unlock, its passkeys and
+//   recovery code, Export, Import and Clear (TpmSettings.tsx; tpm.ts);
 // - Desktop: the wallpaper and its dim and blur (at once, DesktopSettings.tsx);
 // - Session: suspend in the background, ask before closing;
 // - Keyboard: the shortcuts (keys.ts COMMANDS), under the keyboard the
@@ -47,9 +49,10 @@ import { AboutInfo } from "./About.tsx";
 import { AppShell, H3, K, type SectionDef } from "./AppShell.tsx";
 import { Keyboard } from "./KeysHud.tsx";
 import { DesktopSettings } from "./DesktopSettings.tsx";
-import { BluetoothIcon, DiskIcon, DisplayIcon, KeysIcon, LayersIcon, MemIcon, PauseIcon, PlugIcon, PreviewIcon, Triangle, UsbIcon, WallpaperIcon } from "./icons.tsx";
+import { BluetoothIcon, DiskIcon, DisplayIcon, KeysIcon, LayersIcon, LockIcon, MemIcon, PauseIcon, PlugIcon, PreviewIcon, Triangle, UsbIcon, WallpaperIcon } from "./icons.tsx";
 import { DisplayOptions, DistroOptions, FontSize, MachineOptions, NetworkOptions, SessionOptions, StorageOptions, TermGlass, TermTheme } from "./Options.tsx";
 import { TailscaleSettings } from "./TailscaleSettings.tsx";
+import { TpmSettings } from "./TpmSettings.tsx";
 
 const SECTIONS: SectionDef[] = [
 	{ id: "boot", name: "Machine", icon: <MemIcon size={14} />, desc: "The virtual machine and the kernel. Applied when you reboot." },
@@ -60,6 +63,7 @@ const SECTIONS: SectionDef[] = [
 	{ id: "serial", name: "Serial ports", icon: <PlugIcon />, desc: "This browser's serial devices as the guest's /dev/ttyACM ports. Applied at once." },
 	{ id: "bluetooth", name: "Bluetooth", icon: <BluetoothIcon />, desc: "The guest's Bluetooth adapter, and the devices it can find. Applied at once." },
 	{ id: "usb", name: "USB devices", icon: <UsbIcon />, desc: "This browser's USB devices on the guest's USB ports. Applied at once." },
+	{ id: "tpm", name: "TPM", icon: <LockIcon />, desc: "A TPM 2.0 for the guest, kept in this browser and sealed by your passkey. Turning it on or off applies when you reboot." },
 	{ id: "desktop", name: "Desktop", icon: <WallpaperIcon size={14} />, desc: "The theme, the wallpaper and the console after boot. Applied at once." },
 	{ id: "session", name: "Session", icon: <PauseIcon size={14} />, desc: "Saving the running system when the tab is hidden or closed." },
 	{ id: "keys", name: "Keyboard", icon: <KeysIcon />, desc: <>Shortcuts work anywhere: {PREFIX}, then a key.</> },
@@ -70,7 +74,7 @@ const SETTING_SECTION: Record<string, Tab> = {
 	mem: "boot", cpus: "boot", worker: "boot", jit: "boot", verbose: "boot", append: "boot",
 	distro: "distro", root: "distro", data: "storage", datasize: "storage", wisp: "network",
 	tailscale: "network", tsserver: "network", tsserverkey: "network", tshost: "network",
-	display: "display", gl: "display", vk: "display", sound: "display", mic: "display", cam: "display", autosuspend: "session", askleave: "session",
+	display: "display", gl: "display", vk: "display", sound: "display", mic: "display", cam: "display", tpm: "tpm", autosuspend: "session", askleave: "session",
 };
 
 /** The sections whose options differ from this boot's settings. */
@@ -102,6 +106,7 @@ export function Settings() {
 				: id === "serial" ? <SerialPorts />
 				: id === "bluetooth" ? <BluetoothSettings />
 				: id === "usb" ? <UsbDevices />
+				: id === "tpm" ? <TpmSettings />
 				: id === "desktop" ? <DesktopSettings />
 				: id === "session" ? <SessionOptions />
 				: id === "keys" ? <KeysHelp />

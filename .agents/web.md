@@ -47,7 +47,8 @@ their top):
   guest's own address in the preview, any other http(s) URL in a new tab,
   each only after the user confirms), `serial.ts` (Web Serial devices on the
   guest's `/dev/ttyACM0..3`), `bluetooth.ts` (the adapter behind the guest's
-  hci0: Web Bluetooth's devices through an emulated LE controller), `wayland.ts` and `wayland/` (the guest's Wayland apps: wland
+  hci0: Web Bluetooth's devices through an emulated LE controller), `tpm.ts`
+  (the TPM: its option, Unlock, Export, Import, Clear, the resume's passkey), `wayland.ts` and `wayland/` (the guest's Wayland apps: wland
   on vsock and kwshm), `sw.ts` (the service worker's registration and the
   update check), `profile.ts` (`/profile.html`).
 - The desktop: `wm.ts` (the window manager), `wmsnap.ts` (the tiles'
@@ -78,8 +79,8 @@ their top):
   they share; `Cpu.tsx`, `Memory.tsx`, `Disk.tsx` and `Resource.tsx`,
   their shared parts; `Network.tsx`; `Ports.tsx`; `Display.tsx` and `Gpu.tsx`, its GPU
   renderers' sections; `Media.tsx` (sound, microphone, camera); `Bluetooth.tsx`,
-  `Serial.tsx`, `Usb.tsx` and `Devices.tsx`, their shared parts;
-  `Transfers.tsx`),
+  `Serial.tsx`, `Usb.tsx` and `Devices.tsx`, their shared parts; `Tpm.tsx`;
+  `Transfers.tsx`), `TpmSettings.tsx` (Settings > TPM),
   `TailscalePanel.tsx` (Tailscale's part of the Network applet),
   `Glance.tsx` (resource helpers the Overview, the widget and the
   applets share), `Charts.tsx`, `Launcher.tsx`, `Installer.tsx`,
@@ -106,8 +107,9 @@ border, corners filled, opaque) and `apple-touch-icon.png` are `assets/logo.svg`
 and scaled nearest neighbour (`magick -filter point`).
 `web/vite.config.ts` holds the COOP/COEP headers (Nitro route rules, plus
 the dev server's own responses), `__KW_BUILD__`, `virtual:unkernel-kernel`
-(the kernel's URLs, the GL renderer's URL and the list of images), the dev
-server's `/distros/` and `/_gl/` middleware, and the build step that copies
+(the kernel's URLs, the GL renderer's, the Vulkan translator's and the TPM
+engine's URLs and the list of images), the dev server's `/distros/` and
+`/_gl/` (`/_vk/`, `/_tpm/`) middleware, and the build step that copies
 the images into the output (below).
 
 ## The page's kernel and distro images
@@ -151,8 +153,9 @@ deploying the page needs no kernel toolchain.
   immutable, for the origins it knows (unkernel.dev, localhost, LAN
   addresses, `*.vercel.app`). The kernels and the Vulkan translator are
   their `.wasm.gz` (the mirror sends files as they are; the SDK gunzips a
-  body that starts with gzip's magic, `js/core/load.ts`), the GL renderer
-  and the images as they are, and nothing goes into the output;
+  body that starts with gzip's magic, `js/core/load.ts`), the GL renderer,
+  the TPM engine (`js/web/tpm.ts` compiles the body as it is) and the
+  images as they are, and nothing goes into the output;
   `page.json`'s ABI must be this checkout's. The GitHub API gives the
   newest release (60 requests an hour per IP without `GITHUB_TOKEN` or
   `GH_TOKEN`; on any API failure the build follows `github.com`'s
@@ -275,6 +278,13 @@ deploying the page needs no kernel toolchain.
   `no-cache` with an ETag, untransformed: Vite would rewrite the module).
   Either is fetched only by a load with GL on, on the guest's first GL use
   (the SDK imports the module then; Guest GL, below).
+- The TPM engine (`kwtpm.wasm`, `tpm/build.sh`) the same way (`withTpm()`):
+  `KW_TPM=<dir>` (`KW_TPM=0`: none), else with a local kernel
+  `vendor/build/tpm/`, else `page.json`'s `tpm` (`web/scripts/page-assets.ts`
+  adds it when the release has the file; the release workflow does not build
+  it yet). `tpmUrl` (null without one: the TPM option is disabled and says
+  why), `/_tpm/kwtpm.wasm` in dev, `/assets/kwtpm-<16 hex digits>.wasm` in a
+  build; fetched only by a load with the TPM, at Unlock.
 - `web/src/sdk.ts` imports `js/core/index.ts`, `js/web/memory.ts` and
   `js/web/platform.ts`, not `js/web.ts`, whose own bundled kernel would
   become a second 10 MB asset. Its `kernelUrl` is a release's
@@ -535,6 +545,24 @@ deploying the page needs no kernel toolchain.
   after a scan and a connect to the device's guest address
   (`deviceAddress(id)`) when it is a device's button. An app runs once at a
   time, so with the app's terminal open a button shows that terminal.
+- TPM (`tpm.ts`, described at its top; `?tpm=1`, off by default, `?tpm=0`
+  off for a load; Settings > TPM, `#opt-tpm`, disabled with why where
+  `tpmBlocker()` finds no engine, no secure context, no WebAuthn, IndexedDB
+  or Web Locks): every boot gets `tpm: { store: idbTpmStore("main"), sealer:
+  passkeySealer() }` and no `/dev/tpm0` until Unlock (`#tpm-unlock`,
+  `#tb-tpm-unlock`: `vm.tpm.unlock()` in the click, before any await). The
+  first Unlock of an empty store makes the passkey; a record without a
+  recovery code then gets one, shown once (`#tpm-recovery`, Copy). Add a
+  passkey and New recovery code add slots; Unlock with the recovery code
+  (`#tpm-code`) reboots with `recoverySealer(code)` for one load. Export
+  downloads the record as stored (`kwtpm-<date>.json`); Import and Clear (a
+  required question naming LUKS volumes and keys) take the record's Web Lock,
+  at once when no TPM holds it, else (this tab's machine up) by a reboot whose
+  load does it before its TPM opens (sessionStorage `kw-tpm-pending`, the
+  recovery code too, taken as the boot starts). A passkey without PRF
+  (NotSupportedError) fails the TPM for that boot with a note; a TPM sealed
+  by a recovery code alone is not offered. Not run in a browser yet
+  (2026-11-30).
 - Sound is the SDK's `createAudioOut()` (js.md): an AudioWorklet fed by
   postMessage, because the kernel calls the import from a busy main thread
   (inline); scheduled buffers are the fallback where there is no secure
@@ -852,7 +880,9 @@ deploying the page needs no kernel toolchain.
   the two took together, red while one is lost), Sound and media (`#tb-media`, from sm up, and always while a
   program has the microphone or the camera open), Bluetooth (`#tb-bt`), Serial (`#tb-serial`) and USB
   (`#tb-usb`; the three device items only where the browser has the API, Bluetooth also only where the
-  browser sees a Bluetooth adapter on the computer),
+  browser sees a Bluetooth adapter on the computer), TPM (`#tb-tpm`, only with
+  the TPM option: a padlock, amber while locked, red when failed, from sm up
+  while ready),
   Transfers (`#tb-transfers`, only while one runs or finished lately),
   then the Control Center's item (`#tb-status`, `#tb-status-label`). The
   resource items are an icon and a slim bar (amber from 85 %, red from
@@ -977,6 +1007,10 @@ deploying the page needs no kernel toolchain.
     Disconnect; serial ports also a Terminal icon button) and Connect…
     (`#tb-serial-connect`, `#tb-usb-connect`) in the footer, which opens
     the browser's chooser and keeps the panel open.
+  - TPM (`Tpm.tsx`): the state and what it means (`#tb-tpm-detail`), why
+    the last passkey prompt came to nothing (`#tb-tpm-note`), what seals it;
+    the footer TPM settings... (`#tb-tpm-open`) and, while locked, Unlock
+    (`#tb-tpm-unlock`, `unlock()` from the click). Monitor is the kernel log.
   - Transfers (`Transfers.tsx`, `#tb-transfers`; the record is
     `transfers.ts`, in memory, the last 20 finished): uploads
     (`drop.ts` `uploadFiles()`: drops, Wayland drags, pasted files, Send
@@ -1046,7 +1080,7 @@ deploying the page needs no kernel toolchain.
   and the site's storage quota as a bar with the disk's share, the size and
   why the size is limited (StorageQuota.tsx), and the disk's actions),
   Network (Wisp, the preview), Display and sound (the microphone, the camera, the serial ports,
-  Bluetooth and the font size),
+  Bluetooth and the font size), TPM (TpmSettings.tsx; Rules, TPM),
   Desktop (DesktopSettings.tsx), Session, Keyboard, About; its footer
   says what changed and has Suspend (`#suspend`, Resume once suspended)
   and Reboot (`#reboot`). System: Overview (a resource monitor: the
@@ -2149,7 +2183,7 @@ deletes it: the fresh boot changes the disk; autosuspend.ts
   kernel URL (a hashed asset: another release cannot
   resume), the distro image's URL (`meta.distro`; a build's names its
   content, so another build of the same distro cannot resume) and the device
-  options (Display, Sound, Microphone, Network, Data disk) are
+  options (Display, Sound, Microphone, Network, Data disk, TPM) are
   as saved (the camera and kwshm follow the session's instead:
   `sessionDevicesFor()`), and inline when `snapshotDiskMismatch()` passes on the opened
   data disk. A disk that changed makes the session useless, so it is
@@ -2157,6 +2191,16 @@ deletes it: the fresh boot changes the disk; autosuspend.ts
   the disk lock is not offered it. Any refusal (a disk, a device, another
   kernel build) boots fresh with a warning line and a toast. A resumed or
   refused session is deleted.
+- With the TPM, `meta.tpm` keeps the record's uid and generation; a record
+  cleared, replaced or written since makes the session useless (deleted, as
+  for a changed disk). Its restore opens the record, which takes the passkey,
+  and WebAuthn needs a click on the load that restores it, so that load (after
+  Resume and on a plain load alike) shows the Resume card before the restore:
+  Unlock and resume (`#resume`: the sealer's `prefetch(uid, ids)` in the
+  click, offering only the record's passkeys; the restore uses that sealer, no
+  second prompt) and Boot fresh (`#resume-fresh`, which discards the session);
+  a closed prompt leaves the card, with why (`#resume-card-note`). A load
+  unlocking with the recovery code needs no card.
 - On a resume the terminal shows only the console's saved tail (the guest
   redraws nothing; below); where the boot lines showed after all (a plain
   load whose session took over 2 s to read), "Resumed the

@@ -24,7 +24,9 @@
 // resumed when it is shown, and closing the page asks first (autosuspend.ts).
 // With the Tailscale option (?tailscale=1) the network is a spec with the
 // node (tailscale.ts) in both modes; a node that cannot start leaves the boot
-// with the Wisp network only.
+// with the Wisp network only. With the TPM option (?tpm=1) the machine gets
+// the TPM tpm.ts makes (its record in IndexedDB, opened by a passkey), and a
+// session saved with it waits for the passkey before its restore.
 import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
@@ -53,6 +55,7 @@ import { attachTailscale, onTailscaleEvent, tailscaleCheck, tailscaleSpec } from
 import { attachSerial } from "./serial.ts";
 import { attachBluetooth } from "./bluetooth.ts";
 import { attachUsb } from "./usb.ts";
+import { applyTpmPending, attachTpm, resumeUnlock, tpmOption, tpmSessionMismatch } from "./tpm.ts";
 import { cameraIn, micIn, soundOut } from "./media.ts";
 import {
 	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
@@ -930,7 +933,7 @@ export function start(): void {
 	/** The camera (kwcam): on unless ?cam=0, and for a resume the session's, as kwshm. */
 	let cam = cfg.cam;
 	let camOwn: boolean | null = null;
-	const sessionDevices = (): SessionDevices => ({ display: cfg.display, sound: cfg.sound, mic: cfg.mic, cam, net: cfg.net, data: cfg.data, gl: cfg.gl, gpu: cfg.gpu, shm });
+	const sessionDevices = (): SessionDevices => ({ display: cfg.display, sound: cfg.sound, mic: cfg.mic, cam, net: cfg.net, data: cfg.data, gl: cfg.gl, gpu: cfg.gpu, shm, tpm: cfg.tpm });
 	/**
 	 * The devices a suspended session is matched against: this load's, except
 	 * that guest GL and its virtio-gpu device follow the session's (it resumes
@@ -1011,8 +1014,8 @@ export function start(): void {
 		const inlineDisks = !cfg.worker ? [...(distroDisk ? [distroDisk] : []), ...disks as BlockDevice[]] : null;
 		// Its data disk open in another tab: not resumed here, and kept (it is that tab's to resume).
 		const elsewhere = otherTab && meta.devices.data ? "the data disk is open in another tab" : null;
-		// A data disk that changed since can never resume it: forget it then.
-		const stale = !elsewhere && inlineDisks ? snapshotDiskMismatch(meta.disks, inlineDisks) : null;
+		// A data disk or a TPM record that changed since can never resume it: forget it then.
+		const stale = (!elsewhere && inlineDisks ? snapshotDiskMismatch(meta.disks, inlineDisks) : null) ?? (!elsewhere && meta.tpm ? await tpmSessionMismatch(meta.tpm) : null);
 		const why = sessionMismatch(meta, kernelUrl, sessionDevicesFor(meta), distroRef) ?? elsewhere ?? stale;
 		if (why) {
 			ui.check("session", "Suspended session", "info", `${label}; not resumed`, why);
@@ -1130,10 +1133,13 @@ export function start(): void {
 			commit: async (snap, signal) => {
 				tSnap = performance.now() - t0;
 				saved = Date.now();
+				const tpm = snap.devices.tpm?.part;
 				bytes = await saveSession(snap, {
 					saved, kernelUrl, devices: sessionDevices(), screen: screenTail.text(), worker: cfg.worker, distro: distroRef, preview: previewState(),
 					// The terminals' sessions, detached by the restore (wterms.ts), and the current terminal (the record's names stay: saved sessions load).
 					windows: terminals.saved(snap.ttys ?? []), win: currentTerminal(),
+					// The TPM's record it belongs to: its resume needs that record's passkey (tpm.ts resumeUnlock()).
+					...(tpm?.uid !== undefined ? { tpm: { uid: tpm.uid, gen: tpm.gen ?? 0 } } : {}),
 				}, signal);
 				wrote = true;
 				tStored = performance.now() - t0;
@@ -1751,6 +1757,7 @@ export function start(): void {
 	// --- boot --------------------------------------------------------------------
 	async function boot() {
 		await claimDisk(); // the data disk open in another tab: asked first (and maybe waits here)
+		await applyTpmPending(); // a TPM Clear, Import or recovery code the last load left for this one, before the TPM opens
 		ui.setState("loading", "Downloading");
 		setLive(" .... ", "Downloading");
 		const t0 = performance.now();
@@ -1943,6 +1950,8 @@ export function start(): void {
 			bluetooth: true,
 			// A USB root hub, for WebUSB devices attached later (usb.ts); nothing until one is.
 			usb: true,
+			// With the TPM option: its record in IndexedDB, opened by a passkey at Unlock (tpm.ts); no /dev/tpm0 until then.
+			tpm: tpmOption(),
 		};
 		// The network: Wisp (net.ts), as a spec in worker mode or with the Tailscale node (which runs on
 		// this thread in both modes; the SDK bridges its packets to the worker), else a NetStack here.
@@ -1970,7 +1979,14 @@ export function start(): void {
 			va: cfg.va,
 		});
 		// A session on this load's CPU count (another: offerResumeCpus(), above).
-		const resume = await offerResume(session, dataDisks);
+		let resume = await offerResume(session, dataDisks);
+		// Saved with the TPM: its restore opens the record, which takes the passkey, so a click on this load first (tpm.ts).
+		if (resume?.meta.tpm && !await resumeUnlock(resume.meta.tpm.uid)) {
+			ui.hostLog("[host] suspended session: booting fresh instead of unlocking its TPM, discarded");
+			await clearSession().catch(() => {});
+			dropSessionGl();
+			resume = null;
+		}
 		if (!resume) unquiet(); // a fresh boot
 		kernelStarting = true;
 		try {
@@ -2076,6 +2092,8 @@ export function start(): void {
 		attachBluetooth(vm, (l) => ui.hostLog(l));
 		// USB devices (usb.ts): the WebUSB devices allowed before, and Connect in Settings.
 		attachUsb(vm, (l) => ui.hostLog(l));
+		// The TPM (tpm.ts): its status for Settings > TPM, the top bar's applet and Unlock.
+		attachTpm(vm);
 		// Wayland apps (wayland.ts): wland's relay connects to vsock port 1023 when the guest's first Wayland app starts.
 		const stopWayland = attachWayland(vm, (l) => ui.hostLog(l));
 		KW.wayland = waylandApi;

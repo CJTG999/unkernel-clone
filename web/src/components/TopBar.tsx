@@ -33,7 +33,8 @@
 //   the page's time); sound and media (#tb-media, Media.tsx: the speaker, and
 //   the microphone's or the camera's glyph with a dot while the guest uses
 //   it, then also under sm); Bluetooth (#tb-bt, Bluetooth.tsx), the serial ports (#tb-serial,
-//   Serial.tsx) and USB (#tb-usb, Usb.tsx); the transfers (#tb-transfers,
+//   Serial.tsx) and USB (#tb-usb, Usb.tsx); the TPM (#tb-tpm, Tpm.tsx: only with the TPM
+//   option, amber while locked); the transfers (#tb-transfers,
 //   Transfers.tsx: only while one runs or finished lately). An applet's item may show
 //   nothing (it has nothing to say). Its panel (#tb-<id>-panel: the header
 //   with the state and the Monitor and Settings icon buttons, the applet's
@@ -84,6 +85,7 @@ import { MemoryItem, MemoryPanel } from "./applets/Memory.tsx";
 import { NetworkItem, NetworkPanel } from "./applets/Network.tsx";
 import { PortsItem, PortsPanel } from "./applets/Ports.tsx";
 import { SerialItem, SerialPanel } from "./applets/Serial.tsx";
+import { TpmItem, TpmPanel } from "./applets/Tpm.tsx";
 import { TransfersItem, TransfersPanel } from "./applets/Transfers.tsx";
 import { UsbItem, UsbPanel } from "./applets/Usb.tsx";
 import { BootSlot } from "./BootIndicator.tsx";
@@ -173,6 +175,7 @@ const APPLETS: { id: string; Item: ComponentType<AppletItemProps>; Panel: Compon
 	{ id: "bt", Item: BluetoothItem, Panel: BluetoothPanel },
 	{ id: "serial", Item: SerialItem, Panel: SerialPanel },
 	{ id: "usb", Item: UsbItem, Panel: UsbPanel },
+	{ id: "tpm", Item: TpmItem, Panel: TpmPanel },
 	{ id: "transfers", Item: TransfersItem, Panel: TransfersPanel },
 ];
 
