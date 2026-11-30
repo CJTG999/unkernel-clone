@@ -24,9 +24,10 @@ Encoding coverage and semantic validation are reported separately.
 2026-11-30: builds and execution run exclusively through `ssh desktop` on an
 Intel Core Ultra 7 270K Plus, 24 CPUs, Zig 0.16.0, Node 24.21.0, LLVM 23.1.5,
 patched LLD 22.1.8 and Binaryen 133. Files move with `scp`; the local computer
-is used for editing and inspection. The final review uses the isolated
-`/home/jeremy/unkernel-isa-review-20261130` checkout. Earlier evidence is retained
-in `/home/jeremy/unkernel-isa-audit-20261129/audit-logs`.
+is used for editing and inspection. The final `x86-exp-isa-fixes` integration
+uses `/home/jeremy/unkernel-x86-exp-isa-fixes`; its results are retained in that
+checkout's `audit-logs/`. Earlier evidence is retained in
+`/home/jeremy/unkernel-isa-audit-20261129/audit-logs`.
 
 ## Review and repairs
 
@@ -67,11 +68,16 @@ The following groups contain implemented repairs and targeted tests:
   PROT_NONE handling; #AC priorities and vector/masked/F16C exemptions;
   faulting scalar RMW flags; POPF NT/RF behavior; TF transitions and
   MOV/POP SS/LSS interrupt/debug shadow across interpreter, JIT and kernel.
-- **Kernel shadow stack:** x86 tasks use a 32 KiB Wasm shadow stack, rather
-  than the 16 KiB arm64 allocation. Deep reference-SIMD frames otherwise
-  overrun the task allocation and corrupt SLUB metadata before a later fault.
-  The stack audit instruments every lowered `__stack_pointer` update and
-  checks it against the live task allocation.
+- **Kernel shadow stack:** `CONFIG_WASM_X86` selects a 32 KiB Wasm shadow
+  stack (`THREAD_SIZE_ORDER = 3`) at build time, instead of the 16 KiB
+  arm64-only allocation. It applies to every kernel task in an x86-enabled
+  image, not only a task currently executing x86 code. Deep x86
+  reference-SIMD frames otherwise overrun the task allocation and corrupt
+  SLUB metadata before a later fault. `x64-stack-audit.py` temporarily
+  instruments lowered `vmlinux32.wasm`: it guards each ordinary
+  `__stack_pointer` assignment against the live task allocation, while
+  excluding stack-switch and new-stack entry points that establish or restore
+  a task's stack. This is a test guard, not a production stack guard.
 - **x87:** pending/nonwaiting exceptions, stack faults, environment metadata,
   control word normalization, NaN/unsupported arithmetic inputs, rounding and
   wrapped unmasked overflow/underflow, scalar/BCD stores and conversions,
@@ -88,7 +94,9 @@ function imports. These helpers are not an external execution backend.
 The original trap word `c90e79e2c4` corresponds to instruction bytes
 `c4 e2 79 0e c9`, VTESTPS. Those exact bytes have a direct regression test.
 Earlier packing/broadcast/shift repairs associated with the OpenSSH failure
-were rechecked independently; a successful login is not used as ISA evidence.
+were rechecked independently. The final amd64 Alpine regression does include
+an actual public-key OpenSSH login by an amd64 client to an amd64 server, but
+that successful integration check is not used as ISA-conformance evidence.
 
 ## Independent coverage
 
@@ -150,7 +158,14 @@ KW_ARCH=x64 JOBS=24 kernel/build.sh kernel
 KW_ARCH=x64 JOBS=24 kernel/build.sh smp
 node test/x64-kernel-audit.mjs
 python test/x64-stack-audit.py --cpus 1
+python test/x64-stack-audit.py --cpus 1 --no-jit
+python test/x64-stack-audit.py --cpus 2
 python test/x64-stack-audit.py --cpus 2 --no-jit
+KPATCH_UP=vendor/build/kernel/vmlinux32.wasm \
+KPATCH_SMP=vendor/build/kernel-smp/vmlinux32.wasm pnpm test:kpatch
+UNKERNEL_TEST_CPUS=2 pnpm test:api
+python test/x86-userland-root.py /tmp/amd64-root
+node test/x86-userland.mjs /tmp/amd64-root audit-logs/userland
 ```
 
 The full x64 matrix contains 28 guest/mode entries across seven runners,
@@ -169,24 +184,30 @@ The final implementation matrices pass:
 | XED target representatives | 194,147; zero decode, length or unclassified-UD errors | `completed-xed-dispatch.tsv` |
 | A64 normal and atomics | 77 runner checks each; 138 passed, one expected skip, zero failures with/without host SIMD; import checks pass | `completed-dual-a64.log`, `completed-dual-a64-atomics.log` |
 | Rebuilt UP/SMP kernels | Build and bundle complete | `completed-dual-up-build.log`, `completed-dual-smp-build.log` |
-| Final kernel matrix | 79/79 | `completed-dual-kernel/summary.json` |
-| x86 shadow-stack audit | Five x86 workloads, all lowered stack-pointer writes in UP/SMP and JIT/no-JIT | `completed-stack-{up,smp}-{jit,nojit}.log` |
+| Kernel patch | 5/5, including real UP-to-SMP and SMP-to-UP remapping and bundle checks | `completed-kpatch-real.log` |
+| Final kernel matrix | 79/79: 36 UP, 18 regular SMP-2, 5 SMP-4, and 20 repeated SMP cases | `completed-dual-kernel/summary.json` |
+| x86 shadow-stack audit | Five x86 workloads; 14,637 guarded lowered writes in each UP JIT/no-JIT run and 15,052 in each two-CPU SMP JIT/no-JIT run | `completed-stack-{up,smp}-{jit,nojit}.log` |
+| Two-CPU API suite | 156 pass, 0 fail, 3 optional skips | `completed-api-smp.log` |
+| amd64 Alpine userland | 1/2 CPUs × JIT/no-JIT: public-key OpenSSH login plus 12 Python native-output comparisons per configuration | `completed-userland/summary.json` |
 
 A64/shared source files are unchanged by the final x64-only decoder/BMI delta.
-The final kernel matrix uses a host vCPU budget of eight with the same UP/SMP,
-JIT/no-JIT and guest CPU configurations. The first review kernel matrix was
-41/42: the migration assertion sampled one CPU despite 182 moves, with zero
-bad computations. Its isolated repeat sampled both CPUs and passed. A later
-matrix's RNG output comparison failed because asynchronous host stderr split
-a guest output line in the merged log. The driver now preserves both streams
-and compares the guest stdout stream exactly; all property assertions, panic
-checks and exit checks remain. These failed records are retained alongside
-the final 42/42 run.
+The final kernel matrix uses a host vCPU budget of eight. Its 36 UP cases run
+all nine programs in memory32/memory64 with JIT on/off; its 18 regular SMP-2
+cases repeat that set with JIT on/off; the five SMP-4 cases are `kwtest`,
+`kwtest-x86_64`, `atomic-audit`, `mixed-a64` and `mixed-x86_64`; and its 20
+additional cases run each ISA's `kwtest` SMP subset five times at two and four
+CPUs. The first review kernel matrix was 41/42: the migration assertion sampled
+one CPU despite 182 moves, with zero bad computations. Its isolated repeat
+sampled both CPUs and passed. A later matrix's RNG output comparison failed
+because asynchronous host stderr split a guest output line in the merged log.
+The driver now preserves both streams and compares the guest stdout stream
+exactly; all property assertions, panic checks and exit checks remain. These
+failed records are retained; the 79/79 result does not explain them away.
 
 The 79-case kernel matrix covers UP memory32/memory64 with JIT on/off,
 SMP 2/4 CPUs, dual-ABI abitest, native fault-frame comparisons, RNG and
-atomic tests, mixed A64/x86 exec, and five additional SMP repetitions. PID 1
-test programs that successfully
+atomic tests, mixed A64/x86 exec, and the 20 repetitions above. PID 1 test
+programs that successfully
 exit cause Linux's `Attempted to kill init! exitcode=0` panic and CLI status
 253; only the exact successful-exit case with matching output is accepted.
 An arbitrary panic or failed assertion is rejected.
@@ -202,15 +223,18 @@ An arbitrary panic or failed assertion is rejected.
   42/42 parallel checkpoint.
   Their cause is unresolved; passing runs do not erase the failures or prove
   that they predate the repairs. No register, FP, TLS, atomic or coherence
-  corruption was reported by those failing placement assertions.
+  corruption was reported by those failing placement assertions. The final
+  affinity and migration coverage, including its 20 SMP repetitions, does not
+  establish that scheduler or placement issues are resolved.
 - The x86-host SMP matrix does not establish x86 TSO on an AArch64 host or all
   unaligned atomic interactions. Physical AArch64/qemu-aarch64 differential
   evidence is unavailable on desktop; the available A64 regressions are run.
 - Browser tests were not requested and are not run; browser data is preserved.
-  The original Arch llama CLI/model/browser invocation and an actual OpenSSH
-  login have not been rerun. Earlier llama CPU-backend validation covered
-  115 unary and 30 IQ2_XXS matrix cases in UP/SMP with JIT on/off; no further
-  llama build work is part of this review.
+  The original Arch llama CLI/model/browser invocation has not been rerun.
+  The separate amd64 Alpine regression did rerun its public-key OpenSSH login,
+  but not an OpenSSH distribution or workload matrix. Earlier llama CPU-backend
+  validation covered 115 unary and 30 IQ2_XXS matrix cases in UP/SMP with JIT
+  on/off; no further llama build work is part of this review.
 - Release/deployment, distro/network and persistent-disk matrices are not
   covered by these results. The test bundle has no persistent data-disk template.
 
