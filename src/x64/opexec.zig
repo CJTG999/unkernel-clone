@@ -73,6 +73,15 @@ inline fn sextVal(v: u64, bits: u8) u64 {
     };
 }
 
+/// The immediate of a store_r with register code 0xff (mov [mem], imm): the last sz bytes of the instruction at raw,
+/// sign-extended for a 64-bit store
+pub fn storeImm(o: Op, raw: [*]const u8) u64 {
+    const at = raw + o.len - o.sz;
+    if (o.sz == 1) return at[0];
+    const v = std.mem.readInt(u32, at[0..4], .little);
+    return if ((o.aux >> 6) == 3) @bitCast(@as(i64, @as(i32, @bitCast(v)))) else v;
+}
+
 inline fn readGprCode(r: *const Regs, code: u8) u64 {
     if (code >= 16) return (r.gpr[code - 16] >> 8) & 0xff;
     return r.gpr[code];
@@ -115,6 +124,24 @@ inline fn calcEa(s: c.St, op: Op) u64 {
     if (addr32) addr &= 0xffff_ffff;
     const segment: u8 = if (op.h == .lea_m) 0 else if (fs_seg) 5 else if (base_code == 4 or base_code == 5 or base_code == 12 or base_code == 13) 3 else 4;
     return c.segmentAddress(s, segment, addr);
+}
+
+/// rol / ror by a count of 1 to size-1 (decoded so): CF and OF as alu.execShift sets them, the other flags kept
+inline fn execRotateOp(r: *Regs, d_reg: u8, right: bool, size: u8, cnt: u64) void {
+    const m = widthMask(size);
+    const sb = signBit(size);
+    const v0 = r.gpr[d_reg] & m;
+    const sh: u6 = @intCast(cnt);
+    const v = if (size == 64)
+        (if (right) std.math.rotr(u64, v0, sh) else std.math.rotl(u64, v0, sh))
+    else
+        @as(u64, if (right) std.math.rotr(u32, @truncate(v0), sh) else std.math.rotl(u32, @truncate(v0), sh));
+    const msb = (v & sb) != 0;
+    const cf = if (right) msb else (v & 1) != 0;
+    // (OF for a count of 1; cleared otherwise, as alu.execShift does)
+    const of = if (right) msb != (((v >> @intCast(size - 2)) & 1) != 0) else msb != cf;
+    r.gpr[d_reg] = v;
+    r.rflags = (r.rflags & ~(c.CF | c.OF)) | (if (cf) c.CF else 0) | (if (cnt == 1 and of) c.OF else 0);
 }
 
 inline fn execShiftOp(r: *Regs, op_d: u8, kind: u8, size: u8, raw_cnt: u64) void {
@@ -322,6 +349,31 @@ pub fn execVecOp(r: *Regs, op: Op) void {
 
     switch (vk) {
         .vmov => writeVecOut(r, dst, is_vex, is_256, b),
+        .fp_s => {
+            // lane 0 from the operation (or from b), the rest of the low 128 bits from a
+            out = a;
+            const is_f64 = (op.aux & 4) != 0;
+            if ((op.aux & 8) != 0) {
+                if (is_f64) out[0] = b[0] else setL32(&out, 0, getL32(b, 0));
+            } else if (is_f64) {
+                out[0] = switch (op.aux & 3) {
+                    0 => so.f64Op(r, a[0], b[0], .add),
+                    1 => so.f64Op(r, a[0], b[0], .sub),
+                    2 => so.f64Op(r, a[0], b[0], .mul),
+                    else => so.f64Op(r, a[0], b[0], .div),
+                };
+            } else {
+                const x = getL32(a, 0);
+                const y = getL32(b, 0);
+                setL32(&out, 0, switch (op.aux & 3) {
+                    0 => so.f32Op(r, x, y, .add),
+                    1 => so.f32Op(r, x, y, .sub),
+                    2 => so.f32Op(r, x, y, .mul),
+                    else => so.f32Op(r, x, y, .div),
+                });
+            }
+            writeVecOut(r, dst, is_vex, false, out);
+        },
         .vzero => {
             if (op.aux == 0) {
                 for (0..16) |i| c.zeroYmmHi(r, @intCast(i));
@@ -574,6 +626,16 @@ pub fn execVecOp(r: *Regs, op: Op) void {
     }
 }
 
+/// (stats builds: generic instructions by encoding, in the gen_words table: op, map, pp, VEX, ModRM.reg, memory form)
+fn countGeneric(cpu: *Cpu, insn: d.Insn, from_jit: bool) void {
+    if (!kwemu.stats_on) return;
+    const pp: u32 = if (insn.is_vex) insn.vex_pp else if (insn.p_f2) 3 else if (insn.p_f3) 2 else if (insn.p_66) 1 else 0;
+    const reg: u32 = if (insn.has_modrm) (insn.modrm >> 3) & 7 else 0;
+    const mem: u32 = @intFromBool(insn.has_modrm and !insn.isReg());
+    const key: u32 = insn.op | (@as(u32, @intFromEnum(insn.map)) << 8) | (pp << 10) | (@as(u32, @intFromBool(insn.is_vex)) << 12) | (reg << 13) | (mem << 16) | (@as(u32, @intFromBool(insn.has_modrm)) << 17);
+    kwemu.countGenWord(cpu, key << 10, from_jit);
+}
+
 pub fn runOps(
     start_op: [*]const Op,
     first_op: [*]const Op,
@@ -594,7 +656,7 @@ pub fn runOps(
 
     while (true) {
         c.beginInstruction(s);
-        switch (o[0].h) {
+        sw: switch (o[0].h) {
             .nop => {},
             .mov_rr => {
                 writeGprSized(r, o[0].d, o[0].sz, r.gpr[o[0].e]);
@@ -627,7 +689,7 @@ pub fn runOps(
                 alu.setLogicFlags(r, r.gpr[o[0].d] & o[0].imm, o[0].sz);
             },
             .shift_ri => {
-                execShiftOp(r, o[0].d, o[0].aux, o[0].sz, o[0].imm);
+                if (o[0].aux >= 3) execRotateOp(r, o[0].d, o[0].aux == 4, o[0].sz, o[0].imm) else execShiftOp(r, o[0].d, o[0].aux, o[0].sz, o[0].imm);
             },
             .shift_rc => {
                 execShiftOp(r, o[0].d, o[0].aux, o[0].sz, r.gpr[c.RCX] & 0xff);
@@ -683,7 +745,53 @@ pub fn runOps(
                     2 => c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap),
                     3 => c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap),
                 };
-                writeGprSized(r, o[0].d, o[0].sz, val);
+                if (o[0].sz == 8) writeGpr8Code(r, o[0].d, val) else writeGprSized(r, o[0].d, o[0].sz, val);
+            },
+            .alu_rm => {
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
+                const val: u64 = if (o[0].sz == 64)
+                    (c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap))
+                else
+                    (c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap));
+                const reg: u4 = @truncate(o[0].d);
+                const kind = o[0].d >> 4;
+                if (kind < 8) {
+                    const res = alu.aluOp(r, @truncate(kind), r.gpr[reg], val, o[0].sz);
+                    if (res.write) writeGprSized(r, reg, o[0].sz, res.val);
+                } else if (kind == 8) {
+                    _ = alu.aluOp(r, 7, val, r.gpr[reg], o[0].sz);
+                } else {
+                    alu.setLogicFlags(r, val & r.gpr[reg], o[0].sz);
+                }
+            },
+            .cmov_rm => {
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
+                const val: u64 = if (o[0].sz == 64)
+                    (c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap))
+                else
+                    (c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap));
+                const reg: u4 = @truncate(o[0].d);
+                if (c.evalCc(r.rflags, @truncate(o[0].d >> 4))) {
+                    writeGprSized(r, reg, o[0].sz, val);
+                } else if (o[0].sz == 32) {
+                    r.gpr[reg] &= 0xffff_ffff;
+                }
+            },
+            .alu8_r => {
+                const a = readGprCode(r, o[0].d) & 0xff;
+                const b = if ((o[0].sz & 16) != 0) o[0].imm & 0xff else readGprCode(r, o[0].e) & 0xff;
+                if ((o[0].sz & 15) == 8) alu.setLogicFlags(r, a & b, 8) else _ = alu.aluOp(r, 7, a, b, 8);
+            },
+            .alu8_m => {
+                const raw_va = calcEa(s, o[0]);
+                const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
+                const m: u64 = c.readMem(s, u8, va) catch |err| return accessError(s, err, o, cap);
+                const other: u64 = if ((o[0].sz & 16) != 0) o[0].d else readGprCode(r, o[0].d) & 0xff;
+                const a = if ((o[0].sz & 32) != 0) other else m;
+                const b = if ((o[0].sz & 32) != 0) m else other;
+                if ((o[0].sz & 15) == 8) alu.setLogicFlags(r, a & b, 8) else _ = alu.aluOp(r, 7, a, b, 8);
             },
             .load_s => {
                 const raw_va = calcEa(s, o[0]);
@@ -702,7 +810,7 @@ pub fn runOps(
                 const raw_va = calcEa(s, o[0]);
                 const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const wlog: u2 = @truncate(o[0].aux >> 6);
-                const v = readGprCode(r, o[0].d);
+                const v = if (o[0].d == 0xff) storeImm(o[0], raw_base + (o[0].off - first_op[0].off)) else readGprCode(r, o[0].d);
                 switch (wlog) {
                     0 => c.writeMem(s, u8, va, @truncate(v)) catch |err| return accessError(s, err, o, cap),
                     1 => c.writeMem(s, u16, va, @truncate(v)) catch |err| return accessError(s, err, o, cap),
@@ -742,12 +850,48 @@ pub fn runOps(
                     r.gpr[o[0].d] = v;
                 }
             },
-            .load_v => {
+            .load_v => lv: {
                 const raw_va = calcEa(s, o[0]);
                 const va = c.checkAccessVa(s, raw_va) catch |err| return accessError(s, err, o, cap);
                 const is_vex = (o[0].sz & 0x80) != 0;
                 const is_256 = (o[0].sz & 0x3f) == 32;
                 const aligned = (o[0].aux & 0x80) != 0;
+                const nsc = o[0].sz & 0x0f;
+                if (nsc == 4 or nsc == 8) {
+                    const arith = (o[0].sz & 0x40) != 0;
+                    if (arith and (r.mxcsr & 0x1f80) != 0x1f80) continue :sw .generic;
+                    // movss / movsd load: bits 32 (64) to 127 become zero; VEX zeroes to 255.
+                    const x: u64 = if (nsc == 4)
+                        (c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap))
+                    else
+                        (c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap));
+                    if (arith) {
+                        // addss xmm, m32 and the like: lane 0 only
+                        const dst: u4 = @truncate(o[0].d);
+                        const k = o[0].aux >> 6;
+                        if (nsc == 8) {
+                            const a = r.ymm[dst][0];
+                            r.ymm[dst][0] = switch (k) {
+                                0 => so.f64Op(r, a, x, .add),
+                                1 => so.f64Op(r, a, x, .sub),
+                                2 => so.f64Op(r, a, x, .mul),
+                                else => so.f64Op(r, a, x, .div),
+                            };
+                        } else {
+                            const a = getL32(r.ymm[dst], 0);
+                            const y: u32 = @truncate(x);
+                            setL32(&r.ymm[dst], 0, switch (k) {
+                                0 => so.f32Op(r, a, y, .add),
+                                1 => so.f32Op(r, a, y, .sub),
+                                2 => so.f32Op(r, a, y, .mul),
+                                else => so.f32Op(r, a, y, .div),
+                            });
+                        }
+                        break :lv;
+                    }
+                    writeVecOut(r, @truncate(o[0].d), is_vex, false, .{ x, 0, 0, 0 });
+                    break :lv;
+                }
                 if (aligned and (va & (if (is_256) @as(u64, 31) else @as(u64, 15))) != 0) {
                     _ = c.gpf(s);
                     return .{ .next = .trap, .op = o, .left = cap };
@@ -770,7 +914,12 @@ pub fn runOps(
                     return .{ .next = .trap, .op = o, .left = cap };
                 }
                 const v = r.ymm[@truncate(o[0].d)];
-                if (is_256) {
+                const nsc = o[0].sz & 0x3f;
+                if (nsc == 4) {
+                    c.writeMem(s, u32, va, @truncate(v[0])) catch |err| return accessError(s, err, o, cap);
+                } else if (nsc == 8) {
+                    c.writeMem(s, u64, va, v[0]) catch |err| return accessError(s, err, o, cap);
+                } else if (is_256) {
                     c.writeMem256(s, va, v) catch |err| return accessError(s, err, o, cap);
                 } else {
                     c.writeMem128(s, va, .{ v[0], v[1] }) catch |err| return accessError(s, err, o, cap);
@@ -781,6 +930,9 @@ pub fn runOps(
                 }
             },
             .vec_op => {
+                // (scalar float with an exception unmasked: the reference executor raises #XM exactly)
+                if ((o[0].sz & 0x3f) == @intFromEnum(ops.VecKind.fp_s) and (o[0].aux & 8) == 0 and (r.mxcsr & 0x1f80) != 0x1f80)
+                    continue :sw .generic;
                 execVecOp(r, o[0]);
             },
             .jcc_exit => {
@@ -903,11 +1055,14 @@ pub fn runOps(
             .generic => {
                 const cur_va = vpage + o[0].off;
                 const next_va = c.maskVa(r, cur_va +% o[0].len);
-                var rr: RawReader = .{ .ptr = raw_base + @as(usize, @intCast(o[0].imm)), .len = o[0].len };
+                // (an op that falls back here keeps other data in imm; its bytes follow the block's previous ones)
+                const raw_at: usize = if (o[0].h == .generic) @intCast(o[0].imm) else o[0].off - first_op[0].off;
+                var rr: RawReader = .{ .ptr = raw_base + raw_at, .len = o[0].len };
                 const insn = d.decode(&rr, is_compat) catch {
                     _ = c.ill(s, 0);
                     return .{ .next = .trap, .op = o, .left = cap };
                 };
+                countGeneric(cpu, insn, false);
                 const ex = d.execInsn(s, insn, next_va) catch |err| return accessError(s, err, o, cap);
                 switch (ex) {
                     .next => {
@@ -962,6 +1117,7 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     const raw_base: [*]const u8 = @ptrCast(first_op + b.n);
     var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
     const insn = d.decode(&rr, r.is_compat != 0) catch return 1;
+    countGeneric(cpu, insn, true);
     const is_trap = switch (insn.map) {
         .one => insn.op == 0xcc or insn.op == 0xcd or insn.op == 0xce or insn.op == 0xf4,
         .of => insn.op == 0x05 or insn.op == 0x0b or insn.op == 0x34 or insn.op == 0xb9 or insn.op == 0xff,
