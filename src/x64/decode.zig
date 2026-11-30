@@ -35,6 +35,8 @@ pub const Insn = struct {
     vex_w: u1 = 0,
     vex_pp: u2 = 0,
     vex_vvvv: u4 = 0,
+    // Keep all four encoded bits for reserved-field checks in compatibility mode.
+    vex_vvvv_all_ones: bool = true,
     vex_r: u1 = 0,
     vex_x: u1 = 0,
     vex_b: u1 = 0,
@@ -65,7 +67,12 @@ pub const Insn = struct {
         return (hi << 3) | @as(u4, @truncate(self.op & 7));
     }
 
+    pub inline fn unusedVvvv(self: Insn) bool {
+        return self.vex_vvvv == 0 and self.vex_vvvv_all_ones;
+    }
+
     pub inline fn rexW(self: Insn) bool {
+        if (self.is_compat) return false;
         return if (self.is_vex) self.vex_w == 1 else (self.has_rex and (self.rex & 8) != 0);
     }
 
@@ -242,6 +249,7 @@ pub fn decode(reader: anytype, is_compat: bool) DecodeError!Insn {
             insn.vex_x = 0;
             insn.vex_b = 0;
             insn.vex_w = 0;
+            insn.vex_vvvv_all_ones = (v1 & 0x78) == 0x78;
             insn.vex_vvvv = @truncate((~v1 >> 3) & (if (is_compat) @as(u8, 7) else @as(u8, 15)));
             insn.vex_l = @truncate((v1 >> 2) & 1);
             insn.vex_pp = @truncate(v1 & 3);
@@ -260,6 +268,7 @@ pub fn decode(reader: anytype, is_compat: bool) DecodeError!Insn {
                 else => return error.InvalidVex,
             };
             insn.vex_w = @truncate((v2 >> 7) & 1);
+            insn.vex_vvvv_all_ones = (v2 & 0x78) == 0x78;
             insn.vex_vvvv = @truncate((~v2 >> 3) & (if (is_compat) @as(u8, 7) else @as(u8, 15)));
             insn.vex_l = @truncate((v2 >> 2) & 1);
             insn.vex_pp = @truncate(v2 & 3);
@@ -359,7 +368,7 @@ pub fn decode(reader: anytype, is_compat: bool) DecodeError!Insn {
 }
 
 fn computeOpSize(insn: *const Insn) u8 {
-    if (insn.is_vex) return if (insn.vex_w == 1) 64 else 32;
+    if (insn.is_vex) return if (!insn.is_compat and insn.vex_w == 1) 64 else 32;
     if (insn.map == .one) {
         if (!insn.is_compat and (insn.op == 0xe8 or insn.op == 0xe9)) return 64;
         switch (insn.op) {
@@ -550,10 +559,15 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
     if (insn.is_vex) {
         if (insn.map == .of38) {
             switch (insn.op) {
-                0xf2, 0xf3, 0xf5, 0xf6, 0xf7 => return alu.execVexBmi(s, insn, next_rip),
+                0xf2, 0xf3, 0xf5, 0xf6, 0xf7 => {
+                    const bmi1 = insn.op == 0xf2 or insn.op == 0xf3 or (insn.op == 0xf7 and insn.vex_pp == 0);
+                    if (if (bmi1) !c.has(s, .bmi1) else !c.has(s, .bmi2)) return c.ill(s, insn.rawWord());
+                    return alu.execVexBmi(s, insn, next_rip);
+                },
                 else => {},
             }
         } else if (insn.map == .of3a and insn.op == 0xf0) {
+            if (!c.has(s, .bmi2)) return c.ill(s, insn.rawWord());
             return alu.execVexRorx(s, insn, next_rip);
         } else if (insn.map == .of and insn.op == 0xae) {
             if (!c.has(s, .avx) or (s.r.xcr0 & 6) != 6) return c.ill(s, insn.rawWord());
@@ -658,6 +672,90 @@ pub fn execInsn(s: c.St, insn: Insn, next_rip: u64) c.Error!c.Exit {
     }
 }
 
+// SDM Vol. 2 VEX forms: reserved vvvv encodes 1111b (decoded here as
+// zero). Scalar merge moves and immediate packed shifts use vvvv operands.
+fn validVexForm(insn: Insn) bool {
+    const pp = insn.vex_pp;
+    const unused = insn.unusedVvvv();
+    const short = insn.vex_l == 0;
+    return switch (insn.map) {
+        .of => switch (insn.op) {
+            0x10, 0x11 => unused or (pp >= 2 and insn.isReg()),
+            0x12 => switch (pp) {
+                0 => short,
+                1 => short and !insn.isReg(),
+                2, 3 => unused,
+            },
+            0x16 => switch (pp) {
+                0 => short,
+                1 => short and !insn.isReg(),
+                2 => unused,
+                3 => false,
+            },
+            0x13, 0x17 => pp <= 1 and unused and short and !insn.isReg(),
+            0x28, 0x29 => pp <= 1 and unused,
+            0x2b => pp <= 1 and unused and !insn.isReg(),
+            0x2c, 0x2d => pp >= 2 and unused,
+            0x50 => pp <= 1 and unused and insn.isReg(),
+            0x51 => pp >= 2 or unused,
+            0x52, 0x53 => pp == 2 or (pp == 0 and unused),
+            0x5b => pp != 3 and unused,
+            0xd6 => pp == 1 and unused and short,
+            0x6f, 0x7f => (pp == 1 or pp == 2) and unused,
+            0x6e => pp == 1 and unused and short,
+            0x7e => (pp == 1 or pp == 2) and unused and short,
+            0x70 => pp != 0 and unused,
+            0x71, 0x72 => pp == 1 and insn.isReg() and switch ((insn.modrm >> 3) & 7) {
+                2, 4, 6 => true,
+                else => false,
+            },
+            0x73 => pp == 1 and insn.isReg() and switch ((insn.modrm >> 3) & 7) {
+                2, 3, 6, 7 => true,
+                else => false,
+            },
+            0xc5 => pp == 1 and unused and short and insn.isReg(),
+            0xd7 => pp == 1 and unused and insn.isReg(),
+            0x5a => pp >= 2 or unused,
+            0xe6 => pp != 0 and unused,
+            else => true,
+        },
+        .of38 => switch (insn.op) {
+            0xf2 => pp == 0 and short,
+            0xf3 => pp == 0 and short and switch ((insn.modrm >> 3) & 7) {
+                1, 2, 3 => true,
+                else => false,
+            },
+            0xf5 => pp != 1 and short,
+            0xf6 => pp == 3 and short,
+            0xf7 => short,
+            0x13 => pp == 1 and unused and insn.vex_w == 0,
+            0x18, 0x58, 0x59, 0x78, 0x79 => pp == 1 and unused and insn.vex_w == 0,
+            0x19 => pp == 1 and unused and insn.vex_w == 0 and !short,
+            0x1a, 0x5a => pp == 1 and unused and insn.vex_w == 0 and !short and !insn.isReg(),
+            0x20...0x25, 0x30...0x35 => pp == 1 and unused,
+            0x17 => pp == 1 and unused,
+            0x2a => pp == 1 and unused and !insn.isReg(),
+            0x16, 0x36 => pp == 1 and !short and insn.vex_w == 0,
+            0xdb => pp == 1 and unused and short,
+            else => true,
+        },
+        .of3a => switch (insn.op) {
+            0x14...0x17 => pp == 1 and unused and short,
+            0x1d => pp == 1 and unused and insn.vex_w == 0,
+            0xf0 => pp == 3 and unused and short,
+            0x00, 0x01 => pp == 1 and unused and !short and insn.vex_w == 1,
+            0x06, 0x18, 0x38 => pp == 1 and !short and insn.vex_w == 0,
+            0x19, 0x39 => pp == 1 and unused and !short and insn.vex_w == 0,
+            0x08, 0x09 => pp == 1 and unused,
+            0x4a...0x4c => pp == 1 and insn.vex_w == 0,
+            0x60...0x63 => pp == 1 and unused and short,
+            0xdf => pp == 1 and unused and short,
+            else => true,
+        },
+        .one => false,
+    };
+}
+
 // Constraints shared by the reference executor and decoded/JIT specialization.
 // An optimized handler must not turn an architecturally invalid form into an op.
 pub fn validEncoding(insn: Insn) bool {
@@ -682,12 +780,13 @@ pub fn validEncoding(insn: Insn) bool {
         };
     }
     if (insn.is_vex) {
+        if (!validVexForm(insn)) return false;
         if (insn.map == .of and insn.op == 0xae) {
             const sub = (insn.modrm >> 3) & 7;
-            return !insn.isReg() and (sub == 2 or sub == 3) and insn.vex_pp == 0 and insn.vex_l == 0 and insn.vex_vvvv == 0;
+            return !insn.isReg() and (sub == 2 or sub == 3) and insn.vex_pp == 0 and insn.vex_l == 0 and insn.unusedVvvv();
         }
-        if (insn.map == .of and insn.op == 0x77) return insn.vex_pp == 0 and insn.vex_vvvv == 0;
-        if (insn.map == .of38 and (insn.op == 0x0e or insn.op == 0x0f)) return insn.vex_pp == 1 and insn.vex_vvvv == 0 and insn.vex_w == 0;
+        if (insn.map == .of and insn.op == 0x77) return insn.vex_pp == 0 and insn.unusedVvvv();
+        if (insn.map == .of38 and (insn.op == 0x0e or insn.op == 0x0f)) return insn.vex_pp == 1 and insn.unusedVvvv() and insn.vex_w == 0;
         if (insn.map == .of3a and (insn.op == 0x20 or insn.op == 0x21 or insn.op == 0x22)) return insn.vex_pp == 1 and insn.vex_l == 0;
     }
     return true;

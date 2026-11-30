@@ -86,7 +86,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 5
+#define KW_ABI_VERSION 6
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]

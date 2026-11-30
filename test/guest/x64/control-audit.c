@@ -62,6 +62,14 @@ int main(void) {
         "4: mov %%esp,%1; lret; 5: mov %%esp,%2" : "=&r"(before),"=&r"(inside),"=&r"(after) : : "memory");
     printf("far-call-immediate: stack=%lu restored=%u\n",(unsigned long)(before-inside),before==after);
 #endif
+ uint32_t source[4]={0x11223344,0x55667788,0x99aabbcc,0xddeeff00};uint64_t got;uint64_t dest=0xa5a5a5a5a5a5a5a5ull;
+ __asm__ volatile(".byte 0xc4,0xe1,0xf9,0x6e,0x00; movq %%xmm0,%0" : "=m"(got) : "a"(source) : "xmm0","memory");
+ printf("movd-w1-load=%016llx\n",(unsigned long long)got);
+ __asm__ volatile("movdqu %1,%%xmm0; .byte 0xc4,0xe1,0xf9,0x7e,0x00" : "+m"(dest) : "m"(source),"a"(&dest) : "xmm0","memory");
+ printf("movd-w1-store=%016llx\n",(unsigned long long)dest);
+ dest=0xa5a5a5a5a5a5a5a5ull;
+ __asm__ volatile("movdqu %1,%%xmm0; .byte 0xc4,0xe3,0xf9,0x16,0x00,0x01" : "+m"(dest) : "m"(source),"a"(&dest) : "xmm0","memory");
+ printf("pextrd-w1-store=%016llx\n",(unsigned long long)dest);
     flags_audit();
     return 0;
 }

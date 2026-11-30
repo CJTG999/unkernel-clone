@@ -1314,7 +1314,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 if (!insn.isReg()) return c.ill(s, insn.rawWord());
                 const src = c.getYmm(r, insn.rmField());
                 const val = getLane16(src, @truncate(insn.imm & 7));
-                c.setGpr(r, dst, if (w or insn.rexW()) 64 else 32, true, val);
+                c.setGpr(r, dst, if (insn.rexW()) 64 else 32, true, val);
                 return .next;
             },
             0xc6 => {
@@ -1387,7 +1387,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 return .next;
             },
             0x6e => {
-                const sz: u8 = if (w or insn.rexW()) 64 else 32;
+                const sz: u8 = if (insn.rexW()) 64 else 32;
                 const v = try alu.readRm(s, insn, next_rip, sz);
                 writeVec(r, dst, is_vex, 0, .{ v, 0, 0, 0 });
                 return .next;
@@ -1398,7 +1398,7 @@ fn execSimd(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                     writeVec(r, dst, is_vex, 0, .{ v, 0, 0, 0 });
                 } else {
                     const v = c.getYmm(r, dst)[0];
-                    const sz: u8 = if (w or insn.rexW()) 64 else 32;
+                    const sz: u8 = if (insn.rexW()) 64 else 32;
                     try alu.writeRm(s, insn, next_rip, sz, v);
                 }
                 return .next;
@@ -1929,7 +1929,7 @@ fn execOf38(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
     }
 }
 
-fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, vvvv: u4, w: bool) c.Error!c.Exit {
+fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, vvvv: u4, _: bool) c.Error!c.Exit {
     const r = s.r;
     const dst = insn.regField();
     const is_256 = is_vex and l == 1;
@@ -2048,7 +2048,7 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 const v = getLane16(src, @truncate(imm & 7));
                 if (insn.isReg()) c.setGpr(r, insn.rmField(), 32, true, v) else try c.writeMemNoAlign(s, u16, try d.effectiveAddress(s, insn, next_rip), v);
             } else if (insn.op == 0x16) {
-                if (w or insn.rexW()) {
+                if (insn.rexW()) {
                     const v = src[@intCast(imm & 1)];
                     try alu.writeRm(s, insn, next_rip, 64, v);
                 } else {
@@ -2109,7 +2109,7 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
                 for (0..4) |i| {
                     if ((zero_mask & (@as(u8, 1) << @intCast(i))) != 0) setLane32(&out, i, 0);
                 }
-            } else if (w or insn.rexW()) {
+            } else if (insn.rexW()) {
                 const v = try alu.readRm(s, insn, next_rip, 64);
                 out[@intCast(imm & 1)] = v;
             } else {

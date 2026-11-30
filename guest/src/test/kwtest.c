@@ -4011,7 +4011,8 @@ static void park_checks(void)
  * without LSE) and a pthread mutex (exclusives plus futex wait and wake
  * across CPUs); every
  * increment must count, and the threads must have run on more than one
- * CPU (tasks stay on the CPU they first ran on).
+ * CPU. Pin them as in the LSE/exclusive checks: short atomic loops must
+ * not finish on one CPU while waiting for the scheduler's next pull.
  */
 #define SMP_THREADS 3
 #define SMP_ITERS 300000
@@ -4021,9 +4022,13 @@ static struct {
 	volatile int go;
 } smp_shared = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
+static unsigned long smp_pin_self(uint64_t id);
+static void smp_unpin_self(unsigned long old);
+
 static void *smp_worker(void *arg)
 {
 	unsigned long cpus = 0;
+	unsigned long old_mask = smp_pin_self((uintptr_t)arg);
 	unsigned cpu;
 	int i;
 
@@ -4044,6 +4049,7 @@ static void *smp_worker(void *arg)
 		if (!(i & 4095) && !syscall(SYS_getcpu, &cpu, NULL, NULL) && cpu < 64)
 			cpus |= 1UL << cpu;
 	}
+	smp_unpin_self(old_mask);
 	return (void *)cpus;
 }
 
@@ -4059,9 +4065,9 @@ static void smp_checks(void)
 		printf("ok   smp: one CPU online (skipped)\n");
 		return;
 	}
-	/* This thread works too: new threads go to the least busy CPU. */
+	/* This thread works too, pinned to CPU 0; the others use distinct CPUs. */
 	for (i = 1; i < SMP_THREADS; i++)
-		made += !pthread_create(&th[i], NULL, smp_worker, NULL);
+		made += !pthread_create(&th[i], NULL, smp_worker, (void *)(uintptr_t)i);
 	smp_shared.go = 1;
 	cpus = (unsigned long)smp_worker(NULL);
 	made++;
