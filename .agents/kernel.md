@@ -28,9 +28,10 @@ branch `wasm-7.0`); nothing is fetched from that fork. The first two
 patches (the arch panic hook, modpost on Wasm) are his as they were, and
 the arch patch, which keeps about a quarter of its lines from his port,
 names him in a `Co-developed-by` trailer (keep it when rewording that
-patch). The virtio-gpu damage-clip backports keep their upstream author;
-every other patch is Pooya Parsa's (set `user.name` and `user.email` in
-the kernel tree, so new commits are too).
+patch). The virtio-gpu damage-clip backports keep their upstream author,
+the BPF arena patch is Greg Bell's (from unLAB), and every other patch
+is Pooya Parsa's (set `user.name` and `user.email` in the kernel tree,
+so new commits are too).
 
 ```sh
 cd vendor/src/linux-wasm-kernel
@@ -42,11 +43,11 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 ```
 
 - One patch per piece, in this order: generic changes (Joel's two, stock
-  LLVM, the mm changes (`VMALLOC_FLAT`, percpu-km with it, the
-  `folio_ref_add()` skip, `drop_caches()` for callers in the kernel), 9p
-  `metatimeout`, the kthread park points, the random vmfork reseed, the
-  sched, kthread, workqueue and csd hooks for tasks that stay on their
-  CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
+  LLVM, the mm changes (`VMALLOC_FLAT`, percpu-km with it, BPF arena
+  maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
+  for callers in the kernel), 9p `metatimeout`, the kthread park
+  points, the random vmfork reseed, the sched, kthread, workqueue and
+  csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
   devices, the switches for
   DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
