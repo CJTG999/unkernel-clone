@@ -95,6 +95,17 @@ pub fn getGprCode(e: *Emit, code: u8) void {
 }
 
 pub fn setGprSized(e: *Emit, r: u8, size: u8) void {
+    if (size == 8) return setGpr8Code(e, r, l_t + 6);
+    if (size == 16) {
+        e.k64(0xffff);
+        e.op(W.i64_and);
+        e.get(localGpr(r));
+        e.k64(~@as(u64, 0xffff));
+        e.op(W.i64_and);
+        e.op(W.i64_or);
+        e.set(localGpr(r));
+        return;
+    }
     if (size == 32) {
         e.k64(0xffff_ffff);
         e.op(W.i64_and);

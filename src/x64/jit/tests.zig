@@ -1176,6 +1176,152 @@ test "x64 jit: ROL/ROR counts, flag preservation, lazy inputs and CL destination
     }
 }
 
+test "x64 jit: byte and word ALU preserve partial registers and every condition" {
+    const values = [_]u64{ 0, 1, 0xf, 0x10, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0xffff_ffff_ffff_ffff };
+    const Form = enum { rr, reverse, group, accumulator, test_rr, test_group, test_accumulator, signed_group };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const initial = ms[0].regs;
+        for ([_]u8{ 8, 16 }) |width| for (0..8) |operation| for (std.enums.values(Form)) |form| {
+            if (@intFromEnum(form) >= @intFromEnum(Form.test_rr) and form != .signed_group and operation != 0) continue;
+            if (form == .signed_group and width == 8) continue;
+            for ([_]u8{ 0, 4, 7 }) |raw_dst| for ([_]bool{ false, true }) |rex| {
+                if (rex and (compat or width == 16)) continue;
+                for (values) |rhs| {
+                    var code: [128]u8 = undefined;
+                    var n: usize = 0;
+                    if (width == 16) {
+                        code[n] = 0x66;
+                        n += 1;
+                    }
+                    if (rex) {
+                        code[n] = 0x40;
+                        n += 1;
+                    }
+                    const op: u8 = @intCast(operation << 3);
+                    const wide: u8 = @intFromBool(width == 16);
+                    switch (form) {
+                        .rr, .reverse => {
+                            code[n] = op | wide | (if (form == .reverse) @as(u8, 2) else 0);
+                            // REX changes AH/BH to SPL/DIL. Exercise both
+                            // operand directions and an aliased accumulator.
+                            code[n + 1] = 0xc0 | raw_dst;
+                            n += 2;
+                        },
+                        .group, .signed_group => {
+                            code[n] = if (form == .signed_group) 0x83 else 0x80 | wide;
+                            code[n + 1] = 0xc0 | op | raw_dst;
+                            n += 2;
+                        },
+                        .accumulator => {
+                            code[n] = op | 4 | wide;
+                            n += 1;
+                        },
+                        .test_rr => {
+                            code[n] = 0x84 | wide;
+                            code[n + 1] = 0xc0 | raw_dst;
+                            n += 2;
+                        },
+                        .test_group => {
+                            code[n] = 0xf6 | wide;
+                            code[n + 1] = 0xc0 | raw_dst;
+                            n += 2;
+                        },
+                        .test_accumulator => {
+                            code[n] = 0xa8 | wide;
+                            n += 1;
+                        },
+                    }
+                    if (form != .rr and form != .reverse and form != .test_rr) {
+                        code[n] = @truncate(rhs);
+                        n += 1;
+                        if (width == 16 and form != .signed_group) {
+                            code[n] = @truncate(rhs >> 8);
+                            n += 1;
+                        }
+                    }
+                    // Snapshot every condition without changing flags or
+                    // GPRs, so the ALU result remains visible at the exit.
+                    for (0..16) |cc| {
+                        code[n..][0..4].* = .{ 0x0f, @as(u8, 0x90) + @as(u8, @intCast(cc)), 0x46, @intCast(cc) };
+                        n += 4;
+                    }
+                    code[n] = 0xcc;
+                    n += 1;
+                    for (&ms) |*m| {
+                        m.mapData(0x20000, 1, PTE_R | PTE_W);
+                        m.code(0x10000, code[0..n]);
+                    }
+                    const key = @as(u64, 0x10000) | (@as(u64, @intFromBool(compat)) << 63);
+                    const block = try ms[0].cpu.lookupIn(tier.Blocks, key);
+                    const decoded = ms[0].cpu.opArena(@import("../ops.zig").Op)[ms[0].cpu.opIndex(block.op)];
+                    try t.expect(decoded.h == .alu_rr or decoded.h == .alu_ri or decoded.h == .test_rr or decoded.h == .test_ri);
+                    for (values) |lhs| for ([_]u64{ 0x202, 0xad7 }) |flags| {
+                        for (&ms) |*m| {
+                            m.regs = initial;
+                            m.regs.rip = 0x10000;
+                            m.regs.rflags = flags;
+                            m.regs.gpr = @splat(0x1234_5678_abcd_0000 | lhs);
+                            m.regs.gpr[state.RAX] = 0xfedc_ba98_7654_0000 | rhs;
+                            m.regs.gpr[state.RSI] = 0x20000;
+                        }
+                        const a = ms[0].run(100);
+                        const b = ms[1].runRef(100);
+                        try expectEqMachines(&ms[0], &ms[1], a, b);
+                    };
+                }
+            };
+        };
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
+
+test "x64 jit: narrow lazy ALU conditions and carry chains" {
+    const pairs = [_][2]u64{ .{ 0, 0 }, .{ 0x7f, 1 }, .{ 0x80, 0xff }, .{ 0x7fff, 1 }, .{ 0x8000, 0xffff }, .{ 0xffff, 1 } };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const initial = ms[0].regs;
+        for ([_]u8{ 8, 16 }) |width| for (0..8) |operation| for (0..16) |cc| {
+            var code: [16]u8 = undefined;
+            var n: usize = 0;
+            if (width == 16) {
+                code[n] = 0x66;
+                n += 1;
+            }
+            code[n] = @as(u8, @intCast(operation << 3)) | @as(u8, @intFromBool(width == 16));
+            code[n + 1] = 0xc8; // op al/ax, cl/cx
+            n += 2;
+            code[n..][0..3].* = .{ 0x0f, 0x90 + @as(u8, @intCast(cc)), 0xc2 }; // setcc dl
+            n += 3;
+            // ADC/SBB consume the lazy carry after each condition check.
+            code[n..][0..4].* = .{ 0x10, 0xdb, 0x18, 0xff }; // adc bl,bl; sbb bh,bh
+            n += 4;
+            code[n] = 0xcc;
+            n += 1;
+            for (&ms) |*m| m.code(0x10000, code[0..n]);
+            for (pairs) |pair| for ([_]u64{ 0x202, 0xad7 }) |flags| {
+                for (&ms) |*m| {
+                    m.regs = initial;
+                    m.regs.rip = 0x10000;
+                    m.regs.rflags = flags;
+                    m.regs.gpr[state.RAX] = 0xabcd_1234_5678_0000 | pair[0];
+                    m.regs.gpr[state.RCX] = 0x9876_abcd_4321_0000 | pair[1];
+                    m.regs.gpr[state.RBX] = 0x1234_5678_9abc_ffff;
+                }
+                const a = ms[0].run(100);
+                const b = ms[1].runRef(100);
+                expectEqMachines(&ms[0], &ms[1], a, b) catch |err| {
+                    std.debug.print("narrow mode={} width={} op={} cc={} pair={x}/{x} flags={x}\n", .{ compat, width, operation, cc, pair[0], pair[1], flags });
+                    return err;
+                };
+            };
+        };
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
+
 test "x64 jit: memory-source ALU preserves aliases, carry and fault state" {
     for ([_]bool{ false, true }) |compat| for ([_]u8{ 32, 64 }) |width| {
         if (compat and width == 64) continue;

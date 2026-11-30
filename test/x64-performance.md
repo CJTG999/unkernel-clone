@@ -88,6 +88,7 @@ guest disk. Guest `/bin/sh` in these disposable copies is an AArch64 shell
 so Box64 can run its host CPU discovery command; the spawn workload
 explicitly executes x86 dash.
 
+
 The selected platform manifests on 2026-12-01 were:
 
 | Root | Manifest SHA256 |
@@ -161,6 +162,45 @@ profiles are needed to distinguish fixed compilation costs from sustained
 execution regressions. Scalar FP remains on the reference SIMD helper.
 No instruction count, output or JIT compilation validation failed in this
 CPU-only table.
+
+With byte/word register ALU and TEST operations compiled, and with the
+shared-TLB canonical-address correction enabled, a second five-round
+comparison on the same host gives the following JIT medians (ms). The
+control includes rotations, memory-source register ALU and indirect
+branches. Both variants use the same input executable in each row.
+
+| Workload | Control | Narrow ALU + address validation |
+| --- | ---: | ---: |
+| CoreMark 3000 | 7413.53 | 3409.09 |
+| x64 mem 2 | 13.29 | 14.58 |
+| x64 fib 34 | 114.83 | 126.70 |
+| x64 sha 1 | 31.57 | 31.72 |
+| x64 interp 5 | 248.80 | 254.90 |
+| x64 fp 1 | 219.59 | 217.37 |
+| i386 mem 2 | 238.83 | 234.49 |
+| i386 fib 34 | 215.24 | 228.35 |
+| i386 sha 1 | 166.71 | 140.69 |
+| i386 interp 5 | 403.53 | 407.56 |
+| i386 fp 1 | 292.32 | 289.27 |
+
+All outputs, retirement counts and JIT checks pass. CoreMark's count is
+allowed to vary only with its timing diagnostics; the selected output
+still checks 3000 iterations and its CRCs. The longer fib run confirms a
+sustained regression rather than only a short-run timing concern. Added
+address checks and generated-code costs need further investigation.
+These regressions remain part of the optimization target.
+
+The narrow operations preserve unrelated GPR bits, distinguish AH..BH
+from REX byte registers, and compute lazy arithmetic flags at their true
+operand width. Differential tests cover accumulator, register, group
+immediate and sign-extended immediate encodings, both operand directions,
+partial-register aliases, every condition code and carry chains. The
+shared-TLB regression fails with its address hook disabled and passes with
+it enabled. Full normal/atomics x86 suites retain 196 physical guest
+comparisons each and now pass 53 Wasm JIT units with and without SIMD;
+both AArch64 configurations retain 77 oracle comparisons and 138 passing
+JIT units with one expected skip. This does not replace the outstanding
+final kernel and application validation.
 
 A statistics/profile CoreMark 3000 run retires 1,098,207,098 instructions,
 including 137,676,430 generic operations and 4,709,927 reference single

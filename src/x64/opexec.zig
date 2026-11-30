@@ -116,7 +116,11 @@ inline fn writeGpr8Code(r: *Regs, code: u8, val: u64) void {
 }
 
 inline fn writeGprSized(r: *Regs, idx: u8, size: u8, val: u64) void {
-    if (size == 32) {
+    if (size == 8) {
+        writeGpr8Code(r, idx, val);
+    } else if (size == 16) {
+        r.gpr[idx] = (r.gpr[idx] & ~@as(u64, 0xffff)) | (val & 0xffff);
+    } else if (size == 32) {
         r.gpr[idx] = val & 0xffff_ffff;
     } else {
         r.gpr[idx] = val;
@@ -659,11 +663,11 @@ pub fn runOps(
                 writeGprSized(r, o[0].d, o[0].sz, val);
             },
             .alu_rr => {
-                const res = alu.aluOp(r, @truncate(o[0].aux), r.gpr[o[0].d], r.gpr[o[0].e], o[0].sz);
+                const res = alu.aluOp(r, @truncate(o[0].aux), readGprCode(r, o[0].d), readGprCode(r, o[0].e), o[0].sz);
                 if (res.write) writeGprSized(r, o[0].d, o[0].sz, res.val);
             },
             .alu_ri => {
-                const res = alu.aluOp(r, @truncate(o[0].aux), r.gpr[o[0].d], o[0].imm, o[0].sz);
+                const res = alu.aluOp(r, @truncate(o[0].aux), readGprCode(r, o[0].d), o[0].imm, o[0].sz);
                 if (res.write) writeGprSized(r, o[0].d, o[0].sz, res.val);
             },
             .alu_m => {
@@ -678,10 +682,10 @@ pub fn runOps(
                 if (result.write) writeGprSized(r, dst, op.sz, result.val);
             },
             .test_rr => {
-                alu.setLogicFlags(r, r.gpr[o[0].d] & r.gpr[o[0].e], o[0].sz);
+                alu.setLogicFlags(r, readGprCode(r, o[0].d) & readGprCode(r, o[0].e), o[0].sz);
             },
             .test_ri => {
-                alu.setLogicFlags(r, r.gpr[o[0].d] & o[0].imm, o[0].sz);
+                alu.setLogicFlags(r, readGprCode(r, o[0].d) & o[0].imm, o[0].sz);
             },
             .shift_ri => {
                 execShiftOp(r, o[0].d, o[0].aux, o[0].sz, o[0].imm);

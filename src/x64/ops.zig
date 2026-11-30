@@ -335,9 +335,10 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = true,
                 };
             },
-            0x85 => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+            0x84, 0x85 => if (insn.isReg()) {
+                const size: u8 = if (insn.op == 0x84) 8 else insn.op_size;
                 return .{
-                    .op = .{ .h = .test_rr, .d = insn.rmField(), .e = insn.regField(), .sz = insn.op_size, .len = insn.len, .off = off },
+                    .op = .{ .h = .test_rr, .d = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else insn.rmField(), .e = if (size == 8) gpr8Code(insn.regField(), insn.has_rex) else insn.regField(), .sz = size, .len = insn.len, .off = off },
                     .ends = false,
                 };
             },
@@ -400,9 +401,10 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     };
                 }
             },
-            0xa9 => if (insn.op_size == 32 or insn.op_size == 64) {
+            0xa8, 0xa9 => {
+                const size: u8 = if (insn.op == 0xa8) 8 else insn.op_size;
                 return .{
-                    .op = .{ .h = .test_ri, .d = c.RAX, .sz = insn.op_size, .len = insn.len, .off = off, .imm = sextVal(insn.imm, 32) },
+                    .op = .{ .h = .test_ri, .d = c.RAX, .sz = size, .len = insn.len, .off = off, .imm = if (size == 64) sextVal(insn.imm, 32) else insn.imm },
                     .ends = false,
                 };
             },
@@ -445,14 +447,15 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     };
                 }
             },
-            0xf7 => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+            0xf6, 0xf7 => if (insn.isReg()) {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
+                const size: u8 = if (insn.op == 0xf6) 8 else insn.op_size;
                 if (sub <= 1) {
                     return .{
-                        .op = .{ .h = .test_ri, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .off = off, .imm = sextVal(insn.imm, 32) },
+                        .op = .{ .h = .test_ri, .d = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else insn.rmField(), .sz = size, .len = insn.len, .off = off, .imm = if (size == 64) sextVal(insn.imm, 32) else insn.imm },
                         .ends = false,
                     };
-                } else if (sub == 2 or sub == 3) {
+                } else if ((sub == 2 or sub == 3) and (size == 32 or size == 64)) {
                     return .{
                         .op = .{ .h = .neg_not_r, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromBool(sub == 3), .off = off },
                         .ends = false,
@@ -486,51 +489,70 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     };
                 }
             },
+            0x00,
             0x01,
+            0x02,
             0x03,
+            0x08,
             0x09,
+            0x0a,
             0x0b,
+            0x10,
             0x11,
+            0x12,
             0x13,
+            0x18,
             0x19,
+            0x1a,
             0x1b,
+            0x20,
             0x21,
+            0x22,
             0x23,
+            0x28,
             0x29,
+            0x2a,
             0x2b,
+            0x30,
             0x31,
+            0x32,
             0x33,
+            0x38,
             0x39,
+            0x3a,
             0x3b,
-            => if (!insn.p_lock and (insn.op_size == 32 or insn.op_size == 64)) {
+            => if (!insn.p_lock) {
+                const size: u8 = if (insn.op & 1 == 0) 8 else insn.op_size;
                 const opk: u8 = @truncate((insn.op >> 3) & 7);
                 const to_reg = (insn.op & 2) != 0;
                 if (insn.isReg()) {
                     const dst_r = if (to_reg) insn.regField() else insn.rmField();
                     const src_r = if (to_reg) insn.rmField() else insn.regField();
                     return .{
-                        .op = .{ .h = .alu_rr, .d = dst_r, .e = src_r, .sz = insn.op_size, .len = insn.len, .aux = opk, .off = off },
+                        .op = .{ .h = .alu_rr, .d = if (size == 8) gpr8Code(dst_r, insn.has_rex) else dst_r, .e = if (size == 8) gpr8Code(src_r, insn.has_rex) else src_r, .sz = size, .len = insn.len, .aux = opk, .off = off },
                         .ends = false,
                     };
-                } else if (to_reg) {
+                } else if (to_reg and (size == 32 or size == 64)) {
                     if (encodeMem(insn, next_raw, false)) |me| return .{
                         .op = .{ .h = .alu_m, .d = @as(u8, insn.regField()) | (opk << 4), .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                         .ends = false,
                     };
                 }
             },
-            0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d => if (insn.op_size == 32 or insn.op_size == 64) {
+            0x04, 0x05, 0x0c, 0x0d, 0x14, 0x15, 0x1c, 0x1d, 0x24, 0x25, 0x2c, 0x2d, 0x34, 0x35, 0x3c, 0x3d => {
+                const size: u8 = if (insn.op & 1 == 0) 8 else insn.op_size;
                 const opk: u8 = @truncate((insn.op >> 3) & 7);
                 return .{
-                    .op = .{ .h = .alu_ri, .d = c.RAX, .sz = insn.op_size, .len = insn.len, .aux = opk, .off = off, .imm = sextVal(insn.imm, 32) },
+                    .op = .{ .h = .alu_ri, .d = c.RAX, .sz = size, .len = insn.len, .aux = opk, .off = off, .imm = if (size == 64) sextVal(insn.imm, 32) else insn.imm },
                     .ends = false,
                 };
             },
-            0x81, 0x83 => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+            0x80, 0x81, 0x82, 0x83 => if (insn.isReg()) {
+                const size: u8 = if (insn.op == 0x80 or insn.op == 0x82) 8 else insn.op_size;
                 const opk: u8 = @truncate((insn.modrm >> 3) & 7);
                 const iv: u64 = if (insn.op == 0x83) sextVal(insn.imm, 8) else sextVal(insn.imm, 32);
                 return .{
-                    .op = .{ .h = .alu_ri, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = opk, .off = off, .imm = iv },
+                    .op = .{ .h = .alu_ri, .d = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else insn.rmField(), .sz = size, .len = insn.len, .aux = opk, .off = off, .imm = iv },
                     .ends = false,
                 };
             },
