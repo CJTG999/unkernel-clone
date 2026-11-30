@@ -65,7 +65,19 @@ pub inline fn stripKey(pc: u64) u64 {
 }
 
 fn checkTarget(e: *Emit, at: At, local: u32) void {
-    if (e.x.is_compat) return;
+    if (e.x.is_compat) {
+        e.get(local);
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+        e.get(jc.l_x);
+        e.addr();
+        e.mem(W.i64_load32_u, 2, @offsetOf(state.Regs, "seg_limit") + 4);
+        e.op(W.i64_gt_u);
+        e.open(W.@"if", W.void_t);
+        e.handBack(at.k, at.pc);
+        e.close();
+        return;
+    }
     e.get(local);
     e.k64(16);
     e.op(W.i64_shl);

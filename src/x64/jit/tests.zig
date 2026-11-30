@@ -1079,6 +1079,31 @@ test "x64 jit: regression edge cases (shift-1 OF, sbb signed Jcc, generic loop e
     }
 }
 
+test "x64 jit: compatibility indirect targets honor CS limits before stack changes" {
+    const cases = [_][]const u8{ &.{ 0xff, 0xe0 }, &.{ 0xff, 0xd0 }, &.{ 0xff, 0x27 }, &.{ 0xff, 0x17 }, &.{0xc3} };
+    for (cases) |code| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, true), try Machine.init(t.allocator, true) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x20000, 1, PTE_R | PTE_W);
+            m.setupStack(0x40000);
+            m.code(0x18000, &.{0xcc});
+            m.code(0x10000, code);
+            for ([_]u64{ 0x20000, m.regs.gpr[state.RSP] }) |va| {
+                const page = m.bytes((m.slot(va).* >> 10) << 12);
+                std.mem.writeInt(u32, page[@as(usize, @intCast(va & 0xfff))..][0..4], 0x18000, .little);
+            }
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 0x18000;
+            m.regs.gpr[state.RDI] = 0x20000;
+            m.regs.seg_limit[1] = 0x17fff;
+        }
+        const a = ms[0].run(100);
+        const b = ms[1].runRef(100);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+    }
+}
+
 test "x64 jit: randomized 64-bit instruction fuzz vs reference in lockstep" {
     var prog: [512]u8 = undefined;
     for (1..121) |seed| {
