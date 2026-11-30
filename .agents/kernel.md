@@ -421,7 +421,7 @@ MTE, PAC, BTI, GCS or POE.
   of 1, a stepped SVC reported at its exit); no hardware breakpoints or
   watchpoints. The kernel's writes into user code (POKETEXT,
   `/proc/PID/mem`) flush the page (`flush_icache_user_page`, tlb.c). No
-  modules, swap or kallsyms (config.md).
+  modules or kallsyms, and swap only on zram (config.md).
   A wasm trap in the kernel ends the session.
 
 ## Two builds: wasm64 and lowered
