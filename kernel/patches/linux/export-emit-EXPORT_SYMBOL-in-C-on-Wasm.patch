@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Mon, 30 Nov 2026 08:42:27 +0000
+Subject: [PATCH] export: emit EXPORT_SYMBOL in C on Wasm
+
+The asm form of EXPORT_SYMBOL does not work on Wasm: an asm data reference
+to a function is not a table index, and stock LLVM's WasmAsmParser lacks
+the "a" section flag and .previous. Emit the .export_symbol record that
+modpost reads and the ksymtab entry in C, with the symbol's own type, so
+that the value of a function's entry is its table index. The entries are
+not sorted at link time: the arch sorts vmlinux's at boot, and a module's
+carry their flags for the loader.
+---
+ include/linux/export.h | 63 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/include/linux/export.h b/include/linux/export.h
+--- a/include/linux/export.h
++++ b/include/linux/export.h
+@@ -57,6 +57,69 @@
+ #define __EXPORT_SYMBOL(sym, license, ns) \
+ 	___EXPORT_SYMBOL(sym, license, ns)
+ 
++#elif defined(__wasm__)
++
++/*
++ * Wasm has no asm form: an asm data reference to a function is not a table
++ * index, and stock LLVM's WasmAsmParser lacks the "a" flag and .previous.
++ * The .export_symbol record that modpost reads (the license and namespace
++ * strings, then a reference to the symbol) is C, and so is the ksymtab
++ * entry, which this file emits instead of modpost's KSYMTAB_* lines: with
++ * the symbol's own type, its value is a function's table index or the
++ * data's address. The entries are not sorted at link time. vmlinux's are
++ * sorted at boot (arch/wasm/kernel/module.c), which sets each one's flags
++ * (in __kflagstab, which sizes it) from the byte before its name; a
++ * module's carry their flags, and the loader sorts them (asm/module.h).
++ */
++#define __KW_EXPORT_RECORD(sym, license, ns)				\
++	static const struct {						\
++		char license_ns[sizeof(license "\0" ns)];		\
++		const void *ref;					\
++	} __export_symbol_##sym __used __section(".export_symbol") = {	\
++		license "\0" ns, (const void *)&sym };
++
++/* KSYM_FLAG_GPL_ONLY (linux/module_symbol.h) for "GPL", else 0. */
++#define __KW_KSYM_FLAGS(license)	(sizeof(license) > 1 ? 1 : 0)
++
++#define __KW_KSTRTABNS(sym, ns)						\
++	static const char __kstrtabns_##sym[] __used			\
++		__section("__ksymtab_strings") __aligned(1) = ns;
++
++#ifdef MODULE
++#define __KW_KSYMTAB(sym, license, ns)					\
++	static const char __kstrtab_##sym[] __used			\
++		__section("__ksymtab_strings") __aligned(1) = #sym;	\
++	__KW_KSTRTABNS(sym, ns)						\
++	static const struct {						\
++		unsigned long value;					\
++		const char *name, *namespace;				\
++		unsigned long flags;					\
++	} __ksymtab_##sym __used __section("__kw_ksymtab") = {		\
++		(unsigned long)&sym, __kstrtab_##sym, __kstrtabns_##sym,	\
++		__KW_KSYM_FLAGS(license) };
++#else
++#define __KW_KSYMTAB(sym, license, ns)					\
++	static const struct {						\
++		unsigned char flags;					\
++		char name[sizeof(#sym)];				\
++	} __kstrtab_##sym __used __section("__ksymtab_strings")	\
++		__aligned(1) = { __KW_KSYM_FLAGS(license), #sym };	\
++	__KW_KSTRTABNS(sym, ns)						\
++	static const struct {						\
++		unsigned long value;					\
++		const char *name, *namespace;				\
++	} __ksymtab_##sym __used __section("___ksymtab+" #sym) = {	\
++		(unsigned long)&sym, __kstrtab_##sym.name,		\
++		__kstrtabns_##sym };					\
++	static const unsigned char __flags_##sym __used			\
++		__section("___kflagstab+" #sym) = __KW_KSYM_FLAGS(license);
++#endif
++
++#define __EXPORT_SYMBOL(sym, license, ns)			\
++	extern typeof(sym) sym;					\
++	__KW_EXPORT_RECORD(sym, license, ns)			\
++	__KW_KSYMTAB(sym, license, ns)
++
+ #else
+ 
+ #ifdef CONFIG_GENDWARFKSYMS

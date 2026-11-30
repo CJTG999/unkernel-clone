@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+# The test modules of test/kmod.test.ts, an external Kbuild module
+# directory (test/kmod/build.sh: make M=test/kmod MO=OUT modules).
+obj-m += kmt_a.o kmt_b.o kmt_c.o kmt_fail.o kmt_host.o kmt_nohost.o

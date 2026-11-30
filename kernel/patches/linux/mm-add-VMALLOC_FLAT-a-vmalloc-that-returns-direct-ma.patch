@@ -17,8 +17,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  mm/Kconfig        |   7 +
  mm/Makefile       |  10 +-
- mm/vmalloc-flat.c | 318 ++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 334 insertions(+), 1 deletion(-)
+ mm/vmalloc-flat.c | 330 ++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 346 insertions(+), 1 deletion(-)
  create mode 100644 mm/vmalloc-flat.c
 
 diff --git a/mm/Kconfig b/mm/Kconfig
@@ -62,7 +62,7 @@ diff --git a/mm/vmalloc-flat.c b/mm/vmalloc-flat.c
 new file mode 100644
 --- /dev/null
 +++ b/mm/vmalloc-flat.c
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,330 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * vmalloc for MMU kernels that cannot remap kernel memory (wasm: the kernel
@@ -353,6 +353,18 @@ new file mode 100644
 +{
 +	return NULL;
 +}
++
++#ifdef CONFIG_EXECMEM
++/* No virtual areas, as for vmap() (execmem_vmap(), CONFIG_MODULES). */
++struct vm_struct *__get_vm_area_node(unsigned long size,
++		unsigned long align, unsigned long shift,
++		unsigned long vm_flags, unsigned long start,
++		unsigned long end, int node, gfp_t gfp_mask,
++		const void *caller)
++{
++	return NULL;
++}
++#endif
 +
 +void __init vmalloc_init(void)
 +{

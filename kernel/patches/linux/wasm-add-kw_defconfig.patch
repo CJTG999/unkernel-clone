@@ -33,10 +33,14 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 270 ++++++++++++++++++++++++++++++++
- arch/wasm/configs/kw_smp.config |   4 +
- 2 files changed, 274 insertions(+)
+ arch/wasm/configs/kw_defconfig          | 270 ++++++++++++++++++++++++
+ arch/wasm/configs/kw_modules.config     |  16 ++
+ arch/wasm/configs/kw_modules_smp.config |   5 +
+ arch/wasm/configs/kw_smp.config         |   4 +
+ 4 files changed, 295 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
+ create mode 100644 arch/wasm/configs/kw_modules.config
+ create mode 100644 arch/wasm/configs/kw_modules_smp.config
  create mode 100644 arch/wasm/configs/kw_smp.config
 
 diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
@@ -314,6 +318,37 @@ new file mode 100644
 +# CONFIG_SECTION_MISMATCH_WARN_ONLY is not set
 +# CONFIG_RUNTIME_TESTING_MENU is not set
 +# CONFIG_DEBUG_MISC is not set
+diff --git a/arch/wasm/configs/kw_modules.config b/arch/wasm/configs/kw_modules.config
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/configs/kw_modules.config
+@@ -0,0 +1,16 @@
++# unkernel with loadable modules: merged over kw_defconfig, and over
++# kw_smp.config for the SMP kernel (make kw_defconfig kw_modules.config;
++# SMP: kw_defconfig kw_smp.config kw_modules.config kw_modules_smp.config).
++# Modules are Wasm side modules in an ELF .ko (asm/module.h); they stay off
++# in the default kernel.
++CONFIG_MODULES=y
++CONFIG_MODULE_UNLOAD=y
++# CONFIG_MODULE_FORCE_UNLOAD is not set
++# CONFIG_MODVERSIONS is not set
++# CONFIG_MODULE_SIG is not set
++# CONFIG_TRIM_UNUSED_KSYMS is not set
++# What is a module in this build instead of built in: iso9660 (with Joliet
++# and zisofs), and Bluetooth with kwbt and the crypto Bluetooth selects.
++CONFIG_ISO9660_FS=m
++CONFIG_BT=m
++CONFIG_BT_KWBT=m
+diff --git a/arch/wasm/configs/kw_modules_smp.config b/arch/wasm/configs/kw_modules_smp.config
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/configs/kw_modules_smp.config
+@@ -0,0 +1,5 @@
++# unkernel SMP with loadable modules: merged last, over kw_defconfig,
++# kw_smp.config and kw_modules.config. Its release (uname -r) is 7.3.4-smp+,
++# the UP one's 7.3.4+, so one root holds both module sets in
++# /lib/modules/<release> and modprobe finds the booted kernel's.
++CONFIG_LOCALVERSION="-smp"
 diff --git a/arch/wasm/configs/kw_smp.config b/arch/wasm/configs/kw_smp.config
 new file mode 100644
 --- /dev/null

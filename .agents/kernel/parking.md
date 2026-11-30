@@ -256,7 +256,8 @@ CPUs).
 - **Restore**: the host instantiates CPU 0 only and enters `kw_resume`,
   which also sets the instance's `kw_irq_word` global. `__kw_resume()`
   resets what belonged to the old instances: kwemu's code on CPU 0
-  (`kw_host_reset()`), the other CPUs' pending words (a kick at most: a
+  (`kw_host_reset()`), the loaded modules' instances (`kw_kmod_cpu_start()`,
+  also in `kw_secondary_restart()`: kernel/kmod.md), the other CPUs' pending words (a kick at most: a
   claimed CPU takes no other IPI), the stacks each CPU had still to drop
   (`kw_stack_drops`) and the rendezvous slots; it marks the parked tasks
   and resumes kwparkd, then asks the host to start every other online CPU

@@ -14,7 +14,7 @@ import { applyKernelPatch, kernelPatchInfo, smpKernelFromBundle } from "../js/co
 // @ts-expect-error: a build tool in plain JavaScript, without types
 import { makePatch } from "../kernel/tools/kwdiff.mjs";
 // @ts-expect-error: a build tool in plain JavaScript, without types
-import { bundle } from "../kernel/tools/bundle.mjs";
+import { bundle, smpBannerError } from "../kernel/tools/bundle.mjs";
 
 function rand(n: number, seed: number): Uint8Array {
 	const out = new Uint8Array(n);
@@ -79,6 +79,26 @@ test("a bundle whose patch does not match its kernel: smpKernelFromBundle and lo
 	const { loadKernelModule, BootError } = await import("../js/core/load.ts");
 	await assert.rejects(loadKernelModule(changed, { smp: true }), (e: unknown) =>
 		e instanceof BootError && e.stage === "compile" && /Deriving the SMP kernel from the bundle failed: kernel patch: the base module/.test(e.message));
+});
+
+test("bundle.mjs: a UP and SMP pair's banners differ only in SMP and an SMP release suffix -smp", () => {
+	const banner = (release: string, version: string) => `Linux version ${release} (unkernel@unkernel) (clang version 22.1.8, LLD 22.1.8) #${version} Sun Nov 29 14:29:39 UTC 2026`;
+	const upB = banner("7.3.4+", "bec758e086de"), modB = banner("7.3.4+", "bec758e086de-mod");
+	assert.equal(smpBannerError(upB, banner("7.3.4+", "bec758e086de SMP")), undefined);
+	// The kernels with modules: the SMP one's release has its own /lib/modules.
+	assert.equal(smpBannerError(modB, banner("7.3.4-smp+", "bec758e086de-mod SMP")), undefined);
+	assert.equal(smpBannerError(banner("7.3.4", "bec758e086de-mod"), banner("7.3.4-smp", "bec758e086de-mod SMP")), undefined);
+	assert.match(smpBannerError(modB, banner("7.3.4-smp", "bec758e086de-mod SMP")), /not two builds of the same tree/);
+	assert.match(smpBannerError(upB, banner("7.3.4+", "bec758e086de")), /must not say SMP and the SMP kernel's must/);
+	assert.match(smpBannerError(banner("7.3.4+", "bec758e086de SMP"), banner("7.3.4+", "bec758e086de SMP")), /must not say SMP/);
+	for (const other of [
+		banner("7.3.4-smp+", "bec758e086de SMP").replace("#bec758e086de", "#bec758e086df"),
+		banner("7.3.4-mod+", "bec758e086de-mod SMP"),
+		banner("7.3.5-smp+", "bec758e086de-mod SMP"),
+	]) assert.match(smpBannerError(other.includes("-mod") ? modB : upB, other), /not two builds of the same tree/, other);
+	assert.match(smpBannerError(modB, banner("7.3.4-smp+", "bec758e086de SMP")), /not two builds of the same tree/);
+	// A suffix only on the SMP side.
+	assert.match(smpBannerError(banner("7.3.4-smp+", "bec758e086de-mod"), banner("7.3.4-smp+", "bec758e086de-mod SMP")), /not two builds/);
 });
 
 const up = process.env.KPATCH_UP, smp = process.env.KPATCH_SMP;

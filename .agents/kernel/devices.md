@@ -620,6 +620,9 @@ the parent is the platform device `kwbt`.
   service anyway), RFKILL or the AF_ALG user APIs: bluetoothd 5.82 runs
   without them (it logs that the kernel lacks BNEP and that SAP cannot
   listen on RFCOMM). config.md has the size.
+- BT_KWBT is tristate (BT too). As a module (`kw_modules.config`,
+  kmod.md) its init runs on the loading task's CPU, so on SMP it probes
+  through `kw_host_call()`; it has no exit and stays loaded.
 - Guest: nothing in the images. Debian's `apt install bluez` works at run
   time, and its init script starts bluetoothd (with dbus) at boot from then
   on (kw-init runs sysv-rc); `bluetoothctl` works as the image's user,

@@ -25,6 +25,13 @@
   build.sh decides whether the patches are already applied by looking for
   "linker scripts" in `git log -3`, so keep the subject of patch 0001.
 - Kbuild runs everything through `kernel/tools/fake-llvm/llvm-wrapper.py`.
+  It adds its final-link flags to neither a relocatable (`-r`) nor a
+  `-shared` link (a module, kernel/kmod.md).
+- Defects of the linker-script support that the kernel works around
+  (kernel/kmod.md, Toolchain): `SORT()` matching an input section keeps a
+  stale iterator (vmlinux.lds.S defines it away), and a label before a
+  section is the dot before the section's alignment (vmlinux.lds.S aligns
+  bounded sections' labels to 8).
 
 ## Binaryen
 

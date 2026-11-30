@@ -11,6 +11,7 @@ break. Longer topics are in `.agents/kernel/`:
 | [kernel/config.md](kernel/config.md) | `kw_defconfig` rules, what is on and off, measured options |
 | [kernel/tests.md](kernel/tests.md) | kwtest and abitest coverage, other checks, debugging |
 | [kernel/guest.md](kernel/guest.md) | the base initramfs and its shell, the kw layer, the Alpine and Debian images, guest tools and shims |
+| [kernel/kmod.md](kernel/kmod.md) | loadable modules (`kernel/build.sh modules`): exports, modpost and the .ko on wasm, the loader, the backend `asm/kmod.h`, the host imports and records, SMP, snapshots, wasm-ld workarounds, sizes, tests |
 
 ## Tree and patch workflow
 
@@ -50,9 +51,11 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   configurable default conntrack hash size and number of dummy
   devices, the switches for
   DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
-  damage-clip backports and capset wait); the arch (everything in
+  damage-clip backports and capset wait, and for modules modpost on Wasm
+  objects, `EXPORT_SYMBOL` in C and the arch hooks of the module loader
+  and of the module link); the arch (everything in
   `arch/wasm` but its configs, with hvc_wasm: UP and SMP, the arm64 user
-  ABI, parking and snapshots, pc sampling); each driver, with its SMP
+  ABI, parking and snapshots, pc sampling, loadable modules); each driver, with its SMP
   part (kwblk, kwnet, kwfb, kwinput, sysrq, kwsnd, kwcam, kwvsock, kwshm,
   kwvirtio, kwserial, kwbt, kwusb); and last `kw_defconfig` with `kw_smp.config`.
 - A fix or an extension of a piece is a `git commit --fixup` of its patch,
@@ -97,6 +100,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 | features: the table, `kw.isa=`, AT_HWCAP, cpuinfo | `arch/wasm/kernel/cpu.c`, `kw_isa_init()` from `tlb.c` |
 | IRQ numbers, IPI bits | `arch/wasm/include/asm/irq.h` |
 | guest pc sampling (`kw_prof`, its rings and file names) | `arch/wasm/kernel/prof.c`, `asm/kwprof.h` |
+| loadable modules: the .ko and the loader (`asm/module.h`), the backend (`asm/kmod.h`), the .ko writer, the module link | `arch/wasm/kernel/module.c`, `kmod.c`, `arch/wasm/tools/kwko.c`, `arch/wasm/Makefile.modfinal`; generic: `include/linux/export.h`, `scripts/mod/wasm.c` |
 | devices | `drivers/tty/hvc/hvc_wasm.c`, `drivers/block/kwblk.c`, `drivers/net/kwnet.c`, `drivers/video/fbdev/kwfb.c`, `drivers/input/kwinput.c`, `sound/drivers/kwsnd.c`, `drivers/media/platform/kwcam.c`, `net/vmw_vsock/kwvsock.c`, `drivers/misc/kwshm.c`, `drivers/virtio/kwvirtio.c`, `drivers/tty/serial/kwserial.c`, `drivers/usb/host/kwusb.c`, `drivers/bluetooth/kwbt.c` |
 
 ## The kwemu contract (`include/kw_emu.h`)
@@ -278,7 +282,10 @@ restored snapshot's `__kw_resume()`, which the host answers with
 `kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
 `wasm_driver_console_size`, `wasm_dump_stacktrace`, the device imports (`wasm_driver_block_*`, `_net_*`, `_fb_*`, `_input_*`,
 `_sound_*`, `_camera_*`, `_vsock_*`, `_shm_*`, `_virtio_*`, `_serial_*`, `_bt_*`, `_usb_*`; devices.md) and kwemu's
-`kw_host_jit_caps`/`compile`/`free` (host `js/core/jit.ts`). **`env`**
+`kw_host_jit_caps`/`compile`/`free` (host `js/core/jit.ts`), and in a
+kernel with modules the module backend's `wasm_kmod_*` (host
+`js/core/kmod.ts`; called on every CPU, only while a module loads or is
+loaded; kernel/kmod.md). **`env`**
 holds only `memory`, fixed size, chosen by the host.
 
 The host writes kernel memory only for `wasm_host_irqs` (and with a
@@ -419,7 +426,8 @@ MTE, PAC, BTI, GCS or POE.
   of 1, a stepped SVC reported at its exit); no hardware breakpoints or
   watchpoints. The kernel's writes into user code (POKETEXT,
   `/proc/PID/mem`) flush the page (`flush_icache_user_page`, tlb.c). No
-  modules, swap or kallsyms (config.md).
+  swap or kallsyms; modules only in the kernels of `kernel/build.sh
+  modules` (config.md, kmod.md).
   A wasm trap in the kernel ends the session.
 
 ## Two builds: wasm64 and lowered
@@ -461,7 +469,9 @@ the quick loop and never builds SMP.
   UP kernel to the SMP one (`tools/kwdiff.mjs`, 1.3 MiB) that the runtime
   applies when asked for more than one CPU (js.md, CPU threads). There is
   no wasm64 bundle. bundle.mjs refuses two kernels that are not the UP and
-  SMP builds of one tree: their banners must differ only in `SMP`, kwemu's
+  SMP builds of one tree: their banners must differ only in `SMP` (and a
+  `-smp` at the end of the SMP release: the kernels with modules,
+  kernel/kmod.md), kwemu's
   `kw_abi_version()` must return the same constant, only the SMP one may
   import `wasm_cpu_start`, and both must have the same memory index type.
   Every step that refreshes the bundle (`kernel`, `smp`, `lower`,
@@ -482,7 +492,9 @@ the quick loop and never builds SMP.
   and `_TIMESTAMP` (the newest author date on the tree, which a fresh `git
   am` reproduces), unless the environment sets them. The banner reads
   `Linux version 7.3.4+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
-  [SMP] <date>`. A snapshot is matched to its kernel by `linux_banner`, so
+  [SMP] <date>`, with `#<id>-mod` for a kernel with modules (`modules`;
+  the SMP one's release is `7.3.4-smp+`; a module's vermagic names the
+  build id and the configuration, kernel/kmod.md). A snapshot is matched to its kernel by `linux_banner`, so
   every build whose module may differ needs another banner; a different
   clang or wasm-ld changes it through the compiler line. Libraries given as
   `KWEMU=` or `KWEMU_SMP=` count as built from the checkout's sources.

@@ -4,7 +4,9 @@
 
 - `arch/wasm/configs/kw_defconfig` is a hand-written list of explicit
   choices, and the last patch of the UP series. Never replace it with
-  `savedefconfig` output. `kw_smp.config` adds the SMP options (smp.md).
+  `savedefconfig` output. `kw_smp.config` adds the SMP options (smp.md);
+  `kw_modules.config` modules, and `kw_modules_smp.config` the SMP kernel
+  with modules' release suffix (kmod.md).
 - build.sh reruns `make kw_defconfig` (plus `kw_smp.config` for SMP)
   whenever a fragment is newer than `$KOUT/.config`, which overwrites any
   menuconfig change, and then checks that every option the fragments set is
@@ -139,7 +141,8 @@
 ## What is off
 
 - BPF_SYSCALL, KEYS, IPV6, modules, swap and kallsyms are
-  off. SECCOMP and SECCOMP_FILTER are on (filters run on the BPF
+  off (`kw_modules.config` turns modules on for `kernel/build.sh
+  modules`, kmod.md). SECCOMP and SECCOMP_FILTER are on (filters run on the BPF
   interpreter; syscalls a filter always allows skip it).
 - IKCONFIG/IKCONFIG_PROC: clang crashes on `kernel/configs.o`.
 

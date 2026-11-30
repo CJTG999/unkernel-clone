@@ -32,6 +32,7 @@ build` and `kernel/build.sh all`. Steps, each on its own:
 | `distro [NAME...]` | the distro images `vendor/build/distro/NAME.{erofs,ext4}`, their ids `NAME.id` and the index `distros.json` (`guest/build.sh distro`) |
 | `all` | all of the above |
 | `stats` | `vendor/build/bundle/unkernel-stats.wasm`, kwemu with exit counters (`--stats`; not in `all`) |
+| `modules` | a kernel with loadable modules (`kw_modules.config`) in `vendor/build/kernel-mod`, its modules installed with `depmod` in `vendor/build/kmod/lib/modules/RELEASE` and packed as `vendor/build/kmod/modules.cpio` (`KW_SMP=1`: also `kernel-mod-smp`, release `7.3.4-smp+`, whose set goes in the same tree and cpio; not in `all`) |
 
 `kernel`, `smp`, `lower` and `datadisk` refresh the bundle when
 `base.cpio` exists, and `distros.json` (its ABI and base id) when there are

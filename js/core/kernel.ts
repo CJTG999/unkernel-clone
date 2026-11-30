@@ -38,6 +38,7 @@ import { ConsoleOrder, type CpuEndpoint, type CpuInit, type CpuMessage } from ".
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
 import { InputHost, type InputState } from "./input.ts";
 import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
+import { KmodHost } from "./kmod.ts";
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
@@ -387,6 +388,11 @@ export class Kernel {
 	block: BlockHost;
 	/** kwemu's JIT host (kw_host_jit_* imports); counters in jit.stats. */
 	jit: JitHost;
+	/**
+	 * Loadable modules (kmod.ts; kernel arch/wasm/kernel/kmod.c): this CPU's
+	 * instances of them. Another CPU's host has a KmodHost of its own (cpu.ts).
+	 */
+	kmod: KmodHost;
 	netRx: Uint8Array[];
 	/** kwfb's host side: where the guest's pixels are, if anywhere. */
 	display: DisplayHost;
@@ -416,6 +422,8 @@ export class Kernel {
 	sharedMemory = false;
 	wasi!: WasiHost;
 	exports: WebAssembly.Exports | undefined;
+	/** The "unkernel" imports this host gives the kernel (imports()), which loaded modules may import too. */
+	hostImports: Record<string, unknown> | undefined;
 	/** Address of wasm_host_irqs, once instantiated. */
 	irqAddr: number | undefined;
 	retFromFork!: (prev: bigint, next: bigint) => Promise<unknown>;
@@ -507,6 +515,12 @@ export class Kernel {
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
 		this.jit = new JitHost({ enabled: opts.jit, memory: () => this.memory, memory64: () => this.memory64, log: this.log });
+		// A module that drives a host device imports its unkernel.* functions
+		// from this host, the one CPU where device imports answer.
+		this.kmod = new KmodHost({
+			cpu: 0, memory: () => this.memory, memory64: () => this.memory64, exports: () => this.exports,
+			hostImports: () => this.hostImports, log: this.log,
+		});
 		this.netRx = [];
 		this.display = new DisplayHost({ enabled: opts.display, memory: () => this.memory, onChange: opts.onDisplay, log: this.log });
 		this.evdev = new InputHost({ enabled: !!opts.display, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_INPUT), onChange: opts.onInput });
@@ -1193,6 +1207,8 @@ export class Kernel {
 		Object.assign(unkernel, this.bluetooth.imports());
 		Object.assign(unkernel, this.usb.imports());
 		Object.assign(unkernel, this.jit.imports());
+		Object.assign(unkernel, this.kmod.imports());
+		this.hostImports = unkernel;
 
 		const imports: Record<string, Record<string, unknown>> = {
 			env: { memory: this.memory },

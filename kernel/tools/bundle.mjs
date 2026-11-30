@@ -15,8 +15,9 @@
 // ("unkernel.kernel.smp.kwpatch", kwdiff.mjs --remap, last), which the
 // loader applies when asked for more than one CPU (js/core/kpatch.ts).
 // It refuses two kernels that are not the UP and SMP builds of one tree
-// (smpPairError: their banners must differ only in "SMP", which with
-// kernel/build.sh's build stamps means the same tree and kwemu sources;
+// (smpPairError: their banners must differ only in "SMP" and an SMP
+// release suffix "-smp" (the kernels with modules: 7.3.4+ and 7.3.4-smp+),
+// which with kernel/build.sh's build stamps means the same tree and kwemu sources;
 // the same KW_ABI_VERSION in their kwemu; only the SMP one importing
 // wasm_cpu_start; the same memory index type); with --smp-optional it
 // warns and leaves the patch out instead. --smp-patch caches the patch
@@ -154,15 +155,30 @@ export function kernelInfo(wasm) {
 	return { banner, smp, abi, cpuStart, memory64 };
 }
 
+/**
+ * Why the banner `smp` is not that of the SMP build of the tree whose UP
+ * build has the banner `up`, or undefined if it is: they may differ only in
+ * the version part's "SMP" and a "-smp" at the end of the SMP release
+ * (before setlocalversion's "+"), which the kernels with modules have
+ * (kw_modules_smp.config) so that their module sets have their own
+ * /lib/modules/RELEASE.
+ */
+export function smpBannerError(up, smp) {
+	const u = up.lastIndexOf(") #"), s = smp.lastIndexOf(") #");
+	const smpOf = (b, at) => at >= 0 && b.slice(at + 2).split(" ")[1] === "SMP";
+	if (smpOf(up, u) || !smpOf(smp, s)) return `the UP kernel's banner must not say SMP and the SMP kernel's must:\n  UP:  ${up}\n  SMP: ${smp}`;
+	const plain = (smp.slice(0, s + 2) + smp.slice(s + 2).replace(/^(#\S+) SMP /, "$1 ")).replace(/^(Linux version \S*?)-smp(\+?) /, "$1$2 ");
+	if (plain !== up)
+		return `the kernels are not two builds of the same tree (their banners differ in more than "SMP"; rebuild both: kernel/build.sh kernel, then smp):\n  UP:  ${up}\n  SMP: ${smp}`;
+	return undefined;
+}
+
 /** Why `smp` is not the SMP build of the tree `up` was built from, or undefined if it is. */
 export function smpPairError(up, smp) {
 	const a = kernelInfo(up), b = kernelInfo(smp);
 	if (!a.banner || !b.banner) return `no linux_banner in the ${a.banner ? "SMP" : "UP"} kernel`;
-	if (a.smp || !b.smp) return `the UP kernel's banner must not say SMP and the SMP kernel's must:\n  UP:  ${a.banner}\n  SMP: ${b.banner}`;
-	const u = a.banner.lastIndexOf(") #"), s = b.banner.lastIndexOf(") #");
-	const plain = b.banner.slice(0, s + 2) + b.banner.slice(s + 2).replace(/^(#\S+) SMP /, "$1 ");
-	if (plain !== a.banner || u !== s)
-		return `the kernels are not two builds of the same tree (their banners differ in more than "SMP"; rebuild both: kernel/build.sh kernel, then smp):\n  UP:  ${a.banner}\n  SMP: ${b.banner}`;
+	const why = smpBannerError(a.banner, b.banner);
+	if (why) return why;
 	if (a.abi !== b.abi) return `the kernels' kwemu differ in KW_ABI_VERSION: UP ${a.abi}, SMP ${b.abi}`;
 	if (a.cpuStart || !b.cpuStart) return `only the SMP kernel imports wasm_cpu_start (UP: ${a.cpuStart}, SMP: ${b.cpuStart})`;
 	if (a.memory64 !== b.memory64) return `one kernel is lowered (vmlinux32.wasm) and the other is not (memory64: UP ${a.memory64}, SMP ${b.memory64})`;

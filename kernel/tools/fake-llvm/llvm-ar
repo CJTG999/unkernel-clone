@@ -180,8 +180,12 @@ def rewrite_lld(original_args):
 
     args.append("--error-limit=0")
 
-    # Only add these for the final link, i.e. not at relocatable pre-link stages.
-    if not "-r" in args:
+    # Only add these for the final link, i.e. not at relocatable pre-link
+    # stages, nor for a loadable module (a side module, -shared), whose link
+    # command says everything (arch/wasm/Makefile.modfinal): with
+    # --no-merge-data-segments, wasm-ld 22's side modules address merged
+    # strings wrongly (an offset counted twice).
+    if not "-r" in args and not "-shared" in args:
         args.extend(get_linker_flags(max_memory, "-shared" in args))
 
     return args

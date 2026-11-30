@@ -10,6 +10,8 @@
 //   node test/wasi-node.ts [--verbose]
 //   UNKERNEL_TEST_BASE_DIR=dir node test/wasi-node.ts   # base.cpio and base-test.cpio from dir (a KW_BASE_OUT;
 //                                                       # default vendor/build/initramfs)
+//   UNKERNEL_TEST_KOUT=dir node test/wasi-node.ts       # the kernels of another build directory
+//                                                       # (default vendor/build/kernel; e.g. kernel-mod)
 //   node test/wasi-node.ts --run KERNEL INITRD "CMDLINE" [MiB]
 //
 // Cases: kwtest on vmlinux32.wasm and on vmlinux (memory64), and the base's
@@ -105,6 +107,14 @@ async function run(kernelPath: string, initrdPath: string, cmdline = "console=hv
 		wasm_driver_vsock_rx_len: () => 0,
 		wasm_driver_vsock_recv: () => 0,
 		wasm_driver_vsock_keep: () => 0,
+		// Loadable modules (a kernel with CONFIG_MODULES, kmod.c): never asked for without a module loaded.
+		wasm_kmod_form: () => 0n,
+		wasm_kmod_parse: () => -38n,
+		wasm_kmod_import: () => -38n,
+		wasm_kmod_link: () => -38n,
+		wasm_kmod_export: () => -38n,
+		wasm_kmod_sync: () => -38n,
+		wasm_kmod_drop: () => {},
 		wasm_driver_shm_init: () => -ENODEV,
 		wasm_driver_shm_request: () => 0,
 		wasm_driver_shm_attach: () => {},
@@ -175,8 +185,9 @@ interface Case {
 
 async function test(): Promise<void> {
 	const verbose = args.includes("--verbose");
-	const k32 = path.join(root, "vendor/build/kernel/vmlinux32.wasm");
-	const k64 = path.join(root, "vendor/build/kernel/vmlinux");
+	const kout = path.resolve(process.env.UNKERNEL_TEST_KOUT ?? path.join(root, "vendor/build/kernel"));
+	const k32 = path.join(kout, "vmlinux32.wasm");
+	const k64 = path.join(kout, "vmlinux");
 	const baseDir = path.resolve(process.env.UNKERNEL_TEST_BASE_DIR ?? path.join(root, "vendor/build/initramfs"));
 	const baseCpio = path.join(baseDir, "base.cpio");
 	const testCpio = path.join(baseDir, "base-test.cpio");

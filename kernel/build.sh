@@ -11,7 +11,20 @@
 # distros.json (guest/build.sh distro).
 # ./setup.sh at the repository root checks the prerequisites and runs `all`.
 #
-#   kernel/build.sh [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]  (default: all)
+#   kernel/build.sh [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|modules|patches|all]  (default: all)
+#
+# `modules` builds a kernel with loadable modules (kw_modules.config over
+# kw_defconfig: CONFIG_MODULES=y and what it makes =m) into
+# vendor/build/kernel-mod, with its modules, each a .ko that carries a
+# wasm64 and a lowered side module (arch/wasm/include/asm/module.h), lowers
+# that kernel, installs the modules (make modules_install, depmod) into
+# vendor/build/kmod/lib/modules/RELEASE and packs vendor/build/kmod/lib as
+# vendor/build/kmod/modules.cpio, to append to an initramfs. With KW_SMP=1
+# it does the same for the SMP kernel (kernel-mod-smp; kw_modules_smp.config
+# gives it the release 7.3.4-smp+, the UP one's is 7.3.4+), so the cpio
+# holds both sets, each in its kernel's /lib/modules/RELEASE.
+# It touches none of the default outputs (kernel, kernel-smp, the bundle);
+# modules stay off in the default kernels.
 #
 # `patches` exports the commits of the kernel tree ($KSRC, what it has
 # checked out) on $LINUX_BASE to kernel/patches/linux
@@ -101,6 +114,9 @@
 #   KSRC=dir       kernel source tree, e.g. a git worktree (default: vendor/src/linux-wasm-kernel)
 #   KOUT=dir       UP kernel build output (default: vendor/build/kernel)
 #   KOUT_SMP=dir   SMP kernel build output (default: vendor/build/kernel-smp)
+#   KOUT_MOD=dir, KOUT_MOD_SMP=dir  the kernels with modules (`modules`; default:
+#                  vendor/build/kernel-mod, kernel-mod-smp)
+#   KW_KMOD_OUT=dir  where `modules` installs the modules and modules.cpio (default: vendor/build/kmod)
 #   LINUX_REPO=url where a fresh kernel tree fetches $LINUX_BASE from (default: kernel.org)
 #   WASM_OPT=path  wasm-opt for the 32-bit lowering (default: vendor/toolchain/binaryen,
 #                  then PATH); `lower` redoes only that step on existing vmlinux files
@@ -129,6 +145,10 @@ kout="${KOUT:-$build/kernel}"
 base_out="$(realpath -m "${KW_BASE_OUT:-$build/initramfs}")"
 distro_out="$(realpath -m "${KW_DISTRO_OUT:-$build/distro}")"
 kout_smp="${KOUT_SMP:-$build/kernel-smp}"
+# The kernels with loadable modules (`modules`) and their installed modules.
+kout_mod="${KOUT_MOD:-$build/kernel-mod}"
+kout_mod_smp="${KOUT_MOD_SMP:-$build/kernel-mod-smp}"
+kmod_out="$(realpath -m "${KW_KMOD_OUT:-$build/kmod}")"
 toolchain="$vendor/toolchain/bin"
 
 need_clang() {
@@ -328,22 +348,39 @@ check_config() {
 	fi
 }
 
-# build_kernel [up|smp]: the UP kernel (kw_defconfig) into KOUT, or the SMP
-# kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into KOUT_SMP,
-# from the same tree, then lowered (vmlinux32.wasm).
+# build_kernel [up|smp|mod|mod-smp]: the UP kernel (kw_defconfig) into KOUT,
+# or the SMP kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into
+# KOUT_SMP, from the same tree, then lowered (vmlinux32.wasm). mod and
+# mod-smp are the same with kw_modules.config (and kw_modules_smp.config,
+# its release) into KOUT_MOD and KOUT_MOD_SMP, and build and install the
+# modules too (`modules`).
 build_kernel() {
 	local variant="${1:-up}" out="$kout" frags=(kw_defconfig) f stale= kwemu
-	if [ "$variant" = smp ]; then
-		out="$kout_smp"
-		frags+=(kw_smp.config)
+	local targets=(vmlinux) wasm_opt=
+	case "$variant" in
+	smp) out="$kout_smp"; frags+=(kw_smp.config) ;;
+	mod) out="$kout_mod"; frags+=(kw_modules.config) ;;
+	mod-smp) out="$kout_mod_smp"; frags+=(kw_smp.config kw_modules.config kw_modules_smp.config) ;;
+	esac
+	if [ "${variant#mod}" != "$variant" ]; then
+		targets+=(modules)
+		# Each module is lowered as it is linked (arch/wasm/Makefile.modfinal).
+		wasm_opt="$(find_wasm_opt)"
+		[ -n "$wasm_opt" ] || { fetch_binaryen && wasm_opt="$(find_wasm_opt)"; } || true
+		[ -n "$wasm_opt" ] || { echo "modules: no wasm-opt with --table64-lowering (run '$0 binaryen')" >&2; exit 1; }
 	fi
 	[ -x "$toolchain/wasm-ld" ] || build_toolchain
 	prepare_kernel_tree
 	kernel_stamps
-	kwemu="$(kwemu_obj "$variant")" || exit 1
-	local make_cmd=(make -C "$ksrc" O="$out" ARCH=wasm
+	kwemu="$(kwemu_obj "${variant#mod-}")" || exit 1
+	# A kernel with modules has a banner of its own, "#<id>-mod" (a
+	# snapshot is matched to its kernel by the banner).
+	local version="$KBUILD_BUILD_VERSION"
+	[ "${variant#mod}" = "$variant" ] || version="$version-mod"
+	local make_cmd=(env KBUILD_BUILD_VERSION="$version" make -C "$ksrc" O="$out" ARCH=wasm
 		LLVM="$root/kernel/tools/fake-llvm/" REAL_LLVM="$toolchain/"
-		CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KWEMU="$kwemu")
+		CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KWEMU="$kwemu"
+		${wasm_opt:+WASM_OPT="$wasm_opt"})
 	# The wrapper (python3) and Kbuild find clang/wasm-ld through REAL_LLVM.
 	mkdir -p "$out"
 	# (Re)configure when there is no .config or a fragment changed since, and
@@ -356,9 +393,43 @@ build_kernel() {
 		"${make_cmd[@]}" "${frags[@]}"
 		check_config "$out" "${frags[@]}" || exit 1
 	fi
-	"${make_cmd[@]}" -j"$jobs" vmlinux
+	"${make_cmd[@]}" -j"$jobs" "${targets[@]}"
 	echo "kernel ($variant): $out/vmlinux"
 	lower_kernel "$out"
+	if [ "${variant#mod}" != "$variant" ]; then
+		install_modules "$variant" "$out" "${make_cmd[@]}"
+	fi
+}
+
+# install_modules mod|mod-smp OUT MAKE...: make modules_install, then
+# depmod (kmod's, which reads the .ko files as any ELF module) into
+# $kmod_out/lib/modules/RELEASE (the UP and the SMP kernel's releases
+# differ, so both sets share the tree), then pack_modules.
+install_modules() {
+	local variant="$1" out="$2" dest="$kmod_out" release
+	shift 2
+	release="$(cat "$out/include/config/kernel.release")"
+	rm -rf "$dest/lib/modules/$release"
+	mkdir -p "$dest"
+	"$@" INSTALL_MOD_PATH="$dest" DEPMOD=true modules_install
+	# The kernel's exports from Module.symvers: System.map (what Kbuild's
+	# depmod.sh passes) has no __ksymtab_ symbols on wasm.
+	depmod="$(PATH="$PATH:/usr/sbin:/sbin" command -v depmod || true)"
+	[ -n "$depmod" ] || { echo "modules: no depmod (kmod) on this host" >&2; return 1; }
+	"$depmod" -b "$dest" -ae -E "$out/Module.symvers" "$release"
+	# A link to this host's build directory, nothing for the guest.
+	rm -f "$dest/lib/modules/$release/build"
+	echo "modules ($variant): $dest/lib/modules/$release"
+	pack_modules
+}
+
+# pack_modules: $kmod_out/lib, every release installed there, as a newc
+# cpio with root-owned files, $kmod_out/modules.cpio, to append to an
+# initramfs (cat base.cpio modules.cpio).
+pack_modules() {
+	(cd "$kmod_out" && find lib -print0 | LC_ALL=C sort -z |
+		cpio --null -o -H newc -R 0:0 --reproducible --quiet) >"$kmod_out/modules.cpio"
+	echo "modules: $kmod_out/modules.cpio ($(ls "$kmod_out/lib/modules" | tr '\n' ' ' | sed 's/ $//'))"
 }
 
 # Binaryen release binaries (wasm-opt) into vendor/toolchain/binaryen.
@@ -554,6 +625,10 @@ lower)
 datadisk) build_datadisk; refresh_bundle ;;
 base) "$root/guest/build.sh" base; bundle_base; refresh_index ;;
 distro) shift; "$root/guest/build.sh" distro "$@" ;;   # <name>.{erofs,ext4,id}, distros.json
+modules)
+	build_kernel mod
+	if [ "${KW_SMP:-}" = 1 ]; then build_kernel mod-smp; fi
+	;;
 stats)
 	KWEMU_STATS=1
 	kout="${KOUT:-$build/kernel-stats}"
@@ -571,5 +646,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|modules|patches|all]" >&2; exit 2 ;;
 esac

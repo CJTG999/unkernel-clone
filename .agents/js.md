@@ -741,6 +741,31 @@ parts that are easy to get wrong.
 - A worker's WebSocket sends the page's origin, so the Wisp allow list
   works as inline; Node sends no Origin unless the spec has `headers`.
 
+## Kernel modules (`js/core/kmod.ts`; kernel/kmod.md)
+
+- `KmodHost` serves the module backend's `wasm_kmod_*` imports, one per
+  CPU's host (`Kernel.kmod`, and `runCpu()`'s own): each compiles and
+  instantiates into its own kernel instance, from the side module the
+  kernel hands over in its memory (the guest loaded the .ko; no fetch, so
+  it works the same in a browser). The kernel decides every address and
+  table slot and keeps the records; a host holds only instances and
+  compiled modules it can make again, so a CPU started later and a
+  restored snapshot instantiate from the records (`sync()`).
+- Instantiation is synchronous (`new WebAssembly.Module`,
+  `new WebAssembly.Instance`): inside an import, and on other CPUs inside
+  an IPI. Chromium refuses a synchronous compile of more than 8 MB on a
+  page's main thread (inline mode); workers have no such limit. The
+  bytes are copied out of the memory first (a shared memory's view is
+  refused by some engines).
+- Device imports of a driver module come from CPU 0's host (`hostImports`);
+  on the other CPUs they are stubs that end the session, as for the
+  kernel's own.
+- A module's constructors run in the kernel, not inside the link import:
+  a call that sleeps there would have to suspend through the host's frame.
+- Unload sets the module's slots to null and drops the instance and the
+  compiled module; the engine frees their code when it collects them.
+  The table does not shrink; the kernel reuses the slots.
+
 ## CPU threads (SMP kernels, `js/core/cpu.ts`)
 
 - An SMP kernel (kernel/smp.md) imports `wasm_init_flag`,

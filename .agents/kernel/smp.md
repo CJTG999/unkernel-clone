@@ -310,7 +310,9 @@ either way (`vendor/smp-deferred/load/README.md`).
 
 ## Devices
 
-Device imports answer only on CPU 0; another CPU's host ends the session
+Device imports answer only on CPU 0 (the module backend's `wasm_kmod_*`
+answer on every CPU: each host instantiates modules into its own instance,
+kernel/kmod.md); another CPU's host ends the session
 if one is called there (js.md). So:
 
 - **hvc_wasm**: CPU 0's console interrupt pulls input into a FIFO and

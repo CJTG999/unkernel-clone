@@ -40,8 +40,8 @@ WASM_IRQ_BT on CPU 0, whose handler sends it.
 ---
  drivers/bluetooth/Kconfig  |  11 +
  drivers/bluetooth/Makefile |   1 +
- drivers/bluetooth/kwbt.c   | 501 +++++++++++++++++++++++++++++++++++++
- 3 files changed, 513 insertions(+)
+ drivers/bluetooth/kwbt.c   | 521 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 533 insertions(+)
  create mode 100644 drivers/bluetooth/kwbt.c
 
 diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
@@ -52,9 +52,9 @@ diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
  	  Say Y here to compiler support for Intel Bluetooth PCIe device into
  	  the kernel or say M to compile it as module (btintel_pcie)
 +config BT_KWBT
-+	bool "unkernel host Bluetooth controller"
++	tristate "unkernel host Bluetooth controller"
 +	depends on WASM
-+	depends on BT=y
++	depends on BT
 +	help
 +	  An HCI transport to the JavaScript host of a unkernel instance:
 +	  the host's Bluetooth controller (in a browser, an emulated LE
@@ -78,7 +78,7 @@ diff --git a/drivers/bluetooth/kwbt.c b/drivers/bluetooth/kwbt.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/bluetooth/kwbt.c
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,521 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwbt: a Bluetooth HCI transport to the JavaScript host (unkernel).
@@ -131,6 +131,7 @@ new file mode 100644
 +#include <linux/init.h>
 +#include <linux/interrupt.h>
 +#include <linux/kw_park.h>
++#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/notifier.h>
 +#include <linux/platform_device.h>
@@ -550,7 +551,7 @@ new file mode 100644
 +	.notifier_call = kwbt_restored,
 +};
 +
-+static int __init kwbt_init(void)
++static long __init kwbt_init_host(void *unused)
 +{
 +	int err;
 +
@@ -578,5 +579,24 @@ new file mode 100644
 +	queue_work_on(KWBT_CPU, system_percpu_wq, &kwbt_attach_work);
 +	return 0;
 +}
-+/* After the Bluetooth core (subsys_initcall) and its sockets. */
++
++/*
++ * Built in, this runs on CPU 0; as a module, on the CPU of the task that
++ * loads it, and the probe is a device import (kw_host_call() on SMP).
++ */
++static int __init kwbt_init(void)
++{
++#if defined(MODULE) && defined(CONFIG_SMP)
++	return kw_host_call(kwbt_init_host, NULL);
++#else
++	return kwbt_init_host(NULL);
++#endif
++}
++/*
++ * After the Bluetooth core (subsys_initcall) and its sockets. As a module
++ * it has no exit: it stays loaded.
++ */
 +device_initcall(kwbt_init);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("unkernel host Bluetooth controller (kwbt)");

@@ -160,14 +160,27 @@ pc and the file and offset behind it into its own ring in the exported
 struct kw_prof, which the host reads. With sampling off the cost is one
 load per kw_run().
 
+Loadable modules (CONFIG_MODULES; module.c, kmod.c, tools/kwko.c): a
+module is a Wasm side module (wasm-ld -shared) in an ELF .ko that holds
+its wasm64 and its lowered form beside the usual modinfo and symbol
+table, so the generic loader and the kmod tools work on it. The loader
+resolves its imports from the ksymtab, which is sorted at boot;
+module_finalize() has the host instantiate the running kernel's form
+against the kernel's memory and function table, at a memory and table
+base the kernel chose, on every CPU. The kernel keeps the image and the
+resolved values, so that a CPU that starts later and a restored
+snapshot instantiate it again without writing its data. vermagic names
+the build and a hash of the configuration.
+
 Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/Kbuild                         |    1 +
- arch/wasm/Kconfig                        |  119 +++
+ arch/wasm/Kconfig                        |  121 +++
  arch/wasm/Kconfig.debug                  |    1 +
- arch/wasm/Makefile                       |   64 ++
- arch/wasm/include/asm/Kbuild             |   11 +
+ arch/wasm/Makefile                       |   97 ++
+ arch/wasm/Makefile.modfinal              |   25 +
+ arch/wasm/include/asm/Kbuild             |   12 +
  arch/wasm/include/asm/asm.h              |   44 +
  arch/wasm/include/asm/atomic.h           |   77 ++
  arch/wasm/include/asm/barrier.h          |   44 +
@@ -185,12 +198,14 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq.h              |   59 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
+ arch/wasm/include/asm/kmod.h             |  141 +++
  arch/wasm/include/asm/kw_emu.h           |  246 +++++
  arch/wasm/include/asm/kwcpu.h            |   23 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
  arch/wasm/include/asm/mmu.h              |   10 +
  arch/wasm/include/asm/mmu_context.h      |   33 +
+ arch/wasm/include/asm/module.h           |   70 ++
  arch/wasm/include/asm/page.h             |   78 ++
  arch/wasm/include/asm/panic.h            |   15 +
  arch/wasm/include/asm/park.h             |   77 ++
@@ -211,6 +226,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/tlbflush.h         |   30 +
  arch/wasm/include/asm/uaccess.h          |  108 ++
  arch/wasm/include/asm/unistd.h           |   13 +
+ arch/wasm/include/asm/vermagic.h         |   23 +
  arch/wasm/include/asm/vmalloc.h          |    6 +
  arch/wasm/include/asm/wasi.h             |  143 +++
  arch/wasm/include/asm/wasm.h             |  132 +++
@@ -231,16 +247,18 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/uapi/asm/sve_context.h |   64 ++
  arch/wasm/include/uapi/asm/ucontext.h    |   33 +
  arch/wasm/include/uapi/asm/unistd.h      |   23 +
- arch/wasm/kernel/Makefile                |   31 +
+ arch/wasm/kernel/Makefile                |   32 +
  arch/wasm/kernel/Makefile.syscalls       |    6 +
- arch/wasm/kernel/asm-offsets.c           |   20 +
+ arch/wasm/kernel/asm-offsets.c           |   27 +
  arch/wasm/kernel/cpu.c                   |  196 ++++
  arch/wasm/kernel/entry.S                 |  174 ++++
  arch/wasm/kernel/head.S                  |   45 +
- arch/wasm/kernel/irq.c                   |  307 ++++++
+ arch/wasm/kernel/irq.c                   |  308 ++++++
  arch/wasm/kernel/irqflags.c              |   10 +
+ arch/wasm/kernel/kmod.c                  |  595 +++++++++++
  arch/wasm/kernel/kwemu_stub.c            |   51 +
- arch/wasm/kernel/park.c                  | 1158 ++++++++++++++++++++++
+ arch/wasm/kernel/module.c                |  300 ++++++
+ arch/wasm/kernel/park.c                  | 1163 ++++++++++++++++++++++
  arch/wasm/kernel/process.c               |  500 ++++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
  arch/wasm/kernel/ptrace.c                |  263 +++++
@@ -248,32 +266,35 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/reboot.c                |   46 +
  arch/wasm/kernel/setup.c                 |   70 ++
  arch/wasm/kernel/signal.c                |  324 ++++++
- arch/wasm/kernel/smp.c                   |  204 ++++
+ arch/wasm/kernel/smp.c                   |  210 ++++
  arch/wasm/kernel/sync.c                  |   35 +
  arch/wasm/kernel/sys.c                   |   27 +
  arch/wasm/kernel/syscall_table.c         |   24 +
  arch/wasm/kernel/time.c                  |  124 +++
  arch/wasm/kernel/traps.c                 |  258 +++++
- arch/wasm/kernel/vmlinux.lds.S           |  106 ++
+ arch/wasm/kernel/vmlinux.lds.S           |  133 +++
  arch/wasm/kernel/wait.c                  |  268 +++++
  arch/wasm/kernel/wasi.c                  |  382 +++++++
  arch/wasm/lib/Makefile                   |    4 +
  arch/wasm/lib/delay.c                    |   20 +
  arch/wasm/lib/multi3.c                   |   25 +
  arch/wasm/mm/Makefile                    |    6 +
- arch/wasm/mm/fault.c                     |  348 +++++++
+ arch/wasm/mm/fault.c                     |  350 +++++++
  arch/wasm/mm/init.c                      |   47 +
  arch/wasm/mm/sigpage.c                   |   63 ++
  arch/wasm/mm/tlb.c                       |  391 ++++++++
+ arch/wasm/tools/Makefile                 |    3 +
+ arch/wasm/tools/kwko.c                   |  707 +++++++++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10441 insertions(+)
+ 114 files changed, 12390 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
  create mode 100644 arch/wasm/Makefile
+ create mode 100644 arch/wasm/Makefile.modfinal
  create mode 100644 arch/wasm/include/asm/Kbuild
  create mode 100644 arch/wasm/include/asm/asm.h
  create mode 100644 arch/wasm/include/asm/atomic.h
@@ -292,12 +313,14 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/include/asm/irq.h
  create mode 100644 arch/wasm/include/asm/irq_work.h
  create mode 100644 arch/wasm/include/asm/irqflags.h
+ create mode 100644 arch/wasm/include/asm/kmod.h
  create mode 100644 arch/wasm/include/asm/kw_emu.h
  create mode 100644 arch/wasm/include/asm/kwcpu.h
  create mode 100644 arch/wasm/include/asm/kwprof.h
  create mode 100644 arch/wasm/include/asm/linkage.h
  create mode 100644 arch/wasm/include/asm/mmu.h
  create mode 100644 arch/wasm/include/asm/mmu_context.h
+ create mode 100644 arch/wasm/include/asm/module.h
  create mode 100644 arch/wasm/include/asm/page.h
  create mode 100644 arch/wasm/include/asm/panic.h
  create mode 100644 arch/wasm/include/asm/park.h
@@ -318,6 +341,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/include/asm/tlbflush.h
  create mode 100644 arch/wasm/include/asm/uaccess.h
  create mode 100644 arch/wasm/include/asm/unistd.h
+ create mode 100644 arch/wasm/include/asm/vermagic.h
  create mode 100644 arch/wasm/include/asm/vmalloc.h
  create mode 100644 arch/wasm/include/asm/wasi.h
  create mode 100644 arch/wasm/include/asm/wasm.h
@@ -346,7 +370,9 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/kernel/head.S
  create mode 100644 arch/wasm/kernel/irq.c
  create mode 100644 arch/wasm/kernel/irqflags.c
+ create mode 100644 arch/wasm/kernel/kmod.c
  create mode 100644 arch/wasm/kernel/kwemu_stub.c
+ create mode 100644 arch/wasm/kernel/module.c
  create mode 100644 arch/wasm/kernel/park.c
  create mode 100644 arch/wasm/kernel/process.c
  create mode 100644 arch/wasm/kernel/prof.c
@@ -372,6 +398,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/mm/init.c
  create mode 100644 arch/wasm/mm/sigpage.c
  create mode 100644 arch/wasm/mm/tlb.c
+ create mode 100644 arch/wasm/tools/Makefile
+ create mode 100644 arch/wasm/tools/kwko.c
  create mode 100644 drivers/tty/hvc/hvc_wasm.c
 
 diff --git a/arch/wasm/Kbuild b/arch/wasm/Kbuild
@@ -384,7 +412,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/Kconfig
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,121 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +menu "Wasm-specific options"
@@ -433,6 +461,8 @@ new file mode 100644
 +	select GENERIC_SMP_IDLE_THREAD if SMP
 +	select ARCH_USE_QUEUED_RWLOCKS if SMP
 +	select ARCH_TASKS_STAY_ON_CPU if SMP
++	# Loadable modules carry Wasm side modules (asm/module.h).
++	select HAVE_MOD_ARCH_SPECIFIC if MODULES
 +
 +# arm64 ELF userspace runs on the kwemu software CPU with real page tables
 +# (fork, mmap, copy-on-write). The original linux-wasm NOMMU mode (programs
@@ -514,7 +544,7 @@ diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/Makefile
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,97 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +KBUILD_DEFCONFIG := kw_defconfig
@@ -566,6 +596,39 @@ new file mode 100644
 +LDFLAGS_vmlinux += --export-if-defined=kw_debug_stats
 +LDFLAGS_vmlinux += --export-if-defined=kw_debug_cpu_of_jit_buf
 +
++# Loadable modules (asm/module.h): Wasm side modules, position independent
++# and with their own symbols hidden, so that each imports only the kernel's
++# symbols it uses. The host gives them table slots after the kernel's, and
++# the globals the arch's inline asm uses (asm/kmod.h).
++ifdef CONFIG_MODULES
++KBUILD_CFLAGS_MODULE += -fPIC -fvisibility=hidden
++LDFLAGS_vmlinux += --growable-table
++LDFLAGS_vmlinux += --export=__stack_pointer --export=current
++LDFLAGS_vmlinux += --export-if-defined=kw_irq_flags
++LDFLAGS_vmlinux += --export-if-defined=kw_irq_word
++
++# A module's vermagic names the build and configuration of the kernel it is
++# built against (asm/vermagic.h): KBUILD_BUILD_VERSION (kernel/build.sh's
++# build id; "none" without one) and a hash of include/config/auto.conf.
++# External modules (M=) do not run archprepare and take the kernel's.
++define filechk_kw_build.h
++	echo \#define KW_BUILD_ID \"$(or $(KBUILD_BUILD_VERSION),none)\"; \
++	echo \#define KW_CONFIG_ID \"$$(sha256sum include/config/auto.conf | cut -c1-12)\"
++endef
++
++include/generated/kw_build.h: include/config/auto.conf FORCE
++	$(call filechk,kw_build.h)
++
++archprepare: include/generated/kw_build.h
++endif
++
++# wasm-opt for the lowered form of each module (Makefile.modfinal)
++WASM_OPT ?= wasm-opt
++export WASM_OPT
++
++archscripts: scripts_basic
++	$(Q)$(MAKE) $(build)=arch/wasm/tools
++
 +core-y += arch/wasm/kernel/
 +core-y += arch/wasm/mm/
 +libs-y += arch/wasm/lib/
@@ -579,11 +642,41 @@ new file mode 100644
 +define archhelp
 +	echo  '* vmlinux        - Standard Wasm kernel (KWEMU=/path/libkwemu.a)'
 +endef
+diff --git a/arch/wasm/Makefile.modfinal b/arch/wasm/Makefile.modfinal
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/Makefile.modfinal
+@@ -0,0 +1,25 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# A module is an ELF file around Wasm side modules (asm/module.h), which
++# scripts/Makefile.modfinal includes: link NAME.o, NAME.mod.o and
++# .module-common.o into a side module (NAME.ko.wasm64; with a shared memory
++# for an SMP kernel), lower a copy for vmlinux32.wasm with the kernel's
++# wasm-opt options (NAME.ko.wasm32), and wrap both (arch/wasm/tools/kwko).
++
++quiet_cmd_ld_ko_o = LD [M]  $@
++      cmd_ld_ko_o =							\
++	$(LD) $(KBUILD_LDFLAGS) -shared --experimental-pic --no-entry	\
++		--no-gc-sections --unresolved-symbols=import-dynamic	\
++		--export=__kw_module --export-if-defined=__wasm_call_ctors \
++		$(if $(CONFIG_SMP),--shared-memory)			\
++		-o $@.wasm64 $(filter %.o, $^) &&			\
++	$(WASM_OPT) $@.wasm64 -g --memory64-lowering --table64-lowering -O2 \
++		-o $@.wasm32 &&						\
++	$(objtree)/arch/wasm/tools/kwko -o $@				\
++		-n $(subst -,_,$(basename $(notdir $@)))		\
++		--offsets $(objtree)/include/generated/asm-offsets.h	\
++		$(if $(CONFIG_SMP),--smp)				\
++		$@.wasm64 $@.wasm32 $(filter %.o, $^)
++
++# A new kwko writes every .ko again.
++$(modules:%.o=%.ko): $(objtree)/arch/wasm/tools/kwko
 diff --git a/arch/wasm/include/asm/Kbuild b/arch/wasm/include/asm/Kbuild
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/Kbuild
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,12 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +syscall-y += syscall_table_64.h
 +
@@ -595,6 +688,7 @@ new file mode 100644
 +generic-y += tlb.h
 +generic-y += user.h
 +generic-y += vmlinux.lds.h
++generic-y += text-patching.h
 diff --git a/arch/wasm/include/asm/asm.h b/arch/wasm/include/asm/asm.h
 new file mode 100644
 --- /dev/null
@@ -1469,6 +1563,152 @@ new file mode 100644
 +#include <asm-generic/irqflags.h>
 +
 +#endif /* _ASM_WASM_IRQFLAGS_H */
+diff --git a/arch/wasm/include/asm/kmod.h b/arch/wasm/include/asm/kmod.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/kmod.h
+@@ -0,0 +1,141 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Loadable modules on wasm: the arch backend (arch/wasm/kernel/kmod.c) that
++ * the module loader (arch/wasm/kernel/module.c) calls. A module is a wasm
++ * side module (clang -fPIC, wasm-ld -shared --experimental-pic
++ * --unresolved-symbols=import-dynamic, with --shared-memory for a kernel on
++ * a shared memory, and lowered by Binaryen for the lowered kernel): its code
++ * is its own, compiled and instantiated by the host against the kernel's
++ * memory, function table and globals; its data lives in memory the caller
++ * gives, its functions in a range of the kernel's function table this
++ * backend allocates. This interface knows nothing of struct module, ELF or
++ * how the module was built.
++ *
++ *   kw_kmod_form()      which form of side module this kernel runs
++ *   kw_kmod_prepare()   check and compile the image, give the memory and
++ *                       table it needs and how many symbols it imports
++ *   kw_kmod_link()      resolve every import through the caller, allocate
++ *                       its table range, instantiate it on every CPU, apply
++ *                       the data relocations and run the constructors once
++ *   kw_kmod_symbol()    an export of a linked module
++ *   kw_kmod_free()      unload (after its exit ran), or drop a prepared module
++ *
++ * Calls on one module are the caller's to serialise; prepare, link and free
++ * of different modules may run at once (the backend takes its own mutex,
++ * and the CPU hotplug lock while a link or free changes what every CPU
++ * has). kw_kmod_prepare() and kw_kmod_link() of a module must run on the
++ * same CPU, in one system call (the host's compiled module waits for the
++ * link in that CPU's host); the rest may run on any CPU. Everything sleeps;
++ * process context only.
++ *
++ * Every CPU (an SMP kernel has one instance of the kernel per CPU, each
++ * with its own function table) holds every linked module at the same table
++ * range, so a module's function pointers are valid on every CPU, as are
++ * the slots the backend adds to the table for a module's function that had
++ * none. CPUs started later, and a restored snapshot, instantiate every
++ * linked module again from the record this backend keeps in kernel memory
++ * (the image, the bases, the resolved imports and added slots), without
++ * initialising its data again.
++ */
++#ifndef _ASM_WASM_KMOD_H
++#define _ASM_WASM_KMOD_H
++
++#include <linux/types.h>
++
++/* What an import or an export is. */
++enum kw_kmod_kind {
++	/* A function the module calls (env.NAME): its table index. */
++	KW_KMOD_FUNC = 1,
++	/* A function whose address the module takes (GOT.func.NAME): its table index. */
++	KW_KMOD_FUNC_ADDR = 2,
++	/* Data whose address the module takes (GOT.mem.NAME): the address. */
++	KW_KMOD_DATA = 3,
++};
++
++/* Flags of an import (the host's wasm_kmod_import(), kmod.c). */
++#define KW_KMOD_WEAK	1	/* weak: unresolved, it is 0 (a call traps) */
++
++/* The form of side module a kernel runs (kw_kmod_form()). */
++enum kw_kmod_form {
++	KW_KMOD_WASM32 = 0,	/* lowered: vmlinux32.wasm, the bundle's */
++	KW_KMOD_WASM64 = 1,	/* memory64 and table64: vmlinux */
++};
++
++struct kw_kmod {
++	/* Known after kw_kmod_prepare(): */
++	size_t mem_size;		/* data and bss */
++	unsigned int mem_align;		/* log2 of the alignment they need */
++	unsigned int table_size;	/* table slots its own functions take */
++	unsigned int nr_imports;	/* symbols kw_kmod_link() resolves */
++	/* Known after kw_kmod_link(): */
++	void *mem;			/* __memory_base: the caller's */
++	unsigned long table_base;	/* __table_base: the first slot of its functions */
++};
++
++/*
++ * Resolve the import @name of @m, of @kind: set *@value (a table index for
++ * KW_KMOD_FUNC and KW_KMOD_FUNC_ADDR, an address for KW_KMOD_DATA) and
++ * return 0, or return -ENOENT (kw_kmod_link() then fails naming it, unless
++ * the import is weak: then it is 0) or another errno. A KW_KMOD_FUNC value
++ * must be the table index of a function of the import's type (the host
++ * checks the type when it instantiates). The kernel's symbol table has them
++ * as they are: &func is a function's table index.
++ */
++typedef int (*kw_kmod_resolve_t)(void *ctx, struct kw_kmod *m,
++				 const char *name, enum kw_kmod_kind kind,
++				 unsigned long *value);
++
++/* The form of side module this kernel's host instantiates. */
++enum kw_kmod_form kw_kmod_form(void);
++
++/*
++ * Check @image (@len bytes) and compile it in this CPU's host. The image is
++ * not copied: it must stay as it is until kw_kmod_free() (every CPU started
++ * later, and a restored snapshot, compiles it again). @name is for messages
++ * only. Returns 0 and the module in *@out, or -ENOEXEC (not a side module
++ * of this kernel's form: the reason is in the kernel log), -ENOMEM.
++ */
++int kw_kmod_prepare(const void *image, size_t len, const char *name,
++		    struct kw_kmod **out);
++
++/*
++ * Link @m with its data and bss at @mem (at least mem_size bytes, zeroed,
++ * aligned to 1 << mem_align, the caller's until after kw_kmod_free(); NULL
++ * if mem_size is 0): resolve each import through @resolve(@ctx, ...),
++ * allocate its table range, instantiate it in this CPU's host (which writes
++ * its data and applies its data relocations) and in every other CPU's, then
++ * run its constructors (its export __wasm_call_ctors, if it has one).
++ * Returns 0, -ENOENT (an unresolved symbol, named in the kernel log),
++ * -ENOEXEC (the host refused it: reason in the log), -ENOMEM, -EINVAL. On
++ * failure @m is as after kw_kmod_prepare() (only freeing it is left).
++ */
++int kw_kmod_link(struct kw_kmod *m, void *mem, kw_kmod_resolve_t resolve,
++		 void *ctx);
++
++/*
++ * The export @name of the linked module @m, as @kind: a function's table
++ * index (a slot is added when the function has none: on every CPU, owned
++ * by @m), a variable's address. Returns 0 or -ENOENT.
++ */
++int kw_kmod_symbol(struct kw_kmod *m, const char *name,
++		   enum kw_kmod_kind kind, unsigned long *value);
++
++/*
++ * Free @m: a prepared module, a module whose link failed, or a linked one
++ * whose exit has run and whose code nothing will call again (it leaves
++ * every CPU: its table slots become null, so a stale pointer traps).
++ */
++void kw_kmod_free(struct kw_kmod *m);
++
++/*
++ * Arch internal: a new instance of the kernel on this CPU (a secondary's
++ * bring-up, smp.c; a restored snapshot, park.c and smp.c) instantiates
++ * every linked module before anything runs there. Panics if it cannot.
++ */
++#ifdef CONFIG_MODULES
++void kw_kmod_cpu_start(void);
++#else
++static inline void kw_kmod_cpu_start(void) { }
++#endif
++
++#endif /* _ASM_WASM_KMOD_H */
 diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
@@ -1932,6 +2172,81 @@ new file mode 100644
 +#include <asm-generic/mmu_context.h>
 +
 +#endif /* _ASM_WASM_MMU_CONTEXT_H */
+diff --git a/arch/wasm/include/asm/module.h b/arch/wasm/include/asm/module.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/module.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Loadable modules on Wasm.
++ *
++ * A module (NAME.ko) is an ELF relocatable file (EM_NONE, ELFCLASS64) that
++ * carries Wasm side modules instead of code (arch/wasm/tools/kwko.c):
++ *
++ *   .modinfo                    the module's modinfo, as in any .ko
++ *   __ksymtab_strings           the names it exports (for depmod)
++ *   .gnu.linkonce.this_module   a struct module with only the name set
++ *   .kw.mem                     the side module's data and bss (no bits)
++ *   .kw.wasm64, .kw.wasm32      the side module for vmlinux, and lowered
++ *                               for vmlinux32.wasm; the one this kernel
++ *                               runs is allocated with the module
++ *   .symtab                     what the side module imports, undefined
++ *                               (weak where its dylink.0 says so), and
++ *                               __this_module, which it imports too,
++ *                               defined in .gnu.linkonce.this_module
++ *
++ * The generic loader (kernel/module/main.c) then works as for ELF code: it
++ * checks modinfo, allocates the struct module, resolves the undefined
++ * symbols (licences, namespaces, dependencies, refcounts) and computes the
++ * address of __this_module, so that THIS_MODULE in the module is the
++ * loader's struct module. module_finalize() (arch/wasm/kernel/module.c)
++ * links the side module with those values through the arch backend
++ * (asm/kmod.h), its data in .kw.mem, and reads its __kw_module, which
++ * modpost writes into NAME.mod.c: the init and exit functions, the
++ * parameters and the exports.
++ */
++#ifndef _ASM_WASM_MODULE_H
++#define _ASM_WASM_MODULE_H
++
++struct kernel_param;
++struct kw_kmod;
++
++/* A module's export (linux/export.h): its kernel_symbol and its flags. */
++struct kw_ksym {
++	unsigned long value;
++	const char *name;
++	const char *namespace;
++	unsigned long flags;
++};
++
++/* __kw_module, in NAME.mod.c. */
++struct kw_module_info {
++	int (*init)(void);
++	void (*exit)(void);
++	const struct kernel_param *kp, *kp_end;
++	const struct kw_ksym *ksyms, *ksyms_end;
++};
++
++#define __kw_hidden	__attribute__((visibility("hidden")))
++#define __kw_default	__attribute__((visibility("default")))
++
++#ifdef CONFIG_HAVE_MOD_ARCH_SPECIFIC
++struct mod_arch_specific {
++	struct kw_kmod *km;		/* the side module (asm/kmod.h) */
++	/* mod->syms and mod->flagstab, sorted from the module's kw_ksyms */
++	void *syms;
++	unsigned char *flagstab;
++};
++#endif
++
++/* Modules are not code for the arch's programs (arm64). */
++#define module_elf_check_machine(hdr)					\
++	((hdr)->e_machine == EM_NONE && (hdr)->e_ident[EI_CLASS] == ELFCLASS64)
++
++#include <asm-generic/module.h>
++
++#endif /* _ASM_WASM_MODULE_H */
 diff --git a/arch/wasm/include/asm/page.h b/arch/wasm/include/asm/page.h
 new file mode 100644
 --- /dev/null
@@ -3542,6 +3857,34 @@ new file mode 100644
 +#define NR_syscalls (__NR_syscalls)
 +
 +#endif /* _ASM_WASM_UNISTD_H */
+diff --git a/arch/wasm/include/asm/vermagic.h b/arch/wasm/include/asm/vermagic.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/vermagic.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * A module loads only into the kernel build it was built against: its
++ * vermagic ends in that build's id (KBUILD_BUILD_VERSION: kernel/build.sh's
++ * stamp, a hash of the kernel tree, kwemu's sources and the build options,
++ * "-mod" for a kernel with modules) and a hash of its configuration
++ * (include/config/auto.conf, which also names the compiler and linker),
++ * which arch/wasm/Makefile writes to generated/kw_build.h. Struct layouts,
++ * the arch's module ABI (asm/module.h, asm/kmod.h) and the wasm globals a
++ * module imports follow both, and the generic loader refuses a module whose
++ * vermagic differs ("version magic '...' should be '...'"). An identical
++ * rebuild (the same tree, toolchain and configuration) gives the same
++ * vermagic. Not in the release: /lib/modules/RELEASE stays the same across
++ * builds.
++ */
++#ifndef _ASM_WASM_VERMAGIC_H
++#define _ASM_WASM_VERMAGIC_H
++
++#include <generated/kw_build.h>
++
++#define MODULE_ARCH_VERMAGIC "wasm build:" KW_BUILD_ID " config:" KW_CONFIG_ID
++
++#endif /* _ASM_WASM_VERMAGIC_H */
 diff --git a/arch/wasm/include/asm/vmalloc.h b/arch/wasm/include/asm/vmalloc.h
 new file mode 100644
 --- /dev/null
@@ -5099,7 +5442,7 @@ diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/Makefile
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,32 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +extra-y += vmlinux.lds
@@ -5109,6 +5452,7 @@ new file mode 100644
 +obj-y += head.o
 +obj-y += irq.o
 +obj-y += irqflags.o
++obj-$(CONFIG_MODULES) += kmod.o module.o
 +obj-$(CONFIG_KW_PARK) += park.o
 +obj-y += process.o
 +obj-y += prof.o
@@ -5146,11 +5490,12 @@ diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/asm-offsets.c
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,27 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#define COMPILE_OFFSETS
 +
++#include <linux/module.h>
 +#include <linux/sched.h>
 +#include <linux/kbuild.h>
 +#include <asm/thread_info.h>
@@ -5166,6 +5511,12 @@ new file mode 100644
 +	/* Kernel C stack starts below pt_regs at the top of the stack area. */
 +	DEFINE(THREAD_STACK_START,
 +	       ALIGN_DOWN(THREAD_SIZE - sizeof(struct pt_regs), STACK_ALIGN));
++#ifdef CONFIG_MODULES
++	/* .gnu.linkonce.this_module of a .ko (arch/wasm/tools/kwko.c) */
++	DEFINE(KW_MODULE_SIZE, sizeof(struct module));
++	DEFINE(KW_MODULE_ALIGN, __alignof__(struct module));
++	OFFSET(KW_MODULE_NAME, module, name);
++#endif
 +}
 diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 new file mode 100644
@@ -5601,7 +5952,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/irq.c
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,308 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Interrupts. There is no asynchronous delivery: pending "interrupts" (the
@@ -5660,6 +6011,7 @@ new file mode 100644
 +	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
 +	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
 +}
++EXPORT_SYMBOL_GPL(kw_irq_raise);
 +
 +/*
 + * A restored snapshot, on CPU 0 before the others start again: what their
@@ -5924,6 +6276,606 @@ new file mode 100644
 +unsigned long wasm_irq_flags = ARCH_IRQ_DISABLED;
 +EXPORT_SYMBOL(wasm_irq_flags);
 +#endif
+diff --git a/arch/wasm/kernel/kmod.c b/arch/wasm/kernel/kmod.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/kmod.c
+@@ -0,0 +1,595 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Loadable modules as wasm side modules: the arch backend (asm/kmod.h).
++ *
++ * The host compiles a module's image and instantiates it against this
++ * instance's memory, function table and globals; the kernel decides where
++ * its data goes (the caller's memory: module.c puts it in the module's
++ * mod->mem) and which table slots its functions take, and resolves its
++ * imports (through the caller's resolver). Each CPU of an SMP
++ * kernel is an instance of its own with a table of its own, so every CPU's
++ * host holds every module at the same slots: a link instantiates it here,
++ * where its data is written and relocated once, then in every other CPU
++ * (an IPI each), before its init can run. What a host needs for that is in
++ * kernel memory, in struct kw_kmod_rec: the image, the bases, the resolved
++ * imports and the slots added to the table. A CPU started later and a
++ * restored snapshot (kw_kmod_cpu_start()) instantiate
++ * every module from those records again, without writing its data: the
++ * host keeps the module's memory as it was.
++ *
++ * Table slots are the kernel's to hand out: the kernel's own range (its
++ * elem segments and kwemu's JIT stubs, which never grows) is followed by
++ * module ranges and single slots (a module's function that has none, such
++ * as its __wasm_call_ctors), each owned by one module and reused after it
++ * is freed. The table never shrinks (wasm tables cannot); every CPU's table
++ * is grown to kw_kmod_list.table_top.
++ *
++ * The host imports (module "unkernel", js/core/kmod.ts) answer on every
++ * CPU, unlike the device imports: each CPU's host compiles and
++ * instantiates into its own instance. None suspends.
++ */
++
++#include <linux/align.h>
++#include <linux/cpu.h>
++#include <linux/kallsyms.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/smp.h>
++#include <linux/string.h>
++#include <asm/kmod.h>
++#include <asm/wasm.h>
++
++/*
++ * The records the host reads (js/core/kmod.ts): every field 64 bits,
++ * little-endian, pointers as addresses.
++ */
++struct kw_kmod_slot {
++	u64 index;		/* table index */
++	u64 name;		/* the module's export that goes there (NUL-terminated) */
++};
++
++struct kw_kmod_rec {
++	u64 next;		/* the next linked module (load order), or 0 */
++	u64 id;			/* unique, never 0 */
++	u64 name;		/* for the host's messages */
++	u64 image;		/* the image (the caller's) */
++	u64 image_len;
++	u64 mem;		/* __memory_base */
++	u64 mem_size;
++	u64 table_base;		/* __table_base */
++	u64 table_size;
++	u64 values;		/* u64 per import (kw_kmod_import() order) */
++	u64 nr_values;
++	u64 slots;		/* struct kw_kmod_slot[] */
++	u64 nr_slots;
++};
++
++struct kw_kmod_list {
++	u64 first;		/* the first linked module */
++	u64 table_top;		/* every CPU's table is at least this long */
++	u64 table_kernel;	/* the kernel's own slots: [0, table_kernel) */
++};
++
++/* What the host's parse fills in. */
++struct kw_kmod_info {
++	u64 mem_size;
++	u64 mem_align;		/* log2 */
++	u64 table_size;
++	u64 table_align;	/* log2 */
++	u64 nr_imports;
++	u64 table_len;		/* this CPU's table's length now */
++};
++
++#define KW_KMOD_ERR	160	/* the host's error text */
++
++/* The form of side module this host instantiates: enum kw_kmod_form. */
++long wasm_kmod_form(void)
++	__unkernel_import(wasm_kmod_form);
++/*
++ * Check and compile @image (@len bytes), keep it as @handle in this CPU's
++ * host and fill @info. Returns the handle (> 0), or -ENOEXEC with the
++ * reason in @err (NUL-terminated).
++ */
++long wasm_kmod_parse(const void *image, u64 len, struct kw_kmod_info *info,
++		     char *err, u64 errlen)
++	__unkernel_import(wasm_kmod_parse);
++/*
++ * Import @index of @handle: its name into @name (NUL-terminated, @size
++ * bytes) and KW_KMOD_WEAK into *@flags. Returns its enum kw_kmod_kind, or
++ * -ENAMETOOLONG, -EINVAL.
++ */
++long wasm_kmod_import(long handle, u64 index, char *name, u64 size, u64 *flags)
++	__unkernel_import(wasm_kmod_import);
++/*
++ * Instantiate @handle (consumed, success or not) as @rec here: the table
++ * grown to @list->table_top, @rec's kernel slots set, then its data written
++ * and relocated (__wasm_apply_data_relocs, which only stores). Returns 0,
++ * or -ENOEXEC with the reason in @err.
++ */
++long wasm_kmod_link(long handle, const struct kw_kmod_rec *rec,
++		    const struct kw_kmod_list *list, char *err, u64 errlen)
++	__unkernel_import(wasm_kmod_link);
++/*
++ * The export @name (@len bytes) of @rec's instance here, as @kind, into
++ * *@value. Returns 0, 1 for a function that has no table slot, -ENOENT.
++ */
++long wasm_kmod_export(const struct kw_kmod_rec *rec, const char *name, u64 len,
++		      u64 kind, u64 *value)
++	__unkernel_import(wasm_kmod_export);
++/*
++ * Make this CPU's host hold what @list says: drop modules no longer on it
++ * (their slots set to null), grow the table to table_top, set slots added
++ * since, and instantiate every module it lacks, in order, without writing
++ * its data. Returns 0, or -ENOEXEC with the reason in @err.
++ */
++long wasm_kmod_sync(const struct kw_kmod_list *list, char *err, u64 errlen)
++	__unkernel_import(wasm_kmod_sync);
++/* Forget @handle, which was never linked. */
++void wasm_kmod_drop(long handle)
++	__unkernel_import(wasm_kmod_drop);
++
++struct kw_kmod_priv {
++	struct kw_kmod m;
++	struct kw_kmod_rec rec;		/* on kw_kmod_list while linked */
++	struct list_head all;		/* kw_kmod_all: everything that holds slots */
++	const char *name;
++	const void *image;
++	size_t image_len;
++	u64 *values;
++	struct kw_kmod_slot *slots;
++	unsigned int slots_cap;
++	unsigned int table_align;	/* log2 */
++	long handle;			/* the host's, until linked or dropped */
++	int cpu;			/* where the handle lives */
++	bool linked;
++};
++
++static DEFINE_MUTEX(kw_kmod_lock);
++/* Read by the host: kw_kmod_sync(). */
++static struct kw_kmod_list kw_kmod_list;
++/* Every prepared or linked module (for the table allocator). */
++static LIST_HEAD(kw_kmod_all);
++static u64 kw_kmod_next_id;
++/* Each CPU's sync result and the host's reason (kw_kmod_sync_all()). */
++static int kw_kmod_cpu_ret[NR_CPUS];
++static char kw_kmod_cpu_err[NR_CPUS][KW_KMOD_ERR];
++
++static inline struct kw_kmod_priv *kw_priv(struct kw_kmod *m)
++{
++	return container_of(m, struct kw_kmod_priv, m);
++}
++
++static u64 kw_addr(const void *p)
++{
++	return (u64)(unsigned long)p;
++}
++
++/* Does [start, start + n) overlap a slot anything holds? kw_kmod_lock. */
++static bool kw_kmod_table_busy(unsigned long start, unsigned long n)
++{
++	struct kw_kmod_priv *p;
++	unsigned int i;
++
++	list_for_each_entry(p, &kw_kmod_all, all) {
++		if (p->linked && p->m.table_size &&
++		    start < p->m.table_base + p->m.table_size &&
++		    p->m.table_base < start + n)
++			return true;
++		for (i = 0; i < p->rec.nr_slots; i++)
++			if (p->slots[i].index >= start && p->slots[i].index < start + n)
++				return true;
++	}
++	return false;
++}
++
++/*
++ * The lowest free run of @n slots past the kernel's own (aligned to
++ * 1 << @align), growing table_top if it is at the end. kw_kmod_lock.
++ */
++static unsigned long kw_kmod_table_alloc(unsigned long n, unsigned int align)
++{
++	unsigned long a = 1UL << align, start = ALIGN(kw_kmod_list.table_kernel, a);
++
++	while (kw_kmod_table_busy(start, n))
++		start = ALIGN(start + 1, a);
++	if (start + n > kw_kmod_list.table_top)
++		WRITE_ONCE(kw_kmod_list.table_top, start + n);
++	return start;
++}
++
++/* Add a slot for @p's export @name. kw_kmod_lock. */
++static int kw_kmod_add_slot(struct kw_kmod_priv *p, const char *name,
++			    unsigned long *index)
++{
++	struct kw_kmod_slot *s;
++	unsigned int i;
++	char *n;
++
++	/* One slot per name: two references to it agree. */
++	for (i = 0; i < p->rec.nr_slots; i++) {
++		if (!strcmp((const char *)(unsigned long)p->slots[i].name, name)) {
++			*index = p->slots[i].index;
++			return 0;
++		}
++	}
++	if (p->rec.nr_slots == p->slots_cap) {
++		unsigned int cap = p->slots_cap ? 2 * p->slots_cap : 8;
++
++		s = krealloc_array(p->slots, cap, sizeof(*s), GFP_KERNEL);
++		if (!s)
++			return -ENOMEM;
++		p->slots = s;
++		p->slots_cap = cap;
++		WRITE_ONCE(p->rec.slots, kw_addr(s));
++	}
++	n = kstrdup(name, GFP_KERNEL);
++	if (!n)
++		return -ENOMEM;
++	s = &p->slots[p->rec.nr_slots];
++	s->index = kw_kmod_table_alloc(1, 0);
++	s->name = kw_addr(n);
++	/* The host reads the count after the entry (kw_kmod_sync() runs later). */
++	smp_wmb();
++	WRITE_ONCE(p->rec.nr_slots, p->rec.nr_slots + 1);
++	*index = s->index;
++	return 0;
++}
++
++static void kw_kmod_sync_ipi(void *unused)
++{
++	int cpu = smp_processor_id();
++
++	kw_kmod_cpu_ret[cpu] = wasm_kmod_sync(&kw_kmod_list, kw_kmod_cpu_err[cpu],
++					      KW_KMOD_ERR);
++}
++
++/*
++ * Bring every online CPU's host in line with kw_kmod_list: this one, then
++ * the others (an IPI each, waited for). Returns 0 or the first error, which
++ * it logs. cpus_read_lock() and kw_kmod_lock.
++ */
++static int kw_kmod_sync_all(const char *what)
++{
++	int cpu, ret = 0, this = get_cpu();
++
++	kw_kmod_cpu_ret[this] = wasm_kmod_sync(&kw_kmod_list, kw_kmod_cpu_err[this],
++					       KW_KMOD_ERR);
++	put_cpu();
++	if (num_online_cpus() > 1) {
++		for_each_online_cpu(cpu)
++			if (cpu != this)
++				kw_kmod_cpu_ret[cpu] = -EIO;
++		smp_call_function(kw_kmod_sync_ipi, NULL, 1);
++	}
++	for_each_online_cpu(cpu) {
++		if (!kw_kmod_cpu_ret[cpu])
++			continue;
++		pr_err("kmod: %s: CPU%d: %.*s (%d)\n", what, cpu, KW_KMOD_ERR,
++		       kw_kmod_cpu_err[cpu], kw_kmod_cpu_ret[cpu]);
++		if (!ret)
++			ret = kw_kmod_cpu_ret[cpu];
++	}
++	return ret;
++}
++
++/* Insert @p at the end of the host's list. kw_kmod_lock. */
++static void kw_kmod_list_add(struct kw_kmod_priv *p)
++{
++	u64 *link = &kw_kmod_list.first;
++
++	while (*link)
++		link = &((struct kw_kmod_rec *)(unsigned long)*link)->next;
++	p->rec.next = 0;
++	/* The record is complete before a host can reach it. */
++	smp_store_release(link, kw_addr(&p->rec));
++}
++
++static void kw_kmod_list_del(struct kw_kmod_priv *p)
++{
++	u64 *link = &kw_kmod_list.first;
++
++	while (*link && *link != kw_addr(&p->rec))
++		link = &((struct kw_kmod_rec *)(unsigned long)*link)->next;
++	if (*link)
++		WRITE_ONCE(*link, p->rec.next);
++}
++
++enum kw_kmod_form kw_kmod_form(void)
++{
++	static int form = -1;
++
++	if (form < 0)
++		WRITE_ONCE(form, wasm_kmod_form() == KW_KMOD_WASM64 ?
++			   KW_KMOD_WASM64 : KW_KMOD_WASM32);
++	return form;
++}
++
++int kw_kmod_prepare(const void *image, size_t len, const char *name,
++		    struct kw_kmod **out)
++{
++	struct kw_kmod_info info = {};
++	struct kw_kmod_priv *p;
++	char err[KW_KMOD_ERR] = "";
++	long h;
++	int ret = -ENOMEM;
++
++	p = kzalloc(sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	INIT_LIST_HEAD(&p->all);
++	p->name = kstrdup(name ?: "?", GFP_KERNEL);
++	if (!p->name)
++		goto fail;
++	p->image = image;
++	p->image_len = len;
++
++	/* The host keeps the compiled module for kw_kmod_link() on this CPU. */
++	p->cpu = get_cpu();
++	h = wasm_kmod_parse(image, len, &info, err, sizeof(err));
++	put_cpu();
++	if (h <= 0) {
++		pr_err("kmod: %s: %.*s\n", p->name, (int)sizeof(err), err);
++		ret = h ? (int)h : -ENOEXEC;
++		goto fail;
++	}
++	p->handle = h;
++	if (info.mem_align > PAGE_SHIFT || info.table_align > 16 ||
++	    info.mem_size > SZ_1G || info.table_size > SZ_1M ||
++	    info.nr_imports > SZ_1M) {
++		pr_err("kmod: %s: memory %llu bytes (align 2^%llu), %llu table slots, %llu imports: too much\n",
++		       p->name, info.mem_size, info.mem_align, info.table_size,
++		       info.nr_imports);
++		ret = -ENOEXEC;
++		goto fail;
++	}
++	p->m.mem_size = info.mem_size;
++	p->m.mem_align = info.mem_align;
++	p->m.table_size = info.table_size;
++	p->table_align = info.table_align;
++	p->m.nr_imports = info.nr_imports;
++	p->values = kvcalloc(info.nr_imports ?: 1, sizeof(u64), GFP_KERNEL);
++	if (!p->values)
++		goto fail;
++
++	mutex_lock(&kw_kmod_lock);
++	if (!kw_kmod_list.table_kernel) {
++		kw_kmod_list.table_kernel = info.table_len;
++		kw_kmod_list.table_top = max(kw_kmod_list.table_top, info.table_len);
++	}
++	list_add_tail(&p->all, &kw_kmod_all);
++	mutex_unlock(&kw_kmod_lock);
++	*out = &p->m;
++	return 0;
++fail:
++	kw_kmod_free(&p->m);
++	return ret;
++}
++
++/* Import @i of @p: its name into @buf (@size bytes), its kind and flags. */
++static int kw_kmod_import(struct kw_kmod_priv *p, unsigned int i, char *buf,
++			  size_t size, enum kw_kmod_kind *kind, unsigned int *flags)
++{
++	u64 f = 0;
++	long k;
++
++	k = wasm_kmod_import(p->handle, i, buf, size, &f);
++	if (k < 0)
++		return k;
++	if (k < KW_KMOD_FUNC || k > KW_KMOD_DATA)
++		return -EINVAL;
++	*kind = k;
++	*flags = f;
++	return 0;
++}
++
++/* Free what a link took. kw_kmod_lock. */
++static void kw_kmod_unlink(struct kw_kmod_priv *p)
++{
++	unsigned int i;
++
++	for (i = 0; i < p->rec.nr_slots; i++)
++		kfree((void *)(unsigned long)p->slots[i].name);
++	kfree(p->slots);
++	p->slots = NULL;
++	p->slots_cap = 0;
++	p->rec.slots = 0;
++	p->rec.nr_slots = 0;
++	p->linked = false;
++	p->m.mem = NULL;
++	p->m.table_base = 0;
++}
++
++int kw_kmod_link(struct kw_kmod *m, void *mem, kw_kmod_resolve_t resolve,
++		 void *ctx)
++{
++	struct kw_kmod_priv *p = kw_priv(m);
++	char name[KSYM_NAME_LEN], err[KW_KMOD_ERR] = "";
++	unsigned int i, flags, missing = 0;
++	enum kw_kmod_kind kind;
++	void (*ctors)(void) = NULL;
++	unsigned long index, v;
++	u64 ctor;
++	long r;
++	int ret;
++
++	if (!p->handle || p->linked || WARN_ON_ONCE(raw_smp_processor_id() != p->cpu))
++		return -EINVAL;
++	if (m->mem_size && (!mem || !IS_ALIGNED((unsigned long)mem, 1UL << m->mem_align))) {
++		pr_err("kmod: %s: its memory at %px is not aligned to %lu bytes\n",
++		       p->name, mem, 1UL << m->mem_align);
++		return -EINVAL;
++	}
++
++	/* Resolve without the lock: the resolver may sleep. */
++	for (i = 0; i < m->nr_imports; i++) {
++		ret = kw_kmod_import(p, i, name, sizeof(name), &kind, &flags);
++		if (ret)
++			return ret;
++		v = 0;
++		ret = resolve(ctx, m, name, kind, &v);
++		if (ret == -ENOENT && (flags & KW_KMOD_WEAK)) {
++			v = 0;
++			ret = 0;
++		}
++		if (ret == -ENOENT) {
++			pr_err("kmod: %s: unknown symbol %s\n", p->name, name);
++			missing++;
++			continue;
++		}
++		if (ret)
++			return ret;
++		p->values[i] = v;
++	}
++	if (missing)
++		return -ENOENT;
++
++	cpus_read_lock();
++	mutex_lock(&kw_kmod_lock);
++	m->mem = m->mem_size ? mem : NULL;
++	m->table_base = m->table_size ?
++		kw_kmod_table_alloc(m->table_size, p->table_align) : 0;
++	p->rec.id = ++kw_kmod_next_id;
++	p->rec.name = kw_addr(p->name);
++	p->rec.image = kw_addr(p->image);
++	p->rec.image_len = p->image_len;
++	p->rec.mem = kw_addr(m->mem);
++	p->rec.mem_size = m->mem_size;
++	p->rec.table_base = m->table_base;
++	p->rec.table_size = m->table_size;
++	p->rec.values = kw_addr(p->values);
++	p->rec.nr_values = m->nr_imports;
++	/* Only this CPU: the others take it once it is on the list. */
++	p->linked = true;
++	r = wasm_kmod_link(p->handle, &p->rec, &kw_kmod_list, err, sizeof(err));
++	p->handle = 0;
++	if (r) {
++		pr_err("kmod: %s: %.*s\n", p->name, (int)sizeof(err), err);
++		ret = r < 0 ? (int)r : -ENOEXEC;
++		goto out;
++	}
++	/*
++	 * Its constructors, if it exports them (wasm-ld exports
++	 * __wasm_call_ctors only when asked to), with a slot of their own if
++	 * its code does not take their address.
++	 */
++	ret = 0;
++	r = wasm_kmod_export(&p->rec, "__wasm_call_ctors",
++			     strlen("__wasm_call_ctors"), KW_KMOD_FUNC_ADDR, &ctor);
++	if (r == 1) {
++		ret = kw_kmod_add_slot(p, "__wasm_call_ctors", &index);
++		ctor = index;
++	}
++	if (!ret && r >= 0)
++		ctors = (void (*)(void))(unsigned long)ctor;
++	if (!ret) {
++		kw_kmod_list_add(p);
++		ret = kw_kmod_sync_all(p->name);
++		if (ret)
++			kw_kmod_list_del(p);
++	}
++	/*
++	 * Every host that has it lets it go (it is not on the list) before its
++	 * slots can go to another module.
++	 */
++	if (ret)
++		kw_kmod_sync_all(p->name);
++out:
++	if (ret)
++		kw_kmod_unlink(p);
++	mutex_unlock(&kw_kmod_lock);
++	cpus_read_unlock();
++	/*
++	 * Here rather than in the host, where a call that sleeps would have to
++	 * suspend through the host's frames.
++	 */
++	if (!ret && ctors)
++		ctors();
++	return ret;
++}
++
++int kw_kmod_symbol(struct kw_kmod *m, const char *name, enum kw_kmod_kind kind,
++		   unsigned long *value)
++{
++	struct kw_kmod_priv *p = kw_priv(m);
++	unsigned long index;
++	u64 v = 0;
++	long r;
++	int ret;
++
++	if (!p->linked)
++		return -EINVAL;
++	r = wasm_kmod_export(&p->rec, name, strlen(name), kind, &v);
++	if (r < 0)
++		return -ENOENT;
++	if (!r) {
++		*value = v;
++		return 0;
++	}
++	if (kind == KW_KMOD_DATA)
++		return -ENOENT;
++	/* A function without a slot: one on every CPU at once. */
++	cpus_read_lock();
++	mutex_lock(&kw_kmod_lock);
++	ret = kw_kmod_add_slot(p, name, &index) ?: kw_kmod_sync_all(p->name);
++	mutex_unlock(&kw_kmod_lock);
++	cpus_read_unlock();
++	if (!ret)
++		*value = index;
++	return ret;
++}
++
++void kw_kmod_free(struct kw_kmod *m)
++{
++	struct kw_kmod_priv *p;
++
++	if (!m)
++		return;
++	p = kw_priv(m);
++	if (p->linked) {
++		cpus_read_lock();
++		mutex_lock(&kw_kmod_lock);
++		kw_kmod_list_del(p);
++		kw_kmod_sync_all(p->name);
++		list_del(&p->all);
++		kw_kmod_unlink(p);
++		mutex_unlock(&kw_kmod_lock);
++		cpus_read_unlock();
++	} else {
++		if (p->handle) {
++			/* The handle lives in the host of the CPU that parsed it. */
++			WARN_ON_ONCE(raw_smp_processor_id() != p->cpu);
++			wasm_kmod_drop(p->handle);
++		}
++		mutex_lock(&kw_kmod_lock);
++		if (!list_empty(&p->all))
++			list_del(&p->all);
++		kw_kmod_unlink(p);
++		mutex_unlock(&kw_kmod_lock);
++	}
++	kvfree(p->values);
++	kfree(p->name);
++	kfree(p);
++}
++
++/*
++ * This CPU's new instance (a CPU started by __cpu_up(), or any CPU of a
++ * restored snapshot) holds no module yet: instantiate every linked one
++ * before anything can call into it. Nothing changes the list meanwhile: a
++ * link or free holds the CPU hotplug lock, which a bring-up excludes, and a
++ * restore runs before any task. Without modules the host is not asked, so
++ * a host without these imports works as before.
++ */
++void kw_kmod_cpu_start(void)
++{
++	char err[KW_KMOD_ERR] = "";
++	long r;
++
++	if (!READ_ONCE(kw_kmod_list.first))
++		return;
++	r = wasm_kmod_sync(&kw_kmod_list, err, sizeof(err));
++	if (r)
++		panic("kmod: CPU%d cannot instantiate the loaded modules: %.*s (%ld)",
++		      raw_smp_processor_id(), (int)sizeof(err), err, r);
++}
 diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
 new file mode 100644
 --- /dev/null
@@ -5980,11 +6932,316 @@ new file mode 100644
 +	*block = 0;
 +	return 0;
 +}
+diff --git a/arch/wasm/kernel/module.c b/arch/wasm/kernel/module.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/module.c
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Loadable modules: the Wasm part of loading a .ko (asm/module.h). Before
++ * the generic loader lays the module out, the side module of this kernel's
++ * form becomes part of it (module_frob_arch_sections()), so that the
++ * loader's copy is the image the backend keeps; after it allocated the
++ * module's memory (the struct module, that image, the side module's data
++ * and bss in .kw.mem) and resolved the module's symbols, the side module is
++ * linked with those values (asm/kmod.h), and its __kw_module says where its
++ * init and exit functions, parameters and exports are.
++ */
++
++#include <linux/bsearch.h>
++#include <linux/elf.h>
++#include <linux/execmem.h>
++#include <linux/pgtable.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/moduleloader.h>
++#include <linux/moduleparam.h>
++#include <linux/slab.h>
++#include <linux/sort.h>
++#include <linux/string.h>
++#include <asm/kmod.h>
++
++/*
++ * struct kernel_symbol (kernel/module/internal.h) without
++ * CONFIG_HAVE_ARCH_PREL32_RELOCATIONS, which Wasm does not have: what
++ * mod->syms points to.
++ */
++struct kw_kernel_symbol {
++	unsigned long value;
++	const char *name;
++	const char *namespace;
++};
++
++/* The values of the .ko's symbols, which the generic loader resolved. */
++struct kw_resolved {
++	const char *name;
++	unsigned long value;
++};
++
++struct kw_resolve_ctx {
++	struct kw_resolved *syms;
++	unsigned int n;
++};
++
++static Elf_Shdr *find_section(const Elf_Ehdr *hdr, Elf_Shdr *sechdrs,
++			      const char *secstrings, const char *name)
++{
++	unsigned int i;
++
++	for (i = 1; i < hdr->e_shnum; i++)
++		if (!strcmp(secstrings + sechdrs[i].sh_name, name))
++			return &sechdrs[i];
++	return NULL;
++}
++
++/* The section of the side module this kernel runs, and of the other form. */
++static const char *form_section(bool this)
++{
++	bool wasm64 = kw_kmod_form() == KW_KMOD_WASM64;
++
++	return wasm64 == this ? ".kw.wasm64" : ".kw.wasm32";
++}
++
++/*
++ * The side module of this kernel's form is allocated with the module (its
++ * read-only data), the other is not: the loader's copy of the image is the
++ * one the backend keeps for every CPU and a restored snapshot, and the
++ * module's size (/proc/modules) counts it.
++ */
++int module_frob_arch_sections(Elf_Ehdr *hdr, Elf_Shdr *sechdrs,
++			      char *secstrings, struct module *mod)
++{
++	Elf_Shdr *s = find_section(hdr, sechdrs, secstrings, form_section(true));
++	Elf_Shdr *other = find_section(hdr, sechdrs, secstrings, form_section(false));
++
++	if (!s || !s->sh_size || s->sh_type != SHT_PROGBITS) {
++		pr_err("%s: no %s side module, which this kernel runs\n", mod->name,
++		       form_section(true));
++		return -ENOEXEC;
++	}
++	if (!find_section(hdr, sechdrs, secstrings, ".kw.mem")) {
++		pr_err("%s: no .kw.mem section\n", mod->name);
++		return -ENOEXEC;
++	}
++	s->sh_flags = SHF_ALLOC;
++	if (other)
++		other->sh_flags &= ~(unsigned long)SHF_ALLOC;
++	return 0;
++}
++
++static int cmp_resolved(const void *a, const void *b)
++{
++	return strcmp(((const struct kw_resolved *)a)->name,
++		      ((const struct kw_resolved *)b)->name);
++}
++
++static int cmp_name(const void *key, const void *elt)
++{
++	return strcmp(key, ((const struct kw_resolved *)elt)->name);
++}
++
++/* kw_kmod_resolve_t: an import is a symbol of the .ko (kwko wrote it). */
++static int resolve(void *data, struct kw_kmod *m, const char *name,
++		   enum kw_kmod_kind kind, unsigned long *value)
++{
++	struct kw_resolve_ctx *ctx = data;
++	struct kw_resolved *r;
++
++	r = bsearch(name, ctx->syms, ctx->n, sizeof(*r), cmp_name);
++	if (!r || !r->value)
++		return -ENOENT;		/* weak and unresolved, or not in the .ko */
++	*value = r->value;
++	return 0;
++}
++
++static int cmp_ksym(const void *a, const void *b)
++{
++	return strcmp(((const struct kw_ksym *)a)->name,
++		      ((const struct kw_ksym *)b)->name);
++}
++
++/* mod->syms and mod->flagstab from the module's kw_ksyms, sorted by name. */
++static int setup_exports(struct module *mod, const struct kw_module_info *info)
++{
++	unsigned int n = info->ksyms_end - info->ksyms, i;
++	struct kw_kernel_symbol *syms;
++	unsigned char *flags;
++	struct kw_ksym *tmp;
++
++	if (!n)
++		return 0;
++	tmp = kmemdup_array(info->ksyms, n, sizeof(*tmp), GFP_KERNEL);
++	syms = kmalloc_array(n, sizeof(*syms), GFP_KERNEL);
++	flags = kmalloc(n, GFP_KERNEL);
++	if (!tmp || !syms || !flags) {
++		kfree(tmp);
++		kfree(syms);
++		kfree(flags);
++		return -ENOMEM;
++	}
++	sort(tmp, n, sizeof(*tmp), cmp_ksym, NULL);
++	for (i = 0; i < n; i++) {
++		syms[i].value = tmp[i].value;
++		syms[i].name = tmp[i].name;
++		syms[i].namespace = tmp[i].namespace;
++		flags[i] = tmp[i].flags;
++	}
++	kfree(tmp);
++	mod->arch.syms = syms;
++	mod->arch.flagstab = flags;
++	mod->syms = (const struct kernel_symbol *)syms;
++	mod->flagstab = flags;
++	mod->num_syms = n;
++	return 0;
++}
++
++static void free_arch(struct module *mod)
++{
++	kw_kmod_free(mod->arch.km);
++	kfree(mod->arch.syms);
++	kfree(mod->arch.flagstab);
++	mod->arch.km = NULL;
++	mod->arch.syms = NULL;
++	mod->arch.flagstab = NULL;
++	mod->syms = NULL;
++	mod->flagstab = NULL;
++	mod->num_syms = 0;
++}
++
++int module_finalize(const Elf_Ehdr *hdr, const Elf_Shdr *sechdrs,
++		    struct module *mod)
++{
++	const char *secstrings = (const char *)sechdrs[hdr->e_shstrndx].sh_addr;
++	Elf_Shdr *shdrs = (Elf_Shdr *)sechdrs;
++	struct kw_resolve_ctx ctx = { };
++	const struct kw_module_info *info;
++	const Elf_Shdr *symsec = NULL, *image, *mem;
++	unsigned long addr;
++	const Elf_Sym *sym;
++	const char *strtab;
++	unsigned int i, n;
++	int err;
++
++	/* Both in the module's memory (module_frob_arch_sections()). */
++	image = find_section(hdr, shdrs, secstrings, form_section(true));
++	mem = find_section(hdr, shdrs, secstrings, ".kw.mem");
++	if (!image || !mem || !(image->sh_flags & SHF_ALLOC) ||
++	    !(mem->sh_flags & SHF_ALLOC))
++		return -ENOEXEC;
++
++	for (i = 1; i < hdr->e_shnum; i++)
++		if (sechdrs[i].sh_type == SHT_SYMTAB)
++			symsec = &sechdrs[i];
++	if (!symsec)
++		return -ENOEXEC;
++
++	sym = (const Elf_Sym *)symsec->sh_addr;
++	strtab = (const char *)sechdrs[symsec->sh_link].sh_addr;
++	n = symsec->sh_size / sizeof(*sym);
++	ctx.syms = kmalloc_array(n, sizeof(*ctx.syms), GFP_KERNEL);
++	if (!ctx.syms)
++		return -ENOMEM;
++	for (i = 1; i < n; i++) {
++		if (!strtab[sym[i].st_name])
++			continue;
++		ctx.syms[ctx.n].name = strtab + sym[i].st_name;
++		ctx.syms[ctx.n].value = sym[i].st_value;
++		ctx.n++;
++	}
++	sort(ctx.syms, ctx.n, sizeof(*ctx.syms), cmp_resolved, NULL);
++
++	err = kw_kmod_prepare((const void *)image->sh_addr, image->sh_size,
++			      mod->name, &mod->arch.km);
++	if (err)
++		goto out;
++	if (mod->arch.km->mem_size > mem->sh_size) {
++		pr_err("%s: its side module needs %zu bytes of memory, .kw.mem has %llu\n",
++		       mod->name, mod->arch.km->mem_size, (u64)mem->sh_size);
++		err = -ENOEXEC;
++		goto fail;
++	}
++	err = kw_kmod_link(mod->arch.km, (void *)mem->sh_addr, resolve, &ctx);
++	if (err)
++		goto fail;
++	err = kw_kmod_symbol(mod->arch.km, "__kw_module", KW_KMOD_DATA, &addr);
++	if (err) {
++		pr_err("%s: no __kw_module\n", mod->name);
++		goto fail;
++	}
++
++	/* What modpost's NAME.mod.c says, relocated. */
++	info = (const struct kw_module_info *)addr;
++	mod->init = info->init;
++#ifdef CONFIG_MODULE_UNLOAD
++	mod->exit = info->exit;
++#endif
++	mod->kp = (struct kernel_param *)info->kp;
++	mod->num_kp = info->kp_end - info->kp;
++	err = setup_exports(mod, info);
++	if (!err)
++		goto out;
++fail:
++	free_arch(mod);
++out:
++	kfree(ctx.syms);
++	return err;
++}
++
++void module_arch_cleanup(struct module *mod)
++{
++	free_arch(mod);
++}
++
++/*
++ * Module memory (the struct module, the side module's image, its data and
++ * bss) is plain vmalloc memory: the flat vmalloc has no range of its own and
++ * ignores the one it is given (VMALLOC_START and VMALLOC_END are 0, which
++ * execmem would refuse), so this one is only not empty.
++ */
++static struct execmem_info kw_execmem_info __ro_after_init;
++
++struct execmem_info __init *execmem_arch_setup(void)
++{
++	kw_execmem_info.ranges[EXECMEM_DEFAULT] = (struct execmem_range) {
++		.start = PAGE_SIZE,
++		.end = ULONG_MAX,
++		.pgprot = PAGE_KERNEL,
++		.alignment = 1,
++	};
++	return &kw_execmem_info;
++}
++
++extern struct kw_kernel_symbol __start___ksymtab[], __stop___ksymtab[];
++extern unsigned char __start___kflagstab[];
++
++static int cmp_kernel_symbol(const void *a, const void *b)
++{
++	return strcmp(((const struct kw_kernel_symbol *)a)->name,
++		      ((const struct kw_kernel_symbol *)b)->name);
++}
++
++/*
++ * The kernel's symbol table, which find_symbol() searches by bisection,
++ * comes out of the link in no order (vmlinux.lds.S): sort it once, and set
++ * each entry's flags from the byte before its name (linux/export.h). It is
++ * in the kernel image, so a restored snapshot has it sorted already.
++ */
++static int __init kw_ksymtab_sort(void)
++{
++	size_t n = __stop___ksymtab - __start___ksymtab, i;
++
++	sort(__start___ksymtab, n, sizeof(*__start___ksymtab), cmp_kernel_symbol, NULL);
++	for (i = 0; i < n; i++)
++		__start___kflagstab[i] = __start___ksymtab[i].name[-1];
++	return 0;
++}
++early_initcall(kw_ksymtab_sort);
 diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/park.c
-@@ -0,0 +1,1158 @@
+@@ -0,0 +1,1163 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Parking: bring every task to a point where all of its state is in guest
@@ -6109,6 +7366,7 @@ new file mode 100644
 +#include <linux/wait.h>
 +#include <asm/entry.h>
 +#include <asm/irq.h>
++#include <asm/kmod.h>
 +#include <asm/kw_emu.h>
 +#include <asm/kwcpu.h>
 +#include <asm/park.h>
@@ -6958,6 +8216,8 @@ new file mode 100644
 +	int cpu, err;
 +
 +	kw_host_reset(wasm_kw_cpu);
++	/* The loaded modules, before anything could call one (kmod.c). */
++	kw_kmod_cpu_start();
 +	kw_irq_words_reset();
 +	kw_stack_drops_reset();
 +	memset(kw_park_slots, 0, sizeof(kw_park_slots));
@@ -7001,6 +8261,8 @@ new file mode 100644
 +asmlinkage void __noreturn __kw_resume(void)
 +{
 +	kw_host_reset(wasm_kw_cpu);
++	/* The loaded modules, before anything could call one (kmod.c). */
++	kw_kmod_cpu_start();
 +	kw_park_mark_restored();
 +	WRITE_ONCE(kw_park_restored, 1);
 +	kw_unpark(kw_parkd);
@@ -8718,7 +9980,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/smp.c
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,210 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SMP: one instance of the kernel module per CPU, each in its own host
@@ -8747,6 +10009,7 @@ new file mode 100644
 +#include <linux/smp.h>
 +#include <linux/workqueue.h>
 +#include <asm/irq.h>
++#include <asm/kmod.h>
 +#include <asm/kwcpu.h>
 +#include <asm/park.h>
 +#include <asm/time.h>
@@ -8809,6 +10072,8 @@ new file mode 100644
 +	struct mm_struct *mm = &init_mm;
 +
 +	kw_irq_word_set(kw_irq_word_of(cpu));
++	/* Before anything here can call a module's function. */
++	kw_kmod_cpu_start();
 +	/* The idle task runs on this, the thread's first stack. */
 +	current_thread_info()->flags &= ~_TIF_NEVER_RUN;
 +	current->thread.stack_cpu = cpu;
@@ -8832,7 +10097,8 @@ new file mode 100644
 + * instance in a new thread. Everything the bring-up set up is in the saved
 + * memory (online, its clockevent, its kwemu's ISA and page table, the idle
 + * task's mm); only what lives in the instance is new: the kw_irq_word
-+ * global, and kwemu's compiled and decoded code (kw_host_reset()). Its
++ * global, kwemu's compiled and decoded code (kw_host_reset()) and the
++ * loaded modules' instances (kw_kmod_cpu_start()). Its
 + * idle task was held in the park rendezvous; park.c restarts it.
 + */
 +asmlinkage void __noreturn kw_secondary_restart(void)
@@ -8841,6 +10107,7 @@ new file mode 100644
 +
 +	kw_irq_word_set(kw_irq_word_of(cpu));
 +	kw_host_reset(wasm_kw_cpu);
++	kw_kmod_cpu_start();
 +	kw_park_cpu_resume(cpu);
 +}
 +#endif
@@ -8905,6 +10172,7 @@ new file mode 100644
 +		return fn(arg);
 +	return work_on_cpu(0, fn, arg);
 +}
++EXPORT_SYMBOL_GPL(kw_host_call);
 +
 +void smp_send_stop(void)
 +{
@@ -9420,7 +10688,7 @@ diff --git a/arch/wasm/kernel/vmlinux.lds.S b/arch/wasm/kernel/vmlinux.lds.S
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/vmlinux.lds.S
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,133 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <asm/asm-offsets.h>
@@ -9444,6 +10712,19 @@ new file mode 100644
 +	}
 +
 +/*
++ * The same limit for the start symbol of a bounded section: it is the dot
++ * before the section's first input is aligned, so align the dot first (a
++ * section after an odd-sized one, such as __param after the symbol table's
++ * strings of CONFIG_MODULES, would otherwise start before its label).
++ */
++#undef BOUNDED_SECTION_PRE_LABEL
++#define BOUNDED_SECTION_PRE_LABEL(_sec_, _label_, _BEGIN_, _END_)	\
++	. = ALIGN(8);							\
++	_BEGIN_##_label_ = .;						\
++	KEEP(*(_sec_))							\
++	_END_##_label_ = .;
++
++/*
 + * wasm-ld defines a symbol of the script only if an object refers to it or
 + * the module exports it, and an expression of the script can then not use
 + * one that is neither: nothing refers to __start_init_stack, so the end of
@@ -9464,6 +10745,15 @@ new file mode 100644
 + * Linker scripts in wasm-ld currently does not support alignment sorting.
 + */
 +#define SORT_BY_ALIGNMENT(files) files
++
++/*
++ * Nor sorting by name: the patched wasm-ld crashes on a SORT() that matches
++ * an input section (it keeps an iterator into the output segment's list of
++ * input sections across the appends that may reallocate it). The only
++ * sorted sections that are not empty are the symbol tables of
++ * CONFIG_MODULES, which arch/wasm/kernel/module.c sorts at boot.
++ */
++#define SORT(files) files
 +
 +SECTIONS
 +{
@@ -9511,7 +10801,12 @@ new file mode 100644
 +	BSS_SECTION(0, 0, 0)
 +	_end = .;
 +
-+	MODINFO
++	/*
++	 * Not MODINFO: Wasm has no sections outside memory, and nothing reads
++	 * the built-in modules' modinfo there (with modpost reading vmlinux.o,
++	 * it also has their device-table aliases, about 64 KiB).
++	 */
++	/DISCARD/ : { *(.modinfo) }
 +/*
 +	Not supported by wasm-ld linker script hack:
 +	STABS_DEBUG
@@ -10266,7 +11561,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/fault.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,350 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Page faults and user memory access.
@@ -10550,6 +11845,8 @@ new file mode 100644
 +			return NULL;
 +	}
 +}
++/* get_user()/put_user() of a module (asm/uaccess.h) */
++EXPORT_SYMBOL(kw_user_addr);
 +
 +static inline unsigned long chunk_len(unsigned long addr, unsigned long n)
 +{
@@ -11130,6 +12427,726 @@ new file mode 100644
 +		kw_loaded_mm = &init_mm;
 +	}
 +#endif
++}
+diff --git a/arch/wasm/tools/Makefile b/arch/wasm/tools/Makefile
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/tools/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++# kwko: wraps a module's Wasm side modules into its .ko (asm/module.h)
++hostprogs-always-$(CONFIG_MODULES) += kwko
+diff --git a/arch/wasm/tools/kwko.c b/arch/wasm/tools/kwko.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/tools/kwko.c
+@@ -0,0 +1,707 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * kwko: write a module's .ko (asm/module.h) around its Wasm side modules.
++ *
++ *   kwko -o NAME.ko -n NAME --offsets asm-offsets.h [--smp]
++ *        NAME.ko.wasm64 NAME.ko.wasm32 OBJECT.o...
++ *
++ * NAME.ko.wasm64 is the side module (wasm-ld -shared), NAME.ko.wasm32 the
++ * same lowered for vmlinux32.wasm, and the objects are the Wasm objects
++ * it was linked from: their .modinfo and __ksymtab_strings segments become
++ * the .ko's sections of those names. The side module's imports of kernel
++ * symbols become undefined symbols of the .ko (weak where its dylink.0
++ * says so), which the module loader resolves; __this_module, which the side
++ * module imports too, is defined in .gnu.linkonce.this_module (a struct
++ * module with only its name, whose size and layout come from
++ * asm-offsets.h). .kw.mem (no bits) is the side module's data and bss,
++ * which the loader allocates with the module.
++ *
++ * Refuses a module with sections the Wasm loader does not set up
++ * (tracepoints, jump labels, ...; on SMP also per-CPU data).
++ */
++
++#include <elf.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
++#error "kwko writes the .ko in the host's byte order, which must be little endian"
++#endif
++
++static const char *prog = "kwko";
++
++static void __attribute__((noreturn, format(printf, 1, 2))) die(const char *fmt, ...)
++{
++	va_list ap;
++
++	fprintf(stderr, "%s: ", prog);
++	va_start(ap, fmt);
++	vfprintf(stderr, fmt, ap);
++	va_end(ap);
++	fputc('\n', stderr);
++	exit(1);
++}
++
++static void *xmalloc(size_t n)
++{
++	void *p = malloc(n ? n : 1);
++
++	if (!p)
++		die("out of memory");
++	return p;
++}
++
++static void *xrealloc(void *p, size_t n)
++{
++	p = realloc(p, n ? n : 1);
++	if (!p)
++		die("out of memory");
++	return p;
++}
++
++struct bytes {
++	unsigned char *p;
++	size_t len, cap;
++};
++
++static size_t add(struct bytes *b, const void *s, size_t len)
++{
++	size_t off = b->len;
++
++	if (b->cap - b->len < len) {
++		b->cap = (b->cap + len) * 2;
++		b->p = xrealloc(b->p, b->cap);
++	}
++	memcpy(b->p + b->len, s, len);
++	b->len += len;
++	return off;
++}
++
++static size_t add_str(struct bytes *b, const char *s)
++{
++	return add(b, s, strlen(s) + 1);
++}
++
++static struct bytes read_file(const char *path)
++{
++	struct bytes b = { };
++	struct stat st;
++	int fd = open(path, O_RDONLY);
++
++	if (fd < 0 || fstat(fd, &st))
++		die("%s: %s", path, strerror(errno));
++	b.len = b.cap = st.st_size;
++	b.p = xmalloc(b.len);
++	for (size_t got = 0; got < b.len;) {
++		ssize_t n = read(fd, b.p + got, b.len - got);
++
++		if (n <= 0)
++			die("%s: read failed", path);
++		got += n;
++	}
++	close(fd);
++	return b;
++}
++
++/* Wasm reading */
++
++struct reader {
++	const unsigned char *p, *end;
++	const char *file;
++};
++
++static void __attribute__((noreturn)) bad(struct reader *r, const char *what)
++{
++	die("%s: malformed Wasm (%s)", r->file, what);
++}
++
++static uint64_t uleb(struct reader *r)
++{
++	uint64_t v = 0;
++	unsigned int shift = 0;
++	unsigned char b;
++
++	do {
++		if (r->p >= r->end || shift > 63)
++			bad(r, "LEB128");
++		b = *r->p++;
++		v |= (uint64_t)(b & 0x7f) << shift;
++		shift += 7;
++	} while (b & 0x80);
++	return v;
++}
++
++static int64_t sleb(struct reader *r)
++{
++	uint64_t v = 0;
++	unsigned int shift = 0;
++	unsigned char b;
++
++	do {
++		if (r->p >= r->end || shift > 63)
++			bad(r, "LEB128");
++		b = *r->p++;
++		v |= (uint64_t)(b & 0x7f) << shift;
++		shift += 7;
++	} while (b & 0x80);
++	if (shift < 64 && (b & 0x40))
++		v |= ~(uint64_t)0 << shift;
++	return (int64_t)v;
++}
++
++static unsigned char byte(struct reader *r)
++{
++	if (r->p >= r->end)
++		bad(r, "truncated");
++	return *r->p++;
++}
++
++/* A string as a fresh NUL-terminated copy. */
++static char *str(struct reader *r)
++{
++	uint64_t n = uleb(r);
++	char *s;
++
++	if (n > (uint64_t)(r->end - r->p))
++		bad(r, "string");
++	s = xmalloc(n + 1);
++	memcpy(s, r->p, n);
++	s[n] = 0;
++	r->p += n;
++	return s;
++}
++
++static void limits(struct reader *r)
++{
++	unsigned char flags = byte(r);
++
++	uleb(r);
++	if (flags & 1)
++		uleb(r);
++}
++
++/* An i64.const or i32.const constant expression; anything else is -1. */
++static int64_t const_expr(struct reader *r)
++{
++	int64_t v = -1;
++	unsigned char op;
++
++	while ((op = byte(r)) != 0x0b) {
++		switch (op) {
++		case 0x41:
++		case 0x42:
++			v = sleb(r);
++			break;
++		case 0x23:
++			uleb(r);
++			v = -1;
++			break;
++		default:
++			v = -1;
++			break;
++		}
++	}
++	return v;
++}
++
++struct import {
++	char *module, *field;
++	unsigned int kind;
++	bool weak;
++};
++
++struct side_module {
++	uint64_t mem_size, mem_align, table_size;
++	struct import *imp;
++	unsigned int nimp;
++	int64_t kw_module;		/* offset of __kw_module, -1 if none */
++	/* dylink.0's import info: (module, field) of weak imports */
++	char **weak_field;
++	unsigned int nweak;
++};
++
++static void read_side_module(const char *path, struct side_module *m)
++{
++	struct bytes b = read_file(path);
++	struct reader r = { b.p + 8, b.p + b.len, path };
++	unsigned int nglobal_imports = 0, nglobals = 0;
++	int64_t *globals = NULL;
++	int64_t export_global = -1;
++	bool dylink = false;
++
++	memset(m, 0, sizeof(*m));
++	m->kw_module = -1;
++	if (b.len < 8 || memcmp(b.p, "\0asm\1\0\0\0", 8))
++		die("%s: not a Wasm module", path);
++	while (r.p < r.end) {
++		unsigned int id = byte(&r);
++		uint64_t len = uleb(&r), n, i;
++		struct reader s = { r.p, r.p + len, path };
++
++		if (len > (uint64_t)(r.end - r.p))
++			bad(&r, "section size");
++		r.p += len;
++		switch (id) {
++		case 0: {
++			char *name = str(&s);
++
++			if (!strcmp(name, "dylink.0")) {
++				while (s.p < s.end) {
++					unsigned int type = byte(&s);
++					uint64_t sl = uleb(&s);
++					struct reader sub = { s.p, s.p + sl, path };
++
++					s.p += sl;
++					if (type == 1) {	/* WASM_DYLINK_MEM_INFO */
++						m->mem_size = uleb(&sub);
++						m->mem_align = uleb(&sub);
++						m->table_size = uleb(&sub);
++						dylink = true;
++					} else if (type == 4) {	/* WASM_DYLINK_IMPORT_INFO */
++						uint64_t k, c = uleb(&sub);
++
++						m->weak_field = xmalloc(c * sizeof(char *));
++						for (k = 0; k < c; k++) {
++							free(str(&sub));
++							char *field = str(&sub);
++
++							if (uleb(&sub) & 1)	/* WASM_SYMBOL_BINDING_WEAK */
++								m->weak_field[m->nweak++] = field;
++							else
++								free(field);
++						}
++					}
++				}
++			}
++			free(name);
++			break;
++		}
++		case 2:		/* imports */
++			n = uleb(&s);
++			m->imp = xmalloc(n * sizeof(*m->imp));
++			for (i = 0; i < n; i++) {
++				struct import *x = &m->imp[m->nimp++];
++
++				x->module = str(&s);
++				x->field = str(&s);
++				x->kind = byte(&s);
++				x->weak = false;
++				switch (x->kind) {
++				case 0:
++					uleb(&s);
++					break;
++				case 1:
++					byte(&s);
++					limits(&s);
++					break;
++				case 2:
++					limits(&s);
++					break;
++				case 3:
++					byte(&s);
++					byte(&s);
++					nglobal_imports++;
++					break;
++				case 4:
++					byte(&s);
++					uleb(&s);
++					break;
++				default:
++					bad(&s, "import kind");
++				}
++			}
++			break;
++		case 6:		/* globals */
++			n = uleb(&s);
++			globals = xmalloc(n * sizeof(*globals));
++			for (i = 0; i < n; i++) {
++				byte(&s);
++				byte(&s);
++				globals[nglobals++] = const_expr(&s);
++			}
++			break;
++		case 7:		/* exports */
++			n = uleb(&s);
++			for (i = 0; i < n; i++) {
++				char *name = str(&s);
++				unsigned int kind = byte(&s);
++				uint64_t index = uleb(&s);
++
++				if (!strcmp(name, "__kw_module") && kind == 3)
++					export_global = index;
++				free(name);
++			}
++			break;
++		}
++	}
++	if (!dylink)
++		die("%s: no dylink.0 memory info (not a side module)", path);
++	if (export_global >= nglobal_imports &&
++	    export_global < nglobal_imports + nglobals)
++		m->kw_module = globals[export_global - nglobal_imports];
++	/* wasm-ld names a GOT import's symbol env.NAME in the import info. */
++	for (unsigned int i = 0; i < m->nimp; i++)
++		for (unsigned int k = 0; k < m->nweak; k++)
++			if (!strcmp(m->imp[i].field, m->weak_field[k]))
++				m->imp[i].weak = true;
++	free(globals);
++	free(b.p);
++}
++
++/* The segments named @name of a Wasm object, appended to @out. */
++struct object_segments {
++	struct bytes modinfo, kstrtab;
++};
++
++static const char *const unsupported[] = {
++	/* what kernel/module/main.c's find_module_sections() looks for */
++	"__tracepoints_ptrs", "___srcu_struct_ptrs", "__bpf_raw_tp_map",
++	"__jump_table", "_ftrace_events", "_ftrace_eval_map",
++	"__trace_printk_fmt", "_error_injection_whitelist",
++	"_kprobe_blacklist", ".printk_index", ".static_call_sites",
++	".kunit_test_suites", ".kunit_init_test_suites", "__ex_table",
++	"__dyndbg", "__dyndbg_classes", ".ctors", ".init_array",
++	"__bug_table", "__kcrctab",
++};
++
++static void read_object(const char *path, struct object_segments *o, bool smp)
++{
++	struct bytes b = read_file(path);
++	struct reader r = { b.p + 8, b.p + b.len, path };
++	char **names = NULL;
++	uint64_t nseg = 0;
++	struct reader data = { NULL, NULL, path };
++
++	if (b.len < 8 || memcmp(b.p, "\0asm\1\0\0\0", 8))
++		die("%s: not a Wasm object", path);
++	while (r.p < r.end) {
++		unsigned int id = byte(&r);
++		uint64_t len = uleb(&r);
++		struct reader s = { r.p, r.p + len, path };
++
++		if (len > (uint64_t)(r.end - r.p))
++			bad(&r, "section size");
++		r.p += len;
++		if (id == 11) {
++			data = s;
++		} else if (id == 0) {
++			char *name = str(&s);
++
++			if (!strcmp(name, "linking")) {
++				if (uleb(&s) != 2)
++					bad(&s, "linking version");
++				while (s.p < s.end) {
++					unsigned int type = byte(&s);
++					uint64_t sl = uleb(&s), i;
++					struct reader sub = { s.p, s.p + sl, path };
++
++					s.p += sl;
++					if (type != 5)	/* WASM_SEGMENT_INFO */
++						continue;
++					nseg = uleb(&sub);
++					names = xmalloc(nseg * sizeof(*names));
++					for (i = 0; i < nseg; i++) {
++						names[i] = str(&sub);
++						uleb(&sub);
++						uleb(&sub);
++					}
++				}
++			}
++			free(name);
++		}
++	}
++	for (uint64_t i = 0; i < nseg; i++) {
++		for (size_t k = 0; k < sizeof(unsupported) / sizeof(*unsupported); k++)
++			if (!strcmp(names[i], unsupported[k]))
++				die("%s: section %s is not supported in Wasm modules", path, names[i]);
++		if (smp && !strcmp(names[i], ".data..percpu"))
++			die("%s: per-CPU data (.data..percpu) is not supported in modules of an SMP kernel", path);
++	}
++	if (data.p) {
++		uint64_t n = uleb(&data);
++
++		if (n != nseg)
++			bad(&data, "data segments do not match the segment info");
++		for (uint64_t i = 0; i < n; i++) {
++			uint64_t flags = uleb(&data), size;
++
++			if (flags == 2)
++				uleb(&data);
++			if (!(flags & 1))
++				const_expr(&data);
++			size = uleb(&data);
++			if (size > (uint64_t)(data.end - data.p))
++				bad(&data, "segment size");
++			if (!strcmp(names[i], ".modinfo"))
++				add(&o->modinfo, data.p, size);
++			else if (!strcmp(names[i], "__ksymtab_strings"))
++				add(&o->kstrtab, data.p, size);
++			data.p += size;
++		}
++	}
++	for (uint64_t i = 0; i < nseg; i++)
++		free(names[i]);
++	free(names);
++	free(b.p);
++}
++
++/* asm-offsets.h: "#define NAME VALUE ..." */
++static long offset_of(const char *path, const char *name)
++{
++	struct bytes b = read_file(path);
++	char *line, *save = NULL, *text;
++	long v = -1;
++
++	text = xmalloc(b.len + 1);
++	memcpy(text, b.p, b.len);
++	text[b.len] = 0;
++	for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
++		char n[128];
++		long x;
++
++		if (sscanf(line, "#define %127s %ld", n, &x) == 2 && !strcmp(n, name))
++			v = x;
++	}
++	free(text);
++	free(b.p);
++	if (v < 0)
++		die("%s: no %s (CONFIG_MODULES?)", path, name);
++	return v;
++}
++
++struct usym {
++	const char *name;
++	unsigned int type;
++	bool weak;
++};
++
++static int cmp_usym(const void *a, const void *b)
++{
++	return strcmp(((const struct usym *)a)->name, ((const struct usym *)b)->name);
++}
++
++enum {
++	S_NULL, S_MODINFO, S_KSTRTAB, S_THIS, S_MEM, S_WASM64, S_WASM32,
++	S_SYMTAB, S_STRTAB, S_SHSTRTAB, S_NUM
++};
++
++int main(int argc, char **argv)
++{
++	const char *out = NULL, *name = NULL, *offsets = NULL;
++	const char *wasm64 = NULL, *wasm32 = NULL;
++	struct object_segments obj = { };
++	struct side_module m64, m32;
++	struct bytes img64, img32, shstr = { }, strtab = { }, file = { };
++	struct usym *us;
++	unsigned int nus = 0, i;
++	long msize, malign, mname;
++	bool smp = false;
++	Elf64_Shdr sh[S_NUM];
++	Elf64_Sym *syms;
++	Elf64_Ehdr eh;
++	unsigned char *this;
++	size_t nsyms;
++	FILE *f;
++	int a;
++
++	for (a = 1; a < argc; a++) {
++		if (!strcmp(argv[a], "-o") && a + 1 < argc)
++			out = argv[++a];
++		else if (!strcmp(argv[a], "-n") && a + 1 < argc)
++			name = argv[++a];
++		else if (!strcmp(argv[a], "--offsets") && a + 1 < argc)
++			offsets = argv[++a];
++		else if (!strcmp(argv[a], "--smp"))
++			smp = true;
++		else if (!wasm64)
++			wasm64 = argv[a];
++		else if (!wasm32)
++			wasm32 = argv[a];
++		else
++			read_object(argv[a], &obj, smp);
++	}
++	if (!out || !name || !offsets || !wasm32)
++		die("usage: kwko -o NAME.ko -n NAME --offsets asm-offsets.h [--smp] NAME.ko.wasm64 NAME.ko.wasm32 OBJECT.o...");
++	prog = out;
++
++	msize = offset_of(offsets, "KW_MODULE_SIZE");
++	malign = offset_of(offsets, "KW_MODULE_ALIGN");
++	mname = offset_of(offsets, "KW_MODULE_NAME");
++	if (strlen(name) >= 56 || mname + strlen(name) >= (size_t)msize)
++		die("module name %s is too long", name);
++
++	read_side_module(wasm64, &m64);
++	read_side_module(wasm32, &m32);
++	if (m64.kw_module < 0)
++		die("%s: exports no __kw_module (not built by modpost for Wasm?)", wasm64);
++	if (m64.mem_size != m32.mem_size || m64.mem_align != m32.mem_align ||
++	    m64.table_size != m32.table_size || m32.kw_module != m64.kw_module)
++		die("%s and %s do not have the same memory layout", wasm64, wasm32);
++	if (m64.mem_align > 12)
++		die("%s: its data needs an alignment of 2^%llu, more than a page", wasm64,
++		    (unsigned long long)m64.mem_align);
++	if ((uint64_t)m64.kw_module >= m64.mem_size)
++		die("%s: __kw_module is outside its memory", wasm64);
++	if (!obj.modinfo.len)
++		die("no .modinfo in the objects");
++
++	/* Undefined symbols: what the side module imports from the kernel. */
++	us = xmalloc((m64.nimp + 1) * sizeof(*us));
++	for (i = 0; i < m64.nimp; i++) {
++		struct import *x = &m64.imp[i];
++		unsigned int type;
++
++		if (!strcmp(x->module, "env") && x->kind == 0)
++			type = STT_FUNC;
++		else if (!strcmp(x->module, "GOT.func"))
++			type = STT_FUNC;
++		else if (!strcmp(x->module, "GOT.mem"))
++			type = STT_OBJECT;
++		else if (!strcmp(x->module, "env") || !strcmp(x->module, "unkernel") ||
++			 !strcmp(x->module, "wasi_snapshot_preview1"))
++			continue;	/* memory, table, globals; the host's own */
++		else
++			die("%s: imports %s.%s, from no module the host knows", wasm64,
++			    x->module, x->field);
++		if (!strcmp(x->field, "__this_module"))
++			continue;
++		us[nus].name = x->field;
++		us[nus].type = type;
++		us[nus].weak = x->weak;
++		nus++;
++	}
++	qsort(us, nus, sizeof(*us), cmp_usym);
++	/* One symbol per name (a function called and taken the address of). */
++	for (i = 0, a = 0; i < nus; i++) {
++		if (a && !strcmp(us[a - 1].name, us[i].name)) {
++			us[a - 1].weak &= us[i].weak;
++			continue;
++		}
++		us[a++] = us[i];
++	}
++	nus = a;
++
++	/* Sections */
++	img64 = read_file(wasm64);
++	img32 = read_file(wasm32);
++	memset(sh, 0, sizeof(sh));
++	add_str(&shstr, "");
++	sh[S_MODINFO].sh_name = add_str(&shstr, ".modinfo");
++	sh[S_MODINFO].sh_type = SHT_PROGBITS;
++	sh[S_MODINFO].sh_addralign = 1;
++	sh[S_MODINFO].sh_size = obj.modinfo.len;
++	sh[S_KSTRTAB].sh_name = add_str(&shstr, "__ksymtab_strings");
++	sh[S_KSTRTAB].sh_type = SHT_PROGBITS;
++	sh[S_KSTRTAB].sh_addralign = 1;
++	sh[S_KSTRTAB].sh_size = obj.kstrtab.len;
++	sh[S_THIS].sh_name = add_str(&shstr, ".gnu.linkonce.this_module");
++	sh[S_THIS].sh_type = SHT_PROGBITS;
++	sh[S_THIS].sh_flags = SHF_ALLOC | SHF_WRITE;
++	sh[S_THIS].sh_addralign = malign;
++	sh[S_THIS].sh_size = msize;
++	sh[S_MEM].sh_name = add_str(&shstr, ".kw.mem");
++	sh[S_MEM].sh_type = SHT_NOBITS;
++	sh[S_MEM].sh_flags = SHF_ALLOC | SHF_WRITE;
++	sh[S_MEM].sh_addralign = 1ULL << m64.mem_align;
++	sh[S_MEM].sh_size = m64.mem_size;
++	sh[S_WASM64].sh_name = add_str(&shstr, ".kw.wasm64");
++	sh[S_WASM64].sh_type = SHT_PROGBITS;
++	sh[S_WASM64].sh_addralign = 8;
++	sh[S_WASM64].sh_size = img64.len;
++	sh[S_WASM32].sh_name = add_str(&shstr, ".kw.wasm32");
++	sh[S_WASM32].sh_type = SHT_PROGBITS;
++	sh[S_WASM32].sh_addralign = 8;
++	sh[S_WASM32].sh_size = img32.len;
++
++	/* Symbols: null, __this_module, the undefined ones. */
++	nsyms = 2 + nus;
++	syms = xmalloc(nsyms * sizeof(*syms));
++	memset(syms, 0, nsyms * sizeof(*syms));
++	add_str(&strtab, "");
++	syms[1].st_name = add_str(&strtab, "__this_module");
++	syms[1].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT);
++	syms[1].st_shndx = S_THIS;
++	syms[1].st_size = msize;
++	for (i = 0; i < nus; i++) {
++		syms[2 + i].st_name = add_str(&strtab, us[i].name);
++		syms[2 + i].st_info = ELF64_ST_INFO(us[i].weak ? STB_WEAK : STB_GLOBAL,
++						    us[i].type);
++		syms[2 + i].st_shndx = SHN_UNDEF;
++	}
++	sh[S_SYMTAB].sh_name = add_str(&shstr, ".symtab");
++	sh[S_SYMTAB].sh_type = SHT_SYMTAB;
++	sh[S_SYMTAB].sh_addralign = 8;
++	sh[S_SYMTAB].sh_entsize = sizeof(Elf64_Sym);
++	sh[S_SYMTAB].sh_size = nsyms * sizeof(Elf64_Sym);
++	sh[S_SYMTAB].sh_link = S_STRTAB;
++	sh[S_SYMTAB].sh_info = 1;
++	sh[S_STRTAB].sh_name = add_str(&shstr, ".strtab");
++	sh[S_STRTAB].sh_type = SHT_STRTAB;
++	sh[S_STRTAB].sh_addralign = 1;
++	sh[S_STRTAB].sh_size = strtab.len;
++	sh[S_SHSTRTAB].sh_name = add_str(&shstr, ".shstrtab");
++	sh[S_SHSTRTAB].sh_type = SHT_STRTAB;
++	sh[S_SHSTRTAB].sh_addralign = 1;
++	sh[S_SHSTRTAB].sh_size = shstr.len;
++
++	/* The struct module template: its name only. */
++	this = xmalloc(msize);
++	memset(this, 0, msize);
++	memcpy(this + mname, name, strlen(name));
++
++	/* File: header, sections in order, section headers. */
++	memset(&eh, 0, sizeof(eh));
++	add(&file, &eh, sizeof(eh));
++	for (i = 1; i < S_NUM; i++) {
++		static const unsigned char zero[64];
++		const void *body = NULL;
++		uint64_t al = sh[i].sh_addralign > 8 ? sh[i].sh_addralign : 8;
++
++		while (file.len % al)
++			add(&file, zero, 1);
++		sh[i].sh_offset = file.len;
++		switch (i) {
++		case S_MODINFO: body = obj.modinfo.p; break;
++		case S_KSTRTAB: body = obj.kstrtab.p; break;
++		case S_THIS: body = this; break;
++		case S_WASM64: body = img64.p; break;
++		case S_WASM32: body = img32.p; break;
++		case S_SYMTAB: body = syms; break;
++		case S_STRTAB: body = strtab.p; break;
++		case S_SHSTRTAB: body = shstr.p; break;
++		}
++		if (sh[i].sh_type != SHT_NOBITS && sh[i].sh_size)
++			add(&file, body, sh[i].sh_size);
++	}
++	while (file.len % 8)
++		add(&file, "", 1);
++	memcpy(eh.e_ident, ELFMAG, SELFMAG);
++	eh.e_ident[EI_CLASS] = ELFCLASS64;
++	eh.e_ident[EI_DATA] = ELFDATA2LSB;
++	eh.e_ident[EI_VERSION] = EV_CURRENT;
++	eh.e_type = ET_REL;
++	eh.e_machine = EM_NONE;
++	eh.e_version = EV_CURRENT;
++	eh.e_shoff = file.len;
++	eh.e_ehsize = sizeof(eh);
++	eh.e_shentsize = sizeof(Elf64_Shdr);
++	eh.e_shnum = S_NUM;
++	eh.e_shstrndx = S_SHSTRTAB;
++	memcpy(file.p, &eh, sizeof(eh));
++	add(&file, sh, sizeof(sh));
++
++	f = fopen(out, "wb");
++	if (!f || fwrite(file.p, 1, file.len, f) != file.len || fclose(f)) {
++		unlink(out);
++		die("cannot write it: %s", strerror(errno));
++	}
++	return 0;
 +}
 diff --git a/drivers/tty/hvc/Kconfig b/drivers/tty/hvc/Kconfig
 --- a/drivers/tty/hvc/Kconfig

@@ -9,10 +9,12 @@
 // the thread that started it; a task the kernel moves starts on a fresh
 // stack on its new CPU, and wasm_stack_drop then tells the old one's host),
 // the clocks, randomness, console output (into the console ring that every
-// CPU shares, console-ring.ts), panic text (posted to CPU 0's host), and
-// kwemu's JIT tier: this CPU's kwemu compiles what it
+// CPU shares, console-ring.ts), panic text (posted to CPU 0's host),
+// kwemu's JIT tier (this CPU's kwemu compiles what it
 // finds hot into this instance's own function table (jit.ts), whose
-// counters it mirrors for CPU 0's stats(). Its idle blocks the thread in
+// counters it mirrors for CPU 0's stats()) and the loaded kernel modules
+// (instantiated in this instance at the slots every CPU gives them,
+// kmod.ts). Its idle blocks the thread in
 // the kernel itself (memory.atomic.wait32 on its word of pending
 // interrupts), so nothing here waits. Any other import is a kernel bug on
 // this CPU: it ends the session.
@@ -20,6 +22,7 @@
 
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
+import { KmodHost } from "./kmod.ts";
 import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
@@ -270,7 +273,16 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		enabled: init.jit, memory: () => memory, memory64: () => init.memory64, mirror: init.jitMirror,
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 	});
+	// This instance's loaded modules: the kernel asks for them before this
+	// CPU runs anything (kw_kmod_cpu_start()) and for each module linked or
+	// freed later (an IPI). Device imports a module has are CPU 0's.
+	let ex: WebAssembly.Exports | undefined;
+	const kmod = new KmodHost({
+		cpu, memory: () => memory, memory64: () => init.memory64, exports: () => ex,
+		fatal, log: (msg) => port.post({ t: "log", msg }),
+	});
 	const unkernel: Record<string, unknown> = {
+		...kmod.imports(),
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
@@ -324,7 +336,7 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		fatal(`instantiation failed: ${(e as Error)?.message ?? e}`);
 		return;
 	}
-	const ex = instance.exports;
+	ex = instance.exports;
 	const entryName = init.resume ? "kw_secondary_resume" : "kw_secondary_entry";
 	if (typeof ex[entryName] !== "function") {
 		fatal(`this kernel has no ${entryName} export`);

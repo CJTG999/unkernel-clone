@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Mon, 30 Nov 2026 08:42:27 +0000
+Subject: [PATCH] module, kbuild: let an arch check a module's machine and link
+ its modules
+
+A module is checked with elf_check_arch(), the check for the arch's
+programs. Let an arch define module_elf_check_machine() in asm/module.h
+where the two differ (Wasm: its programs are arm64, its modules are not).
+
+Include arch/$(SRCARCH)/Makefile.modfinal, if there is one, after the
+definition of cmd_ld_ko_o, so that an arch whose modules are not ELF
+relocatable objects can link them its own way.
+---
+ kernel/module/main.c      | 10 +++++++++-
+ scripts/Makefile.modfinal |  4 ++++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/module/main.c b/kernel/module/main.c
+--- a/kernel/module/main.c
++++ b/kernel/module/main.c
+@@ -1894,6 +1894,14 @@ static int validate_section_offset(const struct load_info *info, Elf_Shdr *shdr)
+  *
+  * Return: %0 if valid, %-ENOEXEC on failure.
+  */
++/*
++ * A module is an object for the machine of the arch's programs, unless the
++ * arch says otherwise in asm/module.h (Wasm: its programs are arm64).
++ */
++#ifndef module_elf_check_machine
++#define module_elf_check_machine(hdr) elf_check_arch(hdr)
++#endif
++
+ static int elf_validity_ehdr(const struct load_info *info)
+ {
+ 	if (info->len < sizeof(*(info->hdr))) {
+@@ -1909,7 +1917,7 @@ static int elf_validity_ehdr(const struct load_info *info)
+ 		       info->hdr->e_type, ET_REL);
+ 		return -ENOEXEC;
+ 	}
+-	if (!elf_check_arch(info->hdr)) {
++	if (!module_elf_check_machine(info->hdr)) {
+ 		pr_err("Invalid architecture in ELF header: %u\n",
+ 		       info->hdr->e_machine);
+ 		return -ENOEXEC;
+diff --git a/scripts/Makefile.modfinal b/scripts/Makefile.modfinal
+--- a/scripts/Makefile.modfinal
++++ b/scripts/Makefile.modfinal
+@@ -38,6 +38,10 @@ quiet_cmd_ld_ko_o = LD [M]  $@
+ 		$(KBUILD_LDFLAGS_MODULE) $(LDFLAGS_MODULE)		\
+ 		-T $(objtree)/scripts/module.lds -o $@ $(filter %.o, $^)
+ 
++# An arch whose modules are not linked as ELF relocatable objects (Wasm)
++# overrides cmd_ld_ko_o here.
++-include $(srctree)/arch/$(SRCARCH)/Makefile.modfinal
++
+ quiet_cmd_btf_ko = BTF [M] $@
+       cmd_btf_ko = 							\
+ 	if [ ! -f $(objtree)/vmlinux ]; then				\
