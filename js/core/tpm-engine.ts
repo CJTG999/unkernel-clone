@@ -10,7 +10,7 @@
 // The module's WASI preview 1 imports are served here: random_get and
 // clock_time_get for real, fd_write on fds 1 and 2 to `log`, and ENOSYS for
 // the rest (libtpms's unused file fallback and OpenSSL's stdio). Runs in
-// browsers and Node.
+// browsers and Node. serveTpmEngine() runs it in the engine's worker.
 
 export interface TpmEngineInit {
 	/** A libtpms profile (JSON, e.g. `{"Name":"default-v1"}`) for a TPM manufactured now; ignored with `permanent`. */
@@ -36,6 +36,8 @@ interface Exports {
 	kwtpm_state_ptr(): number;
 	kwtpm_terminate(): void;
 }
+
+import type { TpmFromEngine, TpmToEngine } from "./tpm.ts";
 
 const WASI = "wasi_snapshot_preview1";
 const EBADF = 8, EINVAL = 28, ENOSYS = 52;
@@ -179,4 +181,48 @@ export class TpmEngine {
 		new Uint8Array(this.#ex.memory.buffer, p, b.length).set(b);
 		return p;
 	}
+}
+
+/** The worker's side of its channel to WorkerTpmBackend (tpm.ts). */
+export interface TpmEngineChannel {
+	post(msg: TpmFromEngine, transfer?: ArrayBuffer[]): void;
+	listen(handler: (msg: TpmToEngine) => void): void;
+}
+
+/**
+ * The engine's worker: "start" brings the module and the state, then each
+ * command is answered in order, with the permanent state when it changed
+ * (the owner stores it before it passes the response on).
+ */
+export function serveTpmEngine(ch: TpmEngineChannel): void {
+	let engine: TpmEngine | undefined;
+	let queue: Promise<void> = Promise.resolve();
+	const text = (e: unknown) => (e as Error)?.message ?? String(e);
+	const handle = async (m: TpmToEngine) => {
+		if (m.t === "start") {
+			try {
+				engine = await TpmEngine.create(m.module, { profile: m.profile, permanent: m.permanent, volatile: m.volatile, log: (msg) => ch.post({ t: "log", msg }) });
+				ch.post({ t: "started" });
+			} catch (e) {
+				ch.post({ t: "error", message: `the TPM engine did not start: ${text(e)}` });
+			}
+			return;
+		}
+		try {
+			if (!engine) throw new Error("the TPM engine is not started");
+			if (m.t === "cmd") {
+				const data = engine.command(m.data);
+				const permanent = engine.takeDirty() ? engine.state("permanent") : undefined;
+				ch.post({ t: "rsp", id: m.id, data, permanent }, permanent ? [data.buffer, permanent.buffer] : [data.buffer]);
+			} else {
+				const data = engine.state(m.kind);
+				ch.post({ t: "state", id: m.id, data }, [data.buffer]);
+			}
+		} catch (e) {
+			ch.post({ t: "error", id: m.id, message: text(e) });
+		}
+	};
+	ch.listen((m) => {
+		queue = queue.then(() => handle(m));
+	});
 }

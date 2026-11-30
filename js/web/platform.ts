@@ -19,15 +19,18 @@ import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "./memory.ts";
 import { spawnWebCpu, webCpuBlocker } from "./cpu.ts";
 import { webDevices } from "./devices.ts";
 import { loadTailscale } from "../core/tailscale-load.ts";
+import { webTpm } from "./tpm.ts";
 import { spawnWebWorker } from "./worker.ts";
 
-export function webPlatform(defaultKernel: URL, glModule?: URL, vk?: VkPlatform): Platform {
+export function webPlatform(defaultKernel: URL, glModule?: URL, vk?: VkPlatform, tpm?: URL): Platform {
 	return {
 		defaultKernel: () => defaultKernel,
 		// The `gl` option's renderer (virgl.mjs), imported only when asked for.
 		glModule: glModule && (() => glModule),
 		// The `vk` option's renderer and its translator (kwvk-naga.wasm), loaded only at the guest's first Vulkan instance.
 		vk: vk && (() => vk),
+		// The `tpm` option's engine (kwtpm.wasm), fetched only when the guest's driver probes.
+		tpm: tpm && (() => webTpm(tpm)),
 		defaultMemoryMiB: () => autoMemoryMiB().mib,
 		defaultMemoryFallbackMiB: [...DEFAULT_MEMORY_FALLBACK_MIB],
 		spawnWorker: spawnWebWorker,

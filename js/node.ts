@@ -28,6 +28,7 @@ export { DistroFetchError, RELEASE_REPO, defaultCacheDir } from "./node/distro-f
 export type { FetchDistroOptions, FetchDistroProgress } from "./node/distro-fetch.ts";
 export type { OpenDiskOptions } from "./node/disk.ts";
 export { nodeFs } from "./node/nodefs.ts";
+export { fileTpmStore } from "./node/tpm.ts";
 export { serveWasiPrograms } from "./node/wasi.ts";
 export { directBackend } from "./node/net.ts";
 

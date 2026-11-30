@@ -21,6 +21,7 @@ import type { CameraCodec } from "./camera-pixels.ts";
 import type { ShmCall, ShmCallResult, ShmInfo, ShmPlace } from "./shm.ts";
 import type { SerialDown, SerialUp } from "./serial.ts";
 import type { BtDown, BtUp } from "./bluetooth.ts";
+import type { TpmDown, TpmUp } from "./tpm.ts";
 import type { UsbFromWorker, UsbToWorker } from "./usb.ts";
 import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
@@ -98,6 +99,12 @@ export interface WorkerBootSpec {
 	 * packets there and the controller's back, in order.
 	 */
 	bluetooth?: boolean;
+	/**
+	 * kwtpm: the worker's kernel offers it. The engine and the record
+	 * (TpmHost) are the owner's; "tpm" batches carry the kernel's commands
+	 * there and the responses back, in order.
+	 */
+	tpm?: boolean;
 	/**
 	 * kwusb: the root hub's ports. The devices' end (UsbHost) runs in the
 	 * worker, next to the kernel; the owner's UsbRemote sends attach and
@@ -207,6 +214,8 @@ export type ToWorker =
 	| { t: "serial"; ops: SerialUp[] }
 	/** kwbt, the controller's end (the owner's BluetoothHost) to the kernel's (BluetoothDevice.receive()), in order. */
 	| { t: "bt"; ops: BtUp[] }
+	/** kwtpm, the owner's TpmHost to the kernel's TpmDevice.receive(), in order. */
+	| { t: "tpm"; ops: TpmUp[] }
 	/** kwusb: the owner's UsbRemote to the worker's UsbHost, in order (data transferred). */
 	| { t: "usb"; m: UsbToWorker }
 	/** virtio-gpu 3D: the renderer's capsets and formats (or why there is none). */
@@ -292,6 +301,8 @@ export type FromWorker =
 	| { t: "serial"; ops: SerialDown[] }
 	/** kwbt, the kernel's packets (BluetoothDevice) to the owner's BluetoothHost.receive(), in order (data transferred). */
 	| { t: "bt"; ops: BtDown[] }
+	/** kwtpm, the kernel's commands (TpmDevice) to the owner's TpmHost.receive(), in order (data transferred). */
+	| { t: "tpm"; ops: TpmDown[] }
 	/** kwusb: the worker's UsbHost to the owner's UsbRemote: results, backend calls, state (data transferred). */
 	| { t: "usb"; m: UsbFromWorker }
 	/**

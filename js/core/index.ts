@@ -88,6 +88,8 @@ export { IRQ_USB, USB_DEFAULT_PORTS, USB_MAX_PORTS, USB_PROTECTED_CLASSES, UsbDe
 export type { Usb, UsbAttachOptions, UsbBackend, UsbBackendInfo, UsbConfigInfo, UsbControlSetup, UsbDeviceKey, UsbDeviceStats, UsbEndpointInfo, UsbInResult, UsbIsoInResult, UsbIsoOutResult, UsbOption, UsbOutResult, UsbPhase, UsbPortState, UsbSnapshot, UsbSpeed, UsbStats, UsbTransferStatus } from "./usb.ts";
 export { FakeUsbBackend } from "./usb-fake.ts";
 export type { FakeUsbCall, FakeUsbOptions } from "./usb-fake.ts";
+export { FakeTpmBackend, IRQ_TPM, TpmDevice, TpmHost, deriveTpmKek, generateRecoveryCode, keySealer, memoryTpmStore, recoverySealer, tpmMeasurements } from "./tpm.ts";
+export type { Tpm, TpmBackend, TpmDown, TpmEvent, TpmOption, TpmSealer, TpmSlot, TpmSnapshot, TpmSnapshotPart, TpmStats, TpmStatus, TpmStore, TpmUp } from "./tpm.ts";
 export { WorkerKernel } from "./worker-host.ts";
 export type { WorkerKernelOptions } from "./worker-host.ts";
 export { sharedMemoryAvailable } from "./worker-shared.ts";

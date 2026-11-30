@@ -18,6 +18,7 @@ import { VsockHost, type Vsock, type VsockStats } from "./vsock.ts";
 import { inlineShm, type Shm, type ShmClient, type ShmStats } from "./shm.ts";
 import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialStats } from "./serial.ts";
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
+import { TpmHost, tpmMeasurements, type Tpm, type TpmOption, type TpmPlatform, type TpmStats } from "./tpm.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
@@ -264,6 +265,18 @@ export interface CreateKernelOptions {
 	 */
 	usb?: boolean | number | UsbOption;
 	/**
+	 * A TPM 2.0 (kwtpm, tpm.ts): the guest gets /dev/tpm0 and /dev/tpmrm0,
+	 * served by libtpms (kwtpm.wasm) in a worker of its own, never in the
+	 * kernel's memory. true is an ephemeral TPM (state in memory, gone at
+	 * exit); with a `store` its state persists, encrypted under a key the
+	 * `sealer` opens (keySealer, recoverySealer, the web entry's
+	 * passkeySealer). The chip appears once the engine runs and the sealer
+	 * opened the state (vm.tpm.unlock() for a passkey), so the boot never
+	 * waits for it. Default false: the kernel registers nothing and nothing
+	 * is fetched.
+	 */
+	tpm?: boolean | TpmOption;
+	/**
 	 * A virtio-gpu device (kwvirtio, virtio-gpu.ts): the guest gets
 	 * /dev/dri/card0 and renderD128 (driver virtio_gpu), and while a client
 	 * has a framebuffer on its scanout, frame() and `display` show that
@@ -459,6 +472,7 @@ export interface InstanceStats extends KernelStats {
 	serial?: SerialStats;
 	bluetooth?: BluetoothStats;
 	usb?: UsbStats;
+	tpm?: TpmStats;
 	/** virtio-gpu (gpu option): commands, transfers, flushes. */
 	gpu?: VirtioGpuStats;
 }
@@ -488,6 +502,8 @@ export interface Platform {
 	glModule?: () => URL;
 	/** The guest Vulkan renderer (the `vk` option): its modules and the translator's wasm (kwvk-naga.wasm); web entry only. */
 	vk?: () => VkPlatform;
+	/** The TPM engine (the `tpm` option): kwtpm.wasm and its worker; the entries have it, the kernel workers not (it runs on the owner). */
+	tpm?: () => TpmPlatform;
 	/** The Tailscale client (`net.tailscale`), imported on demand (tailscale-load.ts); the entries have it, the kernel workers not (it runs on the owner). */
 	tailscale?: () => Promise<typeof import("./tailscale/client.ts")>;
 }
@@ -653,6 +669,8 @@ export interface KernelHandle {
 	 * root hub and watch them (state(), onChange()).
 	 */
 	readonly usb: Usb | undefined;
+	/** With the tpm option: the TPM's status, unlock() for a sealer that needs a gesture, export(), eventLog(). */
+	readonly tpm: Tpm | undefined;
 	/**
 	 * How input and frames reach the kernel: "inline" (this thread),
 	 * "messages" or "shared" (worker mode; see WorkerOption.shared).
@@ -714,6 +732,7 @@ export class KernelInstance implements KernelHandle {
 	#serial: SerialHost | undefined;
 	#bluetooth: BluetoothHost | undefined;
 	#usb: UsbHost | undefined;
+	#tpm: TpmHost | undefined;
 	/** @internal Worker mode, in the worker: the bridge to the owner's UsbRemote. */
 	usbWorker: UsbWorkerSide | undefined;
 	#mounts = new MountTable(undefined, () => {});
@@ -742,6 +761,7 @@ export class KernelInstance implements KernelHandle {
 			this.#shm?.shutdown();
 			this.#serial?.shutdown();
 			this.#bluetooth?.shutdown();
+			void this.#tpm?.shutdown();
 			if (this.usbWorker) this.usbWorker.shutdown();
 			else this.#usb?.shutdown();
 			this.#closeNet();
@@ -940,6 +960,16 @@ export class KernelInstance implements KernelHandle {
 		return this.#bluetooth;
 	}
 
+	/** @internal The TPM's owner end, when the tpm option is set. */
+	attachTpm(host: TpmHost | undefined): void {
+		this.#tpm = host;
+	}
+
+	/** With the tpm option: the guest's TPM (tpm.ts TpmHost). */
+	get tpm(): TpmHost | undefined {
+		return this.#tpm;
+	}
+
 	/** @internal Disks built from specs, closed (after their last save) when the kernel exits. */
 	own(disks: BlockDevice[]): void {
 		this.#owned.push(...disks);
@@ -1067,6 +1097,7 @@ export class KernelInstance implements KernelHandle {
 			serial: this.#serial?.stats,
 			bluetooth: this.#bluetooth?.stats,
 			usb: this.#usb?.stats,
+			tpm: this.#tpm ? { ...this.#tpm.stats } : undefined,
 			gpu: k.gpu ? { ...k.gpu.stats } : undefined,
 		};
 	}
@@ -1212,12 +1243,14 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		return vm;
 	}
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
+	const tpmOpt = typeof opts.tpm === "object" ? opts.tpm : undefined;
+	let kernelBytes: Uint8Array | undefined;
 
 	const t0 = performance.now();
 	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
 	const [module, initrdBytes] = await Promise.all([
-		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1 }),
+		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1, ...(tpmOpt?.measure && { onBytes: (b: Uint8Array) => (kernelBytes = b) }) }),
 		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
 	]);
 	const compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;
@@ -1271,6 +1304,23 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		log,
 		send: (ops) => { for (const m of ops) kernelRef?.bluetooth.receive(m); },
 	}) : undefined;
+	// kwtpm: the engine and the record here (TpmHost), or with tpm.raw (the kernel worker) on its owner.
+	const tpmHost = opts.tpm && !tpmOpt?.raw ? new TpmHost({
+		...tpmOpt, log, platform: platform.tpm?.(),
+		measurements: () => tpmMeasurements({ kernel: kernelBytes, initrd, cmdline, distro: distro?.disk.info.identity }),
+		send: (ops) => { for (const m of ops) kernelRef?.tpm.receive(m); },
+	}) : undefined;
+	// A restored kernel has the chip and may send a command at once: the engine runs before it does.
+	const tpmPart = opts.restore?.devices?.tpm?.part;
+	if (tpmHost && tpmPart) {
+		try {
+			await tpmHost.prepareRestore(tpmPart);
+		} catch (e) {
+			void tpmHost.shutdown();
+			void tailscale?.close();
+			throw new BootError("boot", `snapshot: ${(e as Error)?.message ?? e}`, { cause: e });
+		}
+	}
 	// kwusb: the devices next to the kernel, on this thread (in worker mode too: the worker's side of
 	// the bridge drives this UsbHost for the owner).
 	const nUsb = usbPorts(opts.usb);
@@ -1320,6 +1370,8 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			bluetooth: !!opts.bluetooth,
 			onBluetooth: btOpt?.raw ? btOpt.raw.send : btHost && ((m) => btHost.receive(m)),
 			usbPorts: nUsb,
+			tpm: !!opts.tpm,
+			onTpm: tpmOpt?.raw ? tpmOpt.raw.send : tpmHost && ((m) => tpmHost.receive(m)),
 			log: opts.log,
 			write: (bytes) => {
 				opts.onOutput?.(bytes);
@@ -1346,6 +1398,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	if (serialHost) attachSerialBackends(serialHost, serialOpt?.attach, log);
 	instance.attachBluetooth(btHost);
 	if (btHost && btOpt?.attach) attachBluetoothController(btHost, btOpt.attach, log);
+	instance.attachTpm(tpmHost);
 	if (usbHost) {
 		usbHost.device = kernel.usb;
 		instance.attachUsb(usbHost);

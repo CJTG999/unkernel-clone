@@ -24,6 +24,7 @@ import type { ShmSnapshot } from "./shm.ts";
 import type { SerialSnapshot } from "./serial.ts";
 import type { BluetoothSnapshot } from "./bluetooth.ts";
 import type { UsbSnapshot } from "./usb.ts";
+import type { TpmSnapshot } from "./tpm.ts";
 import type { SoundSnapshot } from "./sound.ts";
 import type { TtySessionSnapshot } from "./tty.ts";
 import type { VirtioTransportSnapshot } from "./virtio.ts";
@@ -72,11 +73,18 @@ export interface DeviceSnapshots {
 	 * the restoring machine (not one of DeviceKind).
 	 */
 	usb?: UsbSnapshot | null;
+	/**
+	 * kwtpm: the last sequence number completed and the engine's state
+	 * (TpmSnapshotPart: the volatile state, sealed under the record's data
+	 * key, and the record's uid and generation, which the restoring store
+	 * must still have). Checked: the restored kernel has the chip.
+	 */
+	tpm?: TpmSnapshot | null;
 }
 
 /** The devices of DeviceSnapshots that a restore must find configured, or not, as saved. */
-export type DeviceKind = "display" | "sound" | "soundIn" | "camera" | "vsock" | "shm" | "network" | "gpu";
-const DEVICE_KINDS: readonly DeviceKind[] = ["display", "sound", "soundIn", "camera", "vsock", "shm", "network", "gpu"];
+export type DeviceKind = "display" | "sound" | "soundIn" | "camera" | "vsock" | "shm" | "network" | "gpu" | "tpm";
+const DEVICE_KINDS: readonly DeviceKind[] = ["display", "sound", "soundIn", "camera", "vsock", "shm", "network", "gpu", "tpm"];
 
 /** A saved machine (Kernel.snapshot()). */
 export interface KernelSnapshot {
