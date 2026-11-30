@@ -104,7 +104,11 @@ spec["setup"] = [["sh", "-c", "cp -a /mnt/assets/lib/. /lib/ && cp -a /mnt/asset
 for dest in ["/python", "/node"]:
     spec["setup"].append(["sh", "-c", f"cp -a /mnt/assets/lib/. {dest}/lib/ && "
         f"cp -a /mnt/assets/bench {dest}/bench && cp -a /mnt/assets/usr/bin/. {dest}/usr/bin/ && "
-        f"rm -f {dest}/bin/sh && ln -s /usr/bin/kw-arm-sh {dest}/bin/sh"])
+        f"rm -f {dest}/bin/sh && ln -s /usr/bin/kw-arm-sh {dest}/bin/sh && "
+        f"mkdir -p {dest}/proc {dest}/sys {dest}/dev && "
+        f"mount --bind /proc {dest}/proc && mount --bind /sys {dest}/sys && mount --bind /dev {dest}/dev"])
+    spec["setup"].append(["chroot", dest, "/usr/bin/kw-arm-sh", "-c",
+        "test -r /proc/self/maps && test -r /sys/devices/system/cpu/possible && test -c /dev/null && /usr/bin/lscpu >/dev/null"])
 spec["workloads"] = [spec["workloads"][-1]]
 
 

@@ -59,6 +59,8 @@ else:
 configuration = urllib.request.urlopen(urllib.request.Request(base + "/blobs/" + image["config"]["digest"], headers=headers)).read()
 if digest(configuration) != image["config"]["digest"]:
     raise RuntimeError("image configuration digest mismatch")
+if len(configuration) != image["config"]["size"]:
+    raise RuntimeError("image configuration size mismatch")
 configuration = json.loads(configuration)
 if configuration.get("architecture") != a.arch or configuration.get("os") != "linux":
     raise RuntimeError("image configuration does not match the requested platform")

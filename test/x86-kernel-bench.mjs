@@ -77,14 +77,15 @@ for (let round = 0; round < rounds; round++) for (let ki = 0; ki < spec.kernels.
 				let result;
 				try { result = await vm.exec(argv[0], argv.slice(1), { encoding: "buffer", timeout: w.timeout ?? 120000,
 					env: { ...(spec.env ?? {}), ...(engine.env ?? {}), ...(w.env ?? {}) }, cwd: w.root ? undefined : w.cwd }); }
-				catch (error) { result = { exitCode: null, stdout: new Uint8Array(), stderr: Buffer.from(String(error)) }; }
+				catch (error) { result = { exitCode: null, signal: null, error: String(error), stdout: new Uint8Array(), stderr: Buffer.from(String(error)) }; }
 				const ms = performance.now() - t0;
+				const jit = vm.stats().jit;
 				const checked = compare(result.stdout, w), reference = references.get(w.name);
-				const valid = result.exitCode === reference.status && hash(checked) === reference.sha256 &&
+				const valid = !result.error && result.signal == null && result.exitCode === reference.status && hash(checked) === reference.sha256 && jit.failed === 0 &&
 					!/(?:Kernel panic|BUG:|Bad page map)/.test(consoleText);
 				if (!valid) invalid++;
 				report.samples.push({ round, kernel: k.name, engine: engine.name, workload: w.name, phase, ms, valid,
-					status: result.exitCode, stdoutSha256: hash(result.stdout), comparedSha256: hash(checked),
+					status: result.exitCode, signal: result.signal, error: result.error, jit, stdoutSha256: hash(result.stdout), comparedSha256: hash(checked),
 					stdout: result.stdout.length < 16384 ? Buffer.from(result.stdout).toString("utf8") : undefined,
 					stderr: Buffer.from(result.stderr).toString("utf8") });
 				await save();

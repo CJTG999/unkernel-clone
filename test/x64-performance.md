@@ -88,6 +88,10 @@ guest disk. Guest `/bin/sh` in these disposable copies is an AArch64 shell
 so Box64 can run its host CPU discovery command; the spawn workload
 explicitly executes x86 dash.
 
+Each chroot bind-mounts the guest's `/proc`, `/sys` and `/dev` and checks
+CPU discovery before timing. A preliminary application run omitted these
+mounts and produced Box64 discovery errors; its timings and failures are
+rejected, including the apparent Python/Node failures in that run.
 
 The selected platform manifests on 2026-12-01 were:
 
