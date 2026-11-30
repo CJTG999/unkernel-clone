@@ -225,6 +225,8 @@ npx unkernel --mem 1024 --no-net             # more memory, no network
 npx unkernel --mount .:/work                 # this directory at /work in the guest (:ro for read-only)
 npx unkernel --forward 8000:80               # host 127.0.0.1:8000 to port 80 in the guest
 npx unkernel --timeout 60 --input '{8}uname -a\n{2}poweroff\n'   # scripted: wait, type, wait, type
+npx unkernel --run 'uname -a'               # run a command, power off, exit with its status
+npx unkernel --mount .:/work --cwd /work --run 'make test'   # ... in this directory
 npx unkernel --help                          # everything else
 ```
 
