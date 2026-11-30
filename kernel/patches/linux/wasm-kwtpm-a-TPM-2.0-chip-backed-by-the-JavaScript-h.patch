@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vakharwalad23 <vakharwala.d@gmail.com>
+Date: Mon, 30 Nov 2026 11:01:38 +0530
+Subject: [PATCH] wasm: kwtpm, a TPM 2.0 chip backed by the JavaScript host
+
+Gives the guest a TPM 2.0 (/dev/tpm0, and /dev/tpmrm0 through the
+kernel's resource manager) whose engine runs on the host, outside kernel
+memory, so a guest that reads all of the kernel's memory cannot read the
+TPM's secrets.
+
+A command can take long on the host (an RSA key generation takes
+hundreds of milliseconds there) and the host holds the response until
+the TPM's state is stored, while no import may suspend. So send() leaves
+the command, with a sequence number, in a buffer of the driver's own,
+sleeps (killable, with the command's duration as the timeout) until
+WASM_IRQ_TPM (15) brings the response into another such buffer, and
+returns it in the caller's, as TPM_CHIP_FLAG_SYNC drivers do (tpm_svsm).
+A command left behind by a killed or timed-out caller is not cancelled:
+the host drops its response once a newer number was sent, and nothing
+writes the caller's buffer after it returned.
+
+Four imports, none of which suspends: wasm_driver_tpm_init() (< 0: no
+TPM, and then nothing is registered or allocated), _status() (the last
+completed sequence number in bits 0-15, READY in bit 16), _send(seq,
+cmd, len) and _recv(seq, buf, max), which copy during the call.
+
+The chip is registered from a work item once the host reports READY
+(its engine loaded, and unlocked when its state is sealed), so the boot
+never waits for the engine or for the user. A restored snapshot needs
+nothing: the host restores the engine's volatile state before the
+kernel resumes.
+
+On SMP the host's imports answer on CPU 0 alone, and its interrupt
+arrives there. A send on another CPU raises WASM_IRQ_TPM on CPU 0, whose
+handler hands the command over and takes the response; no work item is
+involved, so callers in any context work (the TPM core runs a
+non-blocking write from tpm_dev_wq, a WQ_MEM_RECLAIM workqueue, which
+must not wait for system_percpu_wq as work_on_cpu() would).
+---
+ drivers/char/tpm/Kconfig  |   9 ++
+ drivers/char/tpm/Makefile |   1 +
+ drivers/char/tpm/kwtpm.c  | 235 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 245 insertions(+)
+ create mode 100644 drivers/char/tpm/kwtpm.c
+
+diff --git a/drivers/char/tpm/Kconfig b/drivers/char/tpm/Kconfig
+--- a/drivers/char/tpm/Kconfig
++++ b/drivers/char/tpm/Kconfig
+@@ -237,6 +237,15 @@ config TCG_VTPM_PROXY
+ 	  /dev/vtpmX and a server-side file descriptor on which the vTPM
+ 	  can receive commands.
+ 
++config TCG_KWTPM
++	bool "unkernel host TPM"
++	depends on WASM && TCG_TPM=y
++	help
++	  A TPM 2.0 chip whose engine runs on the JavaScript host of a
++	  unkernel instance, outside kernel memory. The chip is registered
++	  once the host reports its engine ready; without a host TPM nothing
++	  is registered.
++
+ config TCG_FTPM_TEE
+ 	tristate "TEE based fTPM Interface"
+ 	depends on TEE && OPTEE
+diff --git a/drivers/char/tpm/Makefile b/drivers/char/tpm/Makefile
+--- a/drivers/char/tpm/Makefile
++++ b/drivers/char/tpm/Makefile
+@@ -44,6 +44,7 @@ obj-$(CONFIG_TCG_XEN) += xen-tpmfront.o
+ obj-$(CONFIG_TCG_CRB) += tpm_crb.o
+ obj-$(CONFIG_TCG_ARM_CRB_FFA) += tpm_crb_ffa.o
+ obj-$(CONFIG_TCG_VTPM_PROXY) += tpm_vtpm_proxy.o
++obj-$(CONFIG_TCG_KWTPM) += kwtpm.o
+ obj-$(CONFIG_TCG_FTPM_TEE) += tpm_ftpm_tee.o
+ obj-$(CONFIG_TCG_SVSM) += tpm_svsm.o
+ obj-$(CONFIG_TCG_LOONGSON) += tpm_loongson.o
+diff --git a/drivers/char/tpm/kwtpm.c b/drivers/char/tpm/kwtpm.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/char/tpm/kwtpm.c
+@@ -0,0 +1,235 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * kwtpm: a TPM 2.0 chip backed by the JavaScript host (unkernel).
++ *
++ * Copyright (C) 2026 vakharwalad23
++ *
++ * The TPM engine runs on the host, outside kernel memory (js/core/tpm.ts).
++ * A command can take long there (an RSA key generation) and the host holds
++ * the response until the TPM's state is stored, while no import may
++ * suspend: send() leaves the command for the host, sleeps until
++ * WASM_IRQ_TPM brings its sequence number back and returns the response,
++ * as TPM_CHIP_FLAG_SYNC drivers do (tpm_svsm).
++ *
++ * The command and the response go through buffers of the driver's own, so
++ * a caller killed while it waits leaves nothing the host could still write.
++ * The chip is registered from a work item once the host reports READY (its
++ * engine loaded, and unlocked when its state is sealed), so the boot never
++ * waits for the engine or for the user.
++ *
++ * SMP: the host's imports answer on CPU 0 alone, and its interrupt arrives
++ * there. A send on another CPU raises WASM_IRQ_TPM on CPU 0, whose handler
++ * hands the command over; no work item is involved, so a caller in any
++ * context (tpm_dev_wq's reclaim worker for a non-blocking write) is fine.
++ */
++
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/platform_device.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/tpm.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++#include <asm/irq.h>
++#include <asm/wasm.h>
++
++#include "tpm.h"
++
++/* wasm_driver_tpm_init() and _status(). */
++#define KWTPM_ST_SEQ		0xffff		/* the last command the host completed */
++#define KWTPM_ST_READY		BIT(16)		/* the engine can take commands */
++
++/* Host imports, module "unkernel" (js/core/tpm.ts). None of them suspends. */
++/* < 0: no TPM; otherwise the status word. */
++int wasm_driver_tpm_init(void)
++	__unkernel_import(wasm_driver_tpm_init);
++u32 wasm_driver_tpm_status(void)
++	__unkernel_import(wasm_driver_tpm_status);
++/* Copy the command during the call: 0, or -EBUSY while the host is not ready. */
++int wasm_driver_tpm_send(u32 seq, const void *cmd, u32 len)
++	__unkernel_import(wasm_driver_tpm_send);
++/* Copy command @seq's response to @buf: its length, or -EAGAIN before it is done. */
++int wasm_driver_tpm_recv(u32 seq, void *buf, u32 max)
++	__unkernel_import(wasm_driver_tpm_recv);
++
++static struct platform_device *kwtpm_pdev;
++static DECLARE_WAIT_QUEUE_HEAD(kwtpm_wq);
++static struct work_struct kwtpm_register_work;
++static bool kwtpm_registered;
++static u32 kwtpm_next;		/* under the chip's tpm_mutex */
++
++/* Under kwtpm_lock: */
++static DEFINE_SPINLOCK(kwtpm_lock);
++static u8 *kwtpm_cmd, *kwtpm_rsp;	/* TPM_BUFSIZE each */
++static u32 kwtpm_cmd_len;
++static u32 kwtpm_seq;		/* the command in kwtpm_cmd */
++static bool kwtpm_unsent;	/* left for CPU 0 */
++static u32 kwtpm_rsp_seq;	/* the command kwtpm_rsp answers */
++static int kwtpm_rsp_len;	/* or the error */
++
++static bool kwtpm_on_host_cpu(void)
++{
++	return !IS_ENABLED(CONFIG_SMP) || raw_smp_processor_id() == 0;
++}
++
++/* Under kwtpm_lock, on CPU 0: hand over what waits, take what is done. */
++static void kwtpm_service(void)
++{
++	u32 st;
++	int n;
++
++	if (kwtpm_unsent) {
++		kwtpm_unsent = false;
++		n = wasm_driver_tpm_send(kwtpm_seq, kwtpm_cmd, kwtpm_cmd_len);
++		if (n < 0) {
++			kwtpm_rsp_seq = kwtpm_seq;
++			kwtpm_rsp_len = n;
++			wake_up(&kwtpm_wq);
++		}
++	}
++	st = wasm_driver_tpm_status();
++	if ((st & KWTPM_ST_SEQ) == kwtpm_seq && kwtpm_rsp_seq != kwtpm_seq) {
++		n = wasm_driver_tpm_recv(kwtpm_seq, kwtpm_rsp, TPM_BUFSIZE);
++		if (n != -EAGAIN) {
++			kwtpm_rsp_seq = kwtpm_seq;
++			kwtpm_rsp_len = n;
++			wake_up(&kwtpm_wq);
++		}
++	}
++	if ((st & KWTPM_ST_READY) && !READ_ONCE(kwtpm_registered))
++		queue_work_on(0, system_percpu_wq, &kwtpm_register_work);
++}
++
++static bool kwtpm_answered(u32 seq)
++{
++	return READ_ONCE(kwtpm_rsp_seq) == seq;
++}
++
++static int kwtpm_send(struct tpm_chip *chip, u8 *buf, size_t bufsiz,
++		      size_t len)
++{
++	struct tpm_header *hdr = (struct tpm_header *)buf;
++	unsigned long flags;
++	long left;
++	u32 seq;
++	int n;
++
++	if (len > TPM_BUFSIZE)
++		return -E2BIG;
++	kwtpm_next = (kwtpm_next & KWTPM_ST_SEQ) == KWTPM_ST_SEQ ? 1 : kwtpm_next + 1;
++	seq = kwtpm_next;
++	spin_lock_irqsave(&kwtpm_lock, flags);
++	memcpy(kwtpm_cmd, buf, len);
++	kwtpm_cmd_len = len;
++	kwtpm_seq = seq;
++	kwtpm_unsent = true;
++	if (kwtpm_on_host_cpu())
++		kwtpm_service();
++	spin_unlock_irqrestore(&kwtpm_lock, flags);
++#ifdef CONFIG_SMP
++	if (!kwtpm_on_host_cpu())
++		kw_irq_raise(0, BIT(WASM_IRQ_TPM));
++#endif
++
++	/*
++	 * A command still running when its caller is killed or times out is
++	 * not cancelled: the next command's number makes its response stale.
++	 */
++	left = wait_event_killable_timeout(kwtpm_wq, kwtpm_answered(seq),
++					   tpm_calc_ordinal_duration(chip, be32_to_cpu(hdr->ordinal)));
++	if (left < 0)
++		return left;
++	if (!left)
++		return -ETIME;
++
++	spin_lock_irqsave(&kwtpm_lock, flags);
++	n = kwtpm_rsp_len;
++	if (n > 0 && n <= bufsiz)
++		memcpy(buf, kwtpm_rsp, n);
++	else if (n > 0)
++		n = -E2BIG;
++	spin_unlock_irqrestore(&kwtpm_lock, flags);
++	return n;
++}
++
++static const struct tpm_class_ops kwtpm_ops = {
++	.flags = TPM_OPS_AUTO_STARTUP,
++	.send = kwtpm_send,
++};
++
++static void kwtpm_register_fn(struct work_struct *work)
++{
++	struct tpm_chip *chip;
++	int err;
++
++	if (kwtpm_registered)
++		return;
++	chip = tpmm_chip_alloc(&kwtpm_pdev->dev, &kwtpm_ops);
++	if (IS_ERR(chip)) {
++		dev_err(&kwtpm_pdev->dev, "chip: %ld\n", PTR_ERR(chip));
++		return;
++	}
++	chip->flags |= TPM_CHIP_FLAG_SYNC;
++	err = tpm2_probe(chip);
++	if (!err && !(chip->flags & TPM_CHIP_FLAG_TPM2))
++		err = -ENODEV;
++	if (!err)
++		err = tpm_chip_register(chip);
++	if (err) {
++		dev_err(&kwtpm_pdev->dev, "register: %d\n", err);
++		return;
++	}
++	WRITE_ONCE(kwtpm_registered, true);
++	dev_info(&kwtpm_pdev->dev, "TPM 2.0 on the host\n");
++}
++
++static irqreturn_t kwtpm_irq(int irq, void *dev)
++{
++	spin_lock(&kwtpm_lock);
++	kwtpm_service();
++	spin_unlock(&kwtpm_lock);
++	return IRQ_HANDLED;
++}
++
++static int __init kwtpm_init(void)
++{
++	unsigned long flags;
++	int err;
++
++	if (wasm_driver_tpm_init() < 0)
++		return 0;
++
++	kwtpm_cmd = kmalloc(TPM_BUFSIZE, GFP_KERNEL);
++	kwtpm_rsp = kmalloc(TPM_BUFSIZE, GFP_KERNEL);
++	if (!kwtpm_cmd || !kwtpm_rsp) {
++		err = -ENOMEM;
++		goto free;
++	}
++	INIT_WORK(&kwtpm_register_work, kwtpm_register_fn);
++	kwtpm_pdev = platform_device_register_simple("kwtpm", -1, NULL, 0);
++	if (IS_ERR(kwtpm_pdev)) {
++		err = PTR_ERR(kwtpm_pdev);
++		kwtpm_pdev = NULL;
++		goto free;
++	}
++	err = request_irq(WASM_IRQ_TPM, kwtpm_irq, 0, "kwtpm", &kwtpm_pdev);
++	if (err) {
++		platform_device_unregister(kwtpm_pdev);
++		kwtpm_pdev = NULL;
++		goto free;
++	}
++	pr_info("kwtpm: host TPM\n");
++	/* Only now: a READY raised before the handler existed was dropped. */
++	spin_lock_irqsave(&kwtpm_lock, flags);
++	kwtpm_service();
++	spin_unlock_irqrestore(&kwtpm_lock, flags);
++	return 0;
++free:
++	kfree(kwtpm_cmd);
++	kfree(kwtpm_rsp);
++	return err;
++}
++/* After the TPM core's class (subsys_initcall). */
++device_initcall(kwtpm_init);
