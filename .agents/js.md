@@ -887,8 +887,8 @@ parts that are easy to get wrong.
   `unkernel.kernel.smp.kwpatch` last, a patch from its UP kernel to the
   SMP one (`kernel/tools/kwdiff.mjs --remap`: the base's function, global
   and type indices and data addresses renumbered to the target's by
-  `js/core/kremap.ts`, then a bsdiff-style byte diff; 1.37 MB raw, 0.76
-  MB gzip, 0.67 MB brotli, 2026-11-17). With more than one CPU asked
+  `js/core/kremap.ts`, then a bsdiff-style byte diff that takes a far match only when it is
+  clearly longer; 2.14 MB raw, 0.93 MB gzip, 2026-11-30). With more than one CPU asked
   (`cpus`, CLI `--cpus N`), `loadKernelModule({ smp: true })` (and the
   CLI) reads the bundle's bytes (no streaming compile), applies the patch
   (`js/core/kpatch.ts` `smpKernelFromBundle()`: base length and SHA-256,
