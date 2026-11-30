@@ -190,6 +190,47 @@ fn jitStats(m: *Machine) if (jc.enabled) *jc.State else void {
     if (jc.enabled) return &m.cpu.priv.jit;
 }
 
+test "x64 jit: shared MMU hits cannot bypass x86 canonical address checks" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const cases = [_][]const u8{
+        &.{ 0x48, 0x8b, 0x07 }, // scalar load
+        &.{ 0x48, 0x89, 0x07 }, // scalar store
+        &.{ 0x48, 0x03, 0x07 }, // memory ALU
+        &.{ 0xff, 0x27 }, // memory JMP
+        &.{ 0xff, 0x17 }, // memory CALL
+        &.{ 0x0f, 0x10, 0x07 }, // vector load
+        &.{ 0x0f, 0x11, 0x07 }, // vector store
+        &.{0x50}, // push
+        &.{0x58}, // pop
+        &.{0xc3}, // return
+    };
+    for (cases) |code| for ([_]bool{ false, true }) |stack| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            const high: u64 = 0x0000_8000_0000_0000;
+            _ = m.mapPage(high, PTE_R | PTE_W);
+            // Direct MMU access models an A64 task filling this CPU's TLB.
+            // This address is valid for that MMU but noncanonical for x86.
+            try m.cpu.store(u64, high, 0x18000);
+            _ = try m.cpu.load(u64, high);
+            m.code(0x18000, &.{0xcc});
+            m.code(0x10000, code);
+            m.regs.rip = 0x10000;
+            m.regs.rflags = 0xad7;
+            m.regs.gpr[state.RAX] = 0xabcdef;
+            m.regs.gpr[state.RDI] = high;
+            m.regs.gpr[state.RSP] = high + @as(u64, if (code[0] == 0x50) 8 else 0);
+            // The SS form must retain #SS priority and fault metadata.
+            if (stack and code.len == 3) m.code(0x10000, &.{ code[0], code[1], 0x04, 0x24 });
+        }
+        const a = ms[0].run(100);
+        const b = ms[1].runRef(100);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    };
+}
+
 test "x64 jit audit: scalar and widening memory operands stop at their architectural width" {
     const cases = [_]struct { bytes: []const u8, width: u64 }{
         .{ .bytes = &.{ 0xf3, 0x0f, 0x51, 0x07 }, .width = 4 },

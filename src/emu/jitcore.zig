@@ -1147,6 +1147,10 @@ pub fn Jit(comptime I: type) type {
                 e.k64(12);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_ne);
+                if (@hasDecl(I, "memoryNeedsCheck")) {
+                    I.memoryNeedsCheck(e);
+                    e.op(W.i32_or);
+                }
                 e.open(W.@"if", W.void_t);
                 e.handBack(k, pc);
                 e.close();
