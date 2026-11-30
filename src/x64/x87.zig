@@ -865,7 +865,8 @@ fn prem80(a: F80, b: F80, round_nearest: bool, sw: *u16) F80 {
         return a;
     }
     const steps: i32 = if (diff < 64) diff else 63;
-    var rem = ua.sig;
+    // The shifted remainder needs a carry bit before the next subtraction.
+    var rem: u128 = ua.sig;
     var q: u64 = 0;
     var k: i32 = 0;
     while (k <= steps) : (k += 1) {
@@ -878,9 +879,9 @@ fn prem80(a: F80, b: F80, round_nearest: bool, sw: *u16) F80 {
     }
     if (diff >= 64) {
         sw.* |= 0x0400;
-        return roundPack80(ua.s, ua.e - steps, rem, 0, 64, c.fpu.RNE, sw);
+        return roundPack80(ua.s, ua.e - steps, @intCast(rem), 0, 64, c.fpu.RNE, sw);
     }
-    var res = if (rem == 0) F80{ .sig = 0, .exp = mkExp(ua.s, 0) } else roundPack80(ua.s, ub.e, rem, 0, 64, c.fpu.RNE, sw);
+    var res = if (rem == 0) F80{ .sig = 0, .exp = mkExp(ua.s, 0) } else roundPack80(ua.s, ub.e, @intCast(rem), 0, 64, c.fpu.RNE, sw);
     if (round_nearest and !isZero(res)) {
         const half_b: F80 = .{ .sig = ub.sig, .exp = mkExp(false, @intCast(ub.e - 1)) };
         var dummy: u16 = 0;
@@ -891,7 +892,8 @@ fn prem80(a: F80, b: F80, round_nearest: bool, sw: *u16) F80 {
         }
     }
     if ((q & 1) != 0) sw.* |= 0x0200;
-    if ((q & 2) != 0) sw.* |= 0x0400;
+    // A completed remainder reports Q1 in C3; C2 denotes an incomplete reduction.
+    if ((q & 2) != 0) sw.* |= 0x4000;
     if ((q & 4) != 0) sw.* |= 0x0100;
     return res;
 }

@@ -9,6 +9,8 @@ const x87 = @import("x87.zig");
 const segments = @import("segment.zig");
 const core = @import("../cpu/core.zig");
 
+// Every x86 locked RMW participates, including aligned host atomics. Otherwise
+// an unaligned software RMW can overwrite an overlapping aligned host RMW.
 var pair_lock: u32 align(64) = 0;
 
 pub inline fn lockPair() void {
@@ -623,6 +625,8 @@ pub fn execXchgRm(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         c.setGpr(s.r, insn.rmField(), size, insn.has_rex, a);
         return .next;
     }
+    lockPair();
+    defer unlockPair();
     const va = try d.effectiveAddress(s, insn, next_rip);
     const reg_val = c.getGpr(s.r, insn.regField(), size, insn.has_rex);
     if (c.smp and (va & ((size >> 3) - 1)) == 0 and (va & 0xfff) + (size >> 3) <= 4096) {
@@ -643,6 +647,9 @@ pub fn execXchgRm(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
 }
 
 pub fn execCmpxchg(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
+    const locked = insn.p_lock and !insn.isReg();
+    if (locked) lockPair();
+    defer if (locked) unlockPair();
     const size: u8 = if (insn.op == 0xb0) 8 else insn.op_size;
     const new_val = c.getGpr(s.r, insn.regField(), size, insn.has_rex);
     const acc = c.getGpr(s.r, c.RAX, size, false);
@@ -673,6 +680,9 @@ pub fn execCmpxchg(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
 }
 
 pub fn execXadd(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
+    const locked = insn.p_lock and !insn.isReg();
+    if (locked) lockPair();
+    defer if (locked) unlockPair();
     const size: u8 = if (insn.op == 0xc0) 8 else insn.op_size;
     const reg_val = c.getGpr(s.r, insn.regField(), size, insn.has_rex);
     if (!insn.isReg() and insn.p_lock and c.smp) {
@@ -718,12 +728,12 @@ pub fn execGrp9(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
         return .next;
     }
     if (sub != 1) return c.ill(s, insn.rawWord());
+    lockPair();
+    defer unlockPair();
     const va = try d.effectiveAddress(s, insn, next_rip);
     if (insn.rexW()) {
         if (!c.has(s, .cx16)) return c.ill(s, insn.rawWord());
         if ((va & 15) != 0) return c.gpf(s);
-        lockPair();
-        defer unlockPair();
         const lo = try c.readMem(s, u64, va);
         const hi = try c.readMem(s, u64, va +% 8);
         if (lo == s.r.gpr[c.RAX] and hi == s.r.gpr[c.RDX]) {
@@ -752,8 +762,6 @@ pub fn execGrp9(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             s.r.rflags |= c.ZF;
         }
     } else {
-        lockPair();
-        defer unlockPair();
         const lo = try c.readMem(s, u32, va);
         const hi = try c.readMem(s, u32, va +% 4);
         const eax: u32 = @truncate(s.r.gpr[c.RAX]);

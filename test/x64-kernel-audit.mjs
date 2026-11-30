@@ -19,30 +19,47 @@ const output = resolve(process.argv[2] ?? join(build, "x64-audit/kernel"));
 // by default; set KWEMU_KERNEL_JOBS=1 to run one VM at a time serially.
 const jobs = Number(process.env.KWEMU_KERNEL_JOBS ?? availableParallelism());
 if (!Number.isInteger(jobs) || jobs < 1) throw new Error("KWEMU_KERNEL_JOBS must be a positive integer");
+const mixedSame = process.env.KWEMU_MIXED_SAME === "1";
+const mixedExecs = Number(process.env.KWEMU_MIXED_EXECS ?? 8);
+if (!Number.isInteger(mixedExecs) || mixedExecs < 1) throw new Error("KWEMU_MIXED_EXECS must be a positive integer");
 let cases = [];
-for (const program of ["kwtest-x86_64", "abitest-x86_64", "fault-audit", "rng-audit"]) {
+for (const program of ["kwtest", "abitest", "kwtest-x86_64", "abitest-x86_64", "fault-audit", "rng-audit", "atomic-audit", "mixed-a64", "mixed-x86_64"]) {
   for (const width of ["32", "64"]) for (const nojit of [false, true]) {
     cases.push({ name: `${program}-up${width}${nojit ? "-nojit" : ""}`, program, cpus: 1,
       kernel: join(build, "kernel", width === "32" ? "vmlinux32.wasm" : "vmlinux"),
-      args: nojit ? ["--no-jit"] : [] });
+      args: nojit ? ["--no-jit"] : [], guestArgs: program.startsWith("mixed-") ? ` -- ${mixedExecs}${mixedSame ? " same" : ""}` : "" });
   }
   for (const [cpus, nojit] of [[2, false], [2, true], [4, false]]) {
-    if (program !== "kwtest-x86_64" && cpus === 4) continue;
+    if (!program.startsWith("kwtest") && !program.startsWith("mixed-") && program !== "atomic-audit" && cpus === 4) continue;
     cases.push({ name: `${program}-smp${cpus}${nojit ? "-nojit" : ""}`, program, cpus,
       kernel: join(build, "kernel-smp/vmlinux32.wasm"),
-      args: ["--cpus", String(cpus), ...(nojit ? ["--no-jit"] : [])] });
+      args: ["--cpus", String(cpus), ...(nojit ? ["--no-jit"] : [])], guestArgs: program.startsWith("mixed-") ? ` -- ${mixedExecs}${mixedSame ? " same" : ""}` : "" });
   }
 }
-for (let i = 1; i <= 5; i++) cases.push({ name: `smp-repeat-${i}`, program: "kwtest-x86_64", cpus: 2,
-  kernel: join(build, "kernel-smp/vmlinux32.wasm"), args: ["--cpus", "2"], guestArgs: " -- smp" });
+const repeats = Number(process.env.KWEMU_KERNEL_REPEATS ?? 5);
+if (!Number.isInteger(repeats) || repeats < 0) throw new Error("KWEMU_KERNEL_REPEATS must be a nonnegative integer");
+for (const program of ["kwtest", "kwtest-x86_64"]) for (const cpus of [2, 4])
+  for (let i = 1; i <= repeats; i++) cases.push({ name: `${program}-smp${cpus}-repeat-${i}`, program, cpus,
+    kernel: join(build, "kernel-smp/vmlinux32.wasm"), args: ["--cpus", String(cpus)], guestArgs: " -- smp" });
 
 if (process.env.KWEMU_KERNEL_FILTER) cases = cases.filter((c) => c.name.includes(process.env.KWEMU_KERNEL_FILTER));
 if (!cases.length) throw new Error("KWEMU_KERNEL_FILTER selected no cases");
 await mkdir(output, { recursive: true });
 const references = {};
 const extraFiles = [];
-for (const program of ["fault-audit", "rng-audit"]) {
-  const elf = join(guests, "guest", "x64", `${program}.elf`);
+for (const [isa, target, cpu] of [["a64", "aarch64-linux-musl", "generic"], ["x86_64", "x86_64-linux-musl", "x86_64_v3"]]) {
+  const elf = join(output, `mixed-${isa}`);
+  const compile = spawnSync(process.env.ZIG ?? join(root, "vendor/toolchain/zig/zig"),
+    ["cc", "-target", target, `-mcpu=${cpu}`, "-static", "-O2", join(root, "test/x86-mixed.c"), "-o", elf], { encoding: "utf8" });
+  if (compile.status !== 0) throw new Error(`mixed-${isa} build failed: ${compile.stderr}`);
+  extraFiles.push(newcFile(`usr/bin/mixed-${isa}`, await readFile(elf), 0o100755, extraFiles.length + 1));
+}
+const atomicElf = join(output, "atomic-audit");
+const atomicBuild = spawnSync(process.env.ZIG ?? join(root, "vendor/toolchain/zig/zig"),
+  ["cc", "-target", "x86_64-linux-musl", "-static", "-O2", "-pthread", join(root, "test/x86-atomic.c"), "-o", atomicElf], { encoding: "utf8" });
+if (atomicBuild.status !== 0) throw new Error(`atomic-audit build failed: ${atomicBuild.stderr}`);
+for (const program of ["fault-audit", "rng-audit", "atomic-audit"]) {
+  const elf = program === "atomic-audit" ? atomicElf : join(guests, "guest", "x64", `${program}.elf`);
   const native = spawnSync(elf, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60000 });
   if (native.status !== 0) throw new Error(`${program} physical CPU reference failed: ${native.stdout}\n${native.stderr}`);
   references[program] = native.stdout;
@@ -63,27 +80,36 @@ await writeFile(faultInitrd, Buffer.concat([
   newcFile("TRAILER!!!", Buffer.alloc(0), 0, extraFiles.length + 1),
 ]));
 async function check(c) {
-  const args = [join(root, "js/cli.ts"), "--kernel", c.kernel, "--initrd", references[c.program] ? faultInitrd : join(build, "initramfs/base-test.cpio"),
+  const args = [join(root, "js/cli.ts"), "--kernel", c.kernel, "--initrd", faultInitrd,
     "--distro", "none", "--timeout", "180", "--append", `console=hvc0 rdinit=/usr/bin/${c.program}${c.guestArgs ?? ""}`, ...c.args];
   const run = await new Promise((resolveRun) => {
     const child = spawn(process.execPath, args, { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
-    let text = "";
-    child.stdout.on("data", (chunk) => { text += chunk; });
-    child.stderr.on("data", (chunk) => { text += chunk; });
+    let text = "", stdout = "", stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; text += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; text += chunk; });
     child.on("error", (error) => { text += `${error}\n`; });
     const timer = setTimeout(() => child.kill("SIGKILL"), 240000);
-    child.on("close", (code, signal) => { clearTimeout(timer); resolveRun({ code, signal, text }); });
+    child.on("close", (code, signal) => { clearTimeout(timer); resolveRun({ code, signal, text, stdout, stderr }); });
   });
   await writeFile(join(output, `${c.name}.log`), run.text);
-  const zero = c.program === "kwtest-x86_64" ? /kwtest: 0 failure\(s\)/.test(run.text)
-    : c.program.startsWith("fault-audit") ? /fault-audit: 0 failure\(s\)/.test(run.text)
-    : c.program.startsWith("rng-audit") ? /rng-audit: rdrand .* ok=1/.test(run.text) && /rng-audit: rdseed .* ok=1/.test(run.text)
-    : /abitest x86_64: 0x0+ failure\(s\)/.test(run.text);
-  const initExit = c.program !== "kwtest-x86_64" && run.code === 253 && /Attempted to kill init! exitcode=0x0+(?:[^0-9a-fA-F]|$)/.test(run.text);
-  const referenceMatched = !references[c.program] || run.text.replace(/\r/g, "").split("\n")
-    .filter((line) => line.startsWith(c.program.startsWith("fault-audit") ? "fault-audit:" : "rng-audit:")).join("\n") + "\n" === references[c.program];
-  const passed = zero && referenceMatched && !/\bFAIL\b/.test(run.text) && (run.code === 0 || initExit);
-  const result = { name: c.name, exit: run.code, signal: run.signal, passed, referenceMatched, expectedInitExitPanic: initExit, hostParallelism: jobs };
+  await writeFile(join(output, `${c.name}.stdout.log`), run.stdout);
+  await writeFile(join(output, `${c.name}.stderr.log`), run.stderr);
+  const zero = c.program.startsWith("kwtest") ? /kwtest: 0 failure\(s\)/.test(run.stdout)
+    : c.program === "abitest" ? /abitest: 0 failure\(s\)/.test(run.stdout)
+    : c.program.startsWith("mixed-") ? /mixed: 0 failure\(s\)/.test(run.stdout)
+      && (run.stdout.match(/mixed: .* reuse\/COW\/code ok remaining=/g) ?? []).length === mixedExecs + 1
+      && (mixedSame || /mixed: a64 reuse/.test(run.stdout) && /mixed: x86_64 reuse/.test(run.stdout))
+    : c.program === "atomic-audit" ? /atomic-audit: 0 failure\(s\)/.test(run.stdout)
+    : c.program.startsWith("fault-audit") ? /fault-audit: 0 failure\(s\)/.test(run.stdout)
+    : c.program.startsWith("rng-audit") ? /rng-audit: rdrand .* ok=1/.test(run.stdout) && /rng-audit: rdseed .* ok=1/.test(run.stdout)
+    : /abitest x86_64: 0x0+ failure\(s\)/.test(run.stdout);
+  const initExit = !c.program.startsWith("kwtest") && run.code === 253 && /Attempted to kill init! exitcode=0x0+(?:[^0-9a-fA-F]|$)/.test(run.stdout);
+  // Host stderr can arrive between chunks of a guest console line.
+  const referenceMatched = !references[c.program] || run.stdout.replace(/\r/g, "").split("\n")
+    .filter((line) => line.startsWith(`${c.program}:`)).join("\n") + "\n" === references[c.program];
+  const passed = zero && referenceMatched && !/\bFAIL(?:ED)?\b|BUG:|Bad page map|WARNING:|wasm trap/i.test(run.stdout)
+    && (!/Kernel panic/.test(run.stdout) || initExit) && (run.code === 0 || initExit);
+  const result = { name: c.name, exit: run.code, signal: run.signal, passed, referenceMatched, expectedInitExitPanic: initExit, hostParallelism: jobs, assertionsPassed: zero };
   console.log(`${passed ? "ok  " : "FAIL"} ${c.name} exit=${run.code}${initExit ? " (PID 1 exited successfully)" : ""}`);
   return result;
 }

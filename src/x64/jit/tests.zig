@@ -1481,3 +1481,86 @@ test "x64 jit audit: SS shadow persists across calls and inhibits only the follo
         try t.expectEqual(@as(u32, kw.KW_EV_INTERRUPT), m.run(1));
     }
 }
+
+test "x64 jit audit: native VEX reserved fields fault before state or memory changes" {
+    const fixtures = @import("vex_encoding_cases.zig");
+    const segment = @import("../segment.zig");
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        const initial = m.regs;
+        const data = m.mapPage(0x20000, PTE_R | PTE_W);
+        for (fixtures.cases) |tc| for (0..16) |vi| {
+            for (0..2) |l| for (0..2) |w| for (0..2) |memory| for (0..2) |b| {
+                const vvvv: u8 = @intCast(vi);
+                m.regs = initial;
+                if (compat) {
+                    _ = segment.load(&m.regs, 0, 0x2b);
+                    _ = segment.load(&m.regs, 3, 0x2b);
+                }
+                @memset(&m.regs.gpr, 0x20000);
+                @memset(data, 0);
+                var bytes = tc.bytes;
+                bytes[1] ^= @as(u8, @intCast(b)) << 5;
+                bytes[2] |= (@as(u8, @intCast(w)) << 7) | ((15 - vvvv) << 3) | (@as(u8, @intCast(l)) << 2);
+                if (memory != 0) bytes[4] &= 0x3f;
+                m.code(0x10000, bytes[0..tc.len]);
+                m.regs.rip = 0x10000;
+                const index: u8 = @intCast(vi * 16 + l * 8 + w * 4 + memory * 2 + b);
+                const invalid = (((if (compat) tc.ud32 else tc.ud64) >> index) & 1) != 0;
+                const before = m.regs;
+                const count = m.cpu.icount;
+                const event = if (reference) m.runRef(1) else m.run(1);
+                if (event != @as(u32, if (invalid) kw.KW_EV_ILLEGAL else kw.KW_EV_BUDGET)) {
+                    std.debug.print("VEX {s} compat={} vvvv={} L={} W={} mem={} event={} expectedUD={}\n", .{ tc.name, compat, vvvv, l, w, memory, event, invalid });
+                    return error.TestUnexpectedResult;
+                }
+                if (invalid) {
+                    try t.expectEqualDeep(before, m.regs);
+                    try t.expectEqual(count, m.cpu.icount);
+                    try t.expect(std.mem.allEqual(u8, data[0..64], 0));
+                } else try t.expectEqual(count + 1, m.cpu.icount);
+            };
+        };
+    };
+}
+
+test "x64 jit audit: VEX W1 GPR operands retain compatibility-mode dword memory widths" {
+    const cases = [_][]const u8{ &.{ 0xc4, 0xe1, 0xf9, 0x6e, 0x07 }, &.{ 0xc4, 0xe2, 0xf8, 0xf7, 0x07 } };
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| for (cases) |code| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        const data = m.mapPage(0x20000, PTE_R | PTE_W);
+        std.mem.writeInt(u32, data[4092..4096], 0x11223344, .little);
+        m.code(0x10000, code);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x20ffc;
+        m.regs.gpr[state.RAX] = 0x2000;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, if (compat) kw.KW_EV_BUDGET else kw.KW_EV_FAULT), if (reference) m.runRef(1) else m.run(1));
+        if (!compat) try t.expectEqualDeep(before, m.regs);
+    };
+}
+
+test "x64 jit audit: disabled BMI features raise UD before touching an unmapped operand" {
+    const cases = [_]struct { code: []const u8, feature: state.Feature }{
+        .{ .code = &.{ 0xc4, 0xe2, 0x78, 0xf2, 0x07 }, .feature = .bmi1 },
+        .{ .code = &.{ 0xc4, 0xe2, 0x78, 0xf3, 0x17 }, .feature = .bmi1 },
+        .{ .code = &.{ 0xc4, 0xe2, 0x78, 0xf7, 0x07 }, .feature = .bmi1 },
+        .{ .code = &.{ 0xc4, 0xe2, 0x78, 0xf5, 0x07 }, .feature = .bmi2 },
+        .{ .code = &.{ 0xc4, 0xe2, 0x7b, 0xf6, 0x07 }, .feature = .bmi2 },
+        .{ .code = &.{ 0xc4, 0xe3, 0x7b, 0xf0, 0x07, 0 }, .feature = .bmi2 },
+    };
+    for (cases) |tc| for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        m.cpu.priv.x64.isa &= ~(@as(u64, 1) << @intFromEnum(tc.feature));
+        m.code(0x10000, tc.code);
+        m.regs.rip = 0x10000;
+        m.regs.gpr[state.RDI] = 0x20000;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqualDeep(before, m.regs);
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+    };
+}

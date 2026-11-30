@@ -51,6 +51,30 @@ static unsigned transcend_audit(unsigned trace) {
     return total;
 }
 
+static unsigned remainder_audit(void) {
+    for(int value=-11;value<=11;value++)for(unsigned nearest=0;nearest<2;nearest++) {
+        double numerator=value,denominator=2,result;uint16_t status;
+        if(nearest)__asm__ volatile("fninit; fldl %3; fldl %2; fprem1; fnstsw %0; fstpl %1; fninit"
+            : "=m"(status),"=m"(result) : "m"(numerator),"m"(denominator) : "st","st(1)","memory");
+        else __asm__ volatile("fninit; fldl %3; fldl %2; fprem; fnstsw %0; fstpl %1; fninit"
+            : "=m"(status),"=m"(result) : "m"(numerator),"m"(denominator) : "st","st(1)","memory");
+        printf("x87-remainder: value=%d nearest=%u result=%g conditions=%04x\n",value,nearest,result,status & 0x4700);
+    }
+    for(unsigned nearest=0;nearest<2;nearest++) {
+        double numerator=0x1p200,denominator=3,result;uint16_t status=0;
+        __asm__ volatile("fninit; fldl %1; fldl %0" : : "m"(numerator),"m"(denominator) : "st","st(1)","memory");
+        unsigned iteration=0;
+        do {
+            if(nearest)__asm__ volatile("fprem1; fnstsw %0" : "=m"(status) : : "st","cc","memory");
+            else __asm__ volatile("fprem; fnstsw %0" : "=m"(status) : : "st","cc","memory");
+        }while((status & 0x400) && ++iteration<16);
+        __asm__ volatile("fstpl %0; fninit" : "=m"(result) : : "st","memory");
+        printf("x87-remainder: large nearest=%u result=%g conditions=%04x completed=%u\n",nearest,result,status & 0x4700,!(status & 0x400));
+        if(status & 0x400)return 1;
+    }
+    return 0;
+}
+
 int main(int argc,char **argv) {
     (void)argv;
     const struct {const char *name;void(*fn)(void);} cases[]={
@@ -73,5 +97,5 @@ int main(int argc,char **argv) {
         unsigned good=output.exp==input.exp && output.sig>=UINT64_C(0xb8aa3b295c17f0bb) && output.sig<=UINT64_C(0xb8aa3b295c17f0bc);
         printf("x87-tiny-log1p: power=-%u sign=%u within-one-ulp=%u flags=%02x\n",tiny_exponents[i],negative,good,status & 0x3f);
     }
-    return transcend_audit(argc>1)!=0;
+    return (transcend_audit(argc>1)|remainder_audit())!=0;
 }

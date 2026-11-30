@@ -733,7 +733,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
         }
     } else if (insn.is_vex) {
         if (insn.map == .of38 and insn.isReg()) {
-            const sz: u8 = if (insn.vex_w == 1) 64 else 32;
+            const sz: u8 = if (insn.rexW()) 64 else 32;
             switch (insn.op) {
                 0xf2 => if (insn.vex_pp == 0 and hasFeat(isa, .bmi1)) {
                     return .{ .op = .{ .h = .bit_r, .d = insn.regField(), .e = (@as(u8, insn.vex_vvvv) << 4) | insn.rmField(), .sz = sz, .len = insn.len, .aux = @intFromEnum(BitKind.andn), .off = off }, .ends = false };
@@ -761,7 +761,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                 else => {},
             }
         } else if (insn.map == .of3a and insn.op == 0xf0 and insn.vex_pp == 3 and insn.isReg() and hasFeat(isa, .bmi2)) {
-            const sz: u8 = if (insn.vex_w == 1) 64 else 32;
+            const sz: u8 = if (insn.rexW()) 64 else 32;
             return .{ .op = .{ .h = .bit_r, .d = insn.regField(), .e = insn.rmField(), .sz = sz, .len = insn.len, .aux = @intFromEnum(BitKind.rorx), .off = off, .imm = insn.imm & (sz - 1) }, .ends = false };
         }
         if (hasFeat(isa, .avx)) {

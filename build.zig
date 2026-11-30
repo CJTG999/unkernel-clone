@@ -106,6 +106,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const run_inventory = b.addRunArtifact(inventory);
+        b.step("install-isa-audit", "Install the offline x86 encoding audit runner").dependOn(&b.addInstallArtifact(inventory, .{}).step);
         if (b.args) |args| run_inventory.addArgs(args);
         b.step("isa-audit", "Audit independent x64/i386 encoding representatives from an Intel XED TSV").dependOn(&run_inventory.step);
     }

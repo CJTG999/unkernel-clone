@@ -3,282 +3,219 @@
 
 # Native x86 ISA conformance audit
 
-**Status: audit and repairs in progress.** The completion criterion is a
-systematic source/specification review and useful independent validation with
-no remaining concrete, demonstrated defects. It is not a proof of theoretical
-absolute correctness. Encoding recognition and semantic correctness are
-reported separately.
+The target is x86-64-v3, i386 user mode, and all 25 selectable features plus
+fixed CPUID features advertised by this frontend. Feature bits, optimization
+paths and precision are retained. Intel XED supplies an offline encoding
+inventory only; execution uses this repository's CPU implementation.
 
-## Specification and target
+This is a systematic source/specification review with independent native CPU
+and numerical checks, not a proof of every input or architectural state.
+Encoding coverage and semantic validation are reported separately.
 
-The target remains the complete x86-64-v3 feature level, i386 user mode, and
-every additional feature in `src/x64/state.zig` and `include/kw_emu.h`
-(`KW_X64_ISA_*`).
-No feature bits are removed. The JIT, SIMD optimization, and existing
-softfloat precision remain enabled. There is no external emulator backend.
-
-Primary references:
+## References and environment
 
 - [Intel SDM](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html),
-  including [Volume 2, revision 079US](https://cdrdv2-public.intel.com/774492/325383-sdm-vol-2abcd.pdf)
-  for instruction encodings, operations, flags and exception conditions.
-- [x86-64 psABI microarchitecture levels](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/master/x86-64-ABI/low-level-sys-info.tex)
-  for the cumulative v3 feature requirements.
-- [RFC 8032 section 7.1](https://www.rfc-editor.org/rfc/rfc8032.html#section-7.1)
-  for the Ed25519 known-answer vectors.
+  [Volume 2](https://cdrdv2-public.intel.com/774492/325383-sdm-vol-2abcd.pdf),
+  and [transcendental accuracy and argument reduction](https://www.intel.com/content/www/us/en/developer/articles/technical/the-difference-between-x87-instructions-and-mathematical-functions.html).
+- [x86-64 psABI feature levels](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/master/x86-64-ABI/low-level-sys-info.tex).
+- [RFC 8032 known-answer tests](https://www.rfc-editor.org/rfc/rfc8032.html#section-7.1).
+- Intel XED revision `0bcb6237345c5066726dcc08b3d87928df3b5b26`.
 
-## Implemented behavior covered by the repairs
+2026-11-30: builds and execution run exclusively through `ssh desktop` on an
+Intel Core Ultra 7 270K Plus, 24 CPUs, Zig 0.16.0, Node 24.21.0, LLVM 23.1.5,
+patched LLD 22.1.8 and Binaryen 133. Files move with `scp`; the local computer
+is used for editing and inspection. The final review uses the isolated
+`/home/jeremy/unkernel-isa-review-20261130` checkout. Earlier evidence is retained
+in `/home/jeremy/unkernel-isa-audit-20261129/audit-logs`.
 
-- VTESTPS/VTESTPD test element sign bits, define all six arithmetic flags,
-  preserve the complete source vectors, and reject reserved encodings.
-  The exact reported bytes `c4 e2 79 0e c9` have a regression test.
-- MMX packing and high unpacking use 64-bit lanes. MMX SSSE3 operations share
-  their arithmetic with the SSE/AVX implementations without reading XMM state.
-  PINSRW, PEXTRW and MOVNTQ are implemented in the MMX dispatch. Successful
-  read-only MMX operations also enter MMX state. Immediate shifts consume
-  the full immediate byte before applying architectural saturation rules.
-- INSERTPS uses the selected register source element. VMOVSS/VMOVSD's
-  register form with opcode 11 merges from the encoded first source.
-- PCMPxSTRx's equal-ordered aggregation allows a matching prefix at the
-  vector boundary and follows the invalid-element override rules. VEX mask
-  forms clear YMM0's upper half; index forms preserve vector state.
-- PHMINPOSUW, DPPS/DPPD, MPSADBW, CVTDQ2PD, CVTPD2DQ/CVTTPD2DQ and
-  MOVNTDQ have execution paths. Non-temporal vector stores check alignment.
-- AVX comparisons implement the 32 predicates' ordered/unordered and
-  signaling/quiet distinctions. COMI/UCOMI use their respective NaN rules.
-  The covered arithmetic and comparisons handle DAZ, denormal flags, and
-  MIN/MAX's post-DAZ operands. Unmasked SIMD exceptions preserve destination
-  registers and flags while updating MXCSR.
-- FMA subtraction/negative-product forms preserve source NaN signs and
-  payloads. ROUND preserves and quiets NaNs, honors DAZ, and handles its
-  immediate precision-exception control. VCVTPS2PH records denormal inputs
-  when DAZ is clear.
-- RCP/RSQRT implement their prescribed signed-zero, denormal, infinity and
-  NaN behavior without changing MXCSR. Tiny reciprocal results flush
-  independently of MXCSR.FTZ; normal results retain the existing precision.
-- Scalar FP, scalar FMA, rounding and widening conversion loads use their
-  architectural memory widths instead of unconditionally loading a vector.
-  The 128-bit MOVDDUP form reads only its 64-bit memory operand. SSE3
-  duplicate instructions and VEX MXCSR instructions check their feature
-  prerequisites; VEX MXCSR forms reject reserved encodings.
-- AVX2 gathers normalize masks, preserve completed elements across faults,
-  and apply address-size truncation before the segment base.
-- Illegal LOCK and selected reserved VEX forms are rejected before either
-  generic execution or decoded/JIT specialization can cause side effects.
-- Near branches use rel32 and 64-bit call operands in long mode despite 66;
-  taken 16-bit near branches in compatibility mode truncate EIP correctly.
-- FXSAVE/FXRSTOR and XSAVE-family alignment faults propagate as traps.
-  Restore validates MXCSR/header fields before committing registers. XSAVE
-  preserves unrequested components and header fields; XRSTOR treats x87,
-  XMM, MXCSR and YMM-high state independently, including the distinction
-  between standard and compacted formats. XGETBV(1) has an execution path,
-  and XSAVE feature gating precedes operand faults. FSGSBASE is restricted
-  to long mode.
+## Review and repairs
 
-## Reproducible coverage
+The review covers the decoder, shared legality checks, reference executor,
+decoded operations, specialized execution, Wasm JIT families, register state,
+feature reporting, and the x64/ia32 kernel register, TLS, signal and syscall
+contract. Shared CPU/MMU integration and AArch64 regressions are checked too.
+The following groups contain implemented repairs and targeted tests:
 
-`zig build test-x64` builds the same guest sources for x86-64
-and i386. Each ELF runs directly on physical x86 hardware to establish its
-reference output, then runs through seven paths:
+- **SIMD and integer data movement:** VTESTPS/PD sign-bit tests and flags;
+  MMX packing, unpacking, shifts, SSSE3, insertion/extraction, non-temporal
+  stores and MMX state; INSERTPS selectors; VMOVSS/SD merge sources;
+  PHMINPOSUW, DPPS/DPPD, MPSADBW and E6 conversions; MOVNTDQ alignment;
+  PCMPxSTRx ordered-boundary matching, signed lengths and VEX mask state.
+- **Floating point:** all AVX compare predicates and signaling distinctions;
+  COMI/UCOMI; DAZ/DE, MIN/MAX, FMA NaN signs/payloads, ROUND and F16C flags;
+  reciprocal special values and flushing; precise unmasked SIMD exceptions;
+  scalar and widening memory operand widths; gathers' mask normalization,
+  address truncation and partial progress.
+- **Encoding and widths:** LOCK legality before specialization; reserved VEX
+  vvvv/L/W and register/memory forms; preservation of all encoded vvvv bits
+  for i386 reserved-field checks; correct compatibility-mode VEX.W GPR widths
+  in decoding, BMI specialization, scalar conversions and vector/GPR moves;
+  rel32/64-bit near branches in long mode; compatibility-mode rel16 truncation;
+  REX.W/66 stack priority; zero-count shift zero-extension and write checks;
+  overlength #GP and modern Intel UD0's two-byte page-boundary behavior.
+- **Architectural state:** component-isolated XSAVE/XRSTOR and FXSAVE,
+  alignment and validation; XGETBV/CPUID state reporting; fresh RDRAND/RDSEED
+  host/kernel entropy with explicit failure completion; descriptor queries,
+  segment caches, bases, limits and permissions; Linux TLS slots; REP bases,
+  segment boundaries and saved partial progress; canonical data/branch
+  addresses and #SS distinctions; FSGSBASE canonical checks.
+- **Control and observable exceptions:** precise CALL/JMP/RET state; far
+  calls/returns and IRET; CPL and reserved control/debug-register checks;
+  zero-count privileged REP I/O; BOUND/INTO; INT1/INT3 PC, retirement and signal
+  differences; Intel SYSCALL mode restrictions and RCX/R11 effects; SYSENTER
+  return state; Linux signal codes, vectors and page-fault access bits;
+  PROT_NONE handling; #AC priorities and vector/masked/F16C exemptions;
+  faulting scalar RMW flags; POPF NT/RF behavior; TF transitions and
+  MOV/POP SS/LSS interrupt/debug shadow across interpreter, JIT and kernel.
+- **Kernel shadow stack:** x86 tasks use a 32 KiB Wasm shadow stack, rather
+  than the 16 KiB arm64 allocation. Deep reference-SIMD frames otherwise
+  overrun the task allocation and corrupt SLUB metadata before a later fault.
+  The stack audit instruments every lowered `__stack_pointer` update and
+  checks it against the live task allocation.
+- **x87:** pending/nonwaiting exceptions, stack faults, environment metadata,
+  control word normalization, NaN/unsupported arithmetic inputs, rounding and
+  wrapped unmasked overflow/underflow, scalar/BCD stores and conversions,
+  constants and FSCALE. Transcendentals use binary128 guard bits with final
+  guest-controlled binary80 rounding and exact fixed-point reduction using
+  Intel's internal Pi approximation. FPREM/FPREM1 use a carry-preserving
+  remainder and report Q1 in C3 rather than the incomplete-reduction C2 bit.
 
-1. Native decoded interpreter.
-2. Wasm64 interpreter.
-3. Eager Wasm64 JIT with SIMD.
-4. Threshold-driven Wasm64 JIT.
-5. Lowered Wasm32 JIT.
-6. Wasm64 JIT on a host refusing Wasm SIMD.
-7. Decoded/reference single-instruction lockstep.
+The x64 contract is ABI 6, including segment caches, interrupt shadow and the
+entropy completion event. AArch64's ABI remains unchanged. Compiler arithmetic
+helpers are bundled into x64 objects; import checks require no unresolved
+function imports. These helpers are not an external execution backend.
 
-Every output and exit status must match the physical CPU. JIT instruction
-retirement must also match the Wasm interpreter. Lockstep agreement alone
-is not accepted as evidence of architectural correctness.
+The original trap word `c90e79e2c4` corresponds to instruction bytes
+`c4 e2 79 0e c9`, VTESTPS. Those exact bytes have a direct regression test.
+Earlier packing/broadcast/shift repairs associated with the OpenSSH failure
+were rechecked independently; a successful login is not used as ISA evidence.
 
-| Corpus | Named forms per guest mode | Operand/state cases per guest mode |
-| --- | ---: | ---: |
-| `test/guest/x64/isa-audit.c` | 2,995 | 71,880 |
-| `test/guest/x64/fp-audit.c` | 629 | 120,768 |
-| Combined x86-64 and i386 | 7,248 mode/form pairs | 385,296 |
+## Independent coverage
 
-The integer corpus combines edge values with deterministic random inputs,
-register/memory sources, MMX, SSE, VEX.128/VEX.256, and selected immediate
-boundaries. The FP corpus covers all 32 AVX comparison predicates, four
-rounding modes, independent DAZ/FTZ settings, NaNs, infinities, signed zeros,
-denormals, arithmetic, conversion, COMI/UCOMI, dot products, all FMA3
-operation/permutation families, ROUND controls and F16C. String comparisons
-exercise all 128 meaningful immediate controls in all four PCMPxSTRx
-operations, SSE/VEX and register/memory forms, explicit signed-length edge
-values, embedded terminators and vector-boundary partial matches.
+`test/x64-test.mjs` compares both output and exit status against each guest ELF
+executed directly on the physical CPU. It runs seven paths: native decoded,
+Wasm64 interpreted, eager Wasm64 JIT, threshold JIT, lowered Wasm32 JIT,
+Wasm64 JIT with host SIMD refused, and decoded/reference lockstep. JIT retirement
+also matches the interpreter. Agreement between two emulator paths alone does
+not establish correctness.
 
-Finite results and MXCSR are compared exactly. For DPPS/DPPD only, NaN
-payload selection is normalized because the SDM explicitly leaves horizontal
-NaN prioritization implementation-dependent. RCP/RSQRT results must pass
-explicit special-value assertions and the architectural relative-error
-bound; their finite approximations need not equal a particular CPU's bits.
+| Corpus | Coverage |
+| --- | --- |
+| `isa-audit.c` | 2,995 named forms and 71,880 operand cases per guest mode |
+| `fp-audit.c` | 629 forms and 120,768 operand/state cases per mode |
+| `integer-audit.c` | 2,359,296 exhaustive byte ALU cases per mode; 442,368 wider ALU and 225,792 shift cases in x64; 294,912 and 150,528 in i386 |
+| `x87-audit.c` | Aliases, tiny log1p inputs, 1,330 independent binary80 bounds across 12 precision/rounding settings (15,960 cases per mode), signed remainder/quotient flags and multi-step large-exponent reductions |
+| `x87-fp-audit.c` | All 65,536 control words plus precision, rounding, masks, stack, NaN, denormal, environment, conversion, BCD and range boundaries |
+| `ed25519test.zig` | Three RFC 8032 vectors, strict/cofactored verification, corrupted rejection, 32 generated key/message cases and a native SHA-512 digest |
+| Fault/control/descriptor/RNG tests | Native signal frames and vectors, permissions and page boundaries, precise state, privilege, mode transitions, descriptors/TLS and entropy properties |
 
-`ed25519test.zig` uses the compiler's existing Ed25519 implementation as a
-guest workload. It checks the public keys and signatures from three RFC
-8032 vectors, strict and cofactored verification, rejection of corrupted
-signatures, and 32 deterministic generated key/message cases. A SHA-512
-digest of generated public keys/signatures is compared with the physical
-CPU. This covers both guest modes and all seven runners; it is not an
-OpenSSH integration test.
+The FP matrix covers all 32 AVX predicates, four rounding modes, independent
+DAZ/FTZ, NaNs, infinities, zeros, denormals, FMA families, ROUND and F16C.
+PCMPxSTRx covers all 128 meaningful controls, four operations, SSE/VEX and
+register/memory forms. Exact finite results and MXCSR are compared; DPPS/DPPD
+NaN prioritization is normalized where the SDM leaves it implementation
+dependent. Reciprocal approximations and x87 transcendentals use their
+architectural error bounds instead of requiring one CPU's approximation bits.
+The x87 decimal generator uses 160 digits; directed-rounding bounds follow
+the SDM's 1.5-ulp bound, with a <1-ulp bound for nearest rounding.
 
-The pre-existing packing/broadcast/shift repair was rechecked. The expanded
-corpus exposed additional MMX lane and immediate-count errors in the shared
-dispatch, which are included in this repair. This independently tests the
-same kinds of arithmetic/data movement used by cryptographic code, without
-assuming that the earlier successful login established ISA correctness.
+Two complementary encoding inventories are retained:
 
-The architectural unit tests additionally check protected page boundaries,
-precise gather restart state, unmasked FP traps, illegal encodings,
-component-isolated XSAVE/XRSTOR, mode-dependent branch widths, MMX tags,
-feature gating and the reported VTESTPS encoding.
+- `x64-isa-inventory.py` probes 62,914,560 patterns with feature-controlled XED
+  decoding and retains 194,147 representatives. Of 3,308 target decoder
+  templates, 3,222 have representatives and 86 remain explicitly listed.
+  Alternate UD0-long templates are unprobed; modern Intel short decoding is
+  tested separately. Zero decoder errors, length mismatches or unclassified
+  illegal candidates are required. This is not an ISA completeness percentage.
+- `x64-vex-encoding-audit.py` executes 99 forms with every vvvv value, both
+  L/W/B values, register/memory operands and both guest modes directly on the
+  physical CPU: 50,688 combinations, including 42,792 #UD cases. Checked-in
+  native masks drive reference/decoded/JIT unit tests, including no state,
+  memory or retirement changes on #UD. The preceding implementation disagreed
+  on 38,440 sampled combinations; the repaired implementation disagrees on
+  none. Combination counts are not independent bug counts or semantic passes.
 
-## Validation environment and commands
+## Reproduction and results
 
-2026-11-29: `ssh desktop`, Intel Core Ultra 7 270K Plus, 24 CPUs, Zig 0.16.0,
-Node 24.21.0, Binaryen 133. Compilation/builds use that machine; source and
-results are transferred with `scp`. The source checkout is isolated from
-the existing desktop checkout. The results below were taken on the
-separate x86-only build of that time (`-Dkwemu-arch=x64`, `KW_ARCH=x64`,
-with i386 tasks); the same checks on the kernel that runs both ISAs
-(i386 not yet in it) are now:
+Run compilation and execution on desktop:
 
 ```sh
-zig build test-x64 -j24
-zig build test-x64 -j24 -Dkwemu-atomics=true
+zig build test -j24 -Dkwemu-arch=x64
+zig build test -j24 -Dkwemu-arch=x64 -Dkwemu-atomics=true
 zig build test -j24
 zig build test -j24 -Dkwemu-atomics=true
-JOBS=24 kernel/build.sh kernel
-JOBS=24 kernel/build.sh smp
-JOBS=24 kernel/build.sh base
-zig build install-x64
+python test/x64-vex-encoding-audit.py --zig vendor/toolchain/zig/zig \
+  --out audit-logs/vex-oracle --runner zig-out/bin/kwemu-x64-isa-audit
+KW_ARCH=x64 JOBS=24 kernel/build.sh kernel
+KW_ARCH=x64 JOBS=24 kernel/build.sh smp
 node test/x64-kernel-audit.mjs
+python test/x64-stack-audit.py --cpus 1
+python test/x64-stack-audit.py --cpus 2 --no-jit
 ```
 
-The kernel checks use the actual built UP and SMP kernels and `base-test.cpio`:
+The full x64 matrix contains 28 guest/mode entries across seven runners,
+196 physical comparisons per build, both object-import checks and 45 Wasm JIT
+unit tests with and without host SIMD. Native tests also run through Zig's
+unit harness. Final logs and source/artifact hashes are collected under the
+local ignored `vendor/build/x64-audit/` directory.
 
-| Check | Configurations |
-| --- | --- |
-| kwtest | UP memory32/memory64, each with/without JIT; SMP 2/4 CPUs with JIT; SMP 2 CPUs without JIT |
-| abitest | UP memory32/memory64, each with/without JIT; SMP 2 CPUs with/without JIT |
-| SMP race checks | Five additional 2-CPU runs of `kwtest -- smp` |
+The final implementation matrices pass:
 
-The kernel audit driver runs these 42 checks, writes each console log and
-`summary.json` under `vendor/build/x64-audit/kernel/`, and rejects a nonzero
-failure count, an unexpected exit or an arbitrary panic.
-`test/x64-test.mjs` (`KWEMU_X64_TEST_JOBS`) and `test/x64-kernel-audit.mjs`
-(`KWEMU_KERNEL_JOBS`) both default to full host CPU parallelism, with
-`test/x64-kernel-audit.mjs` scheduling VMs by guest vCPU budget (`KWEMU_KERNEL_JOBS=1`
-for serial execution). Placement timing assertions have failed both with
-concurrent host VMs and in serial runs; all failures are retained in the audit
-record.
+| Validation | Result | Final log |
+| --- | --- | --- |
+| x64/i386 normal | 196/196 native comparisons; 45/45 units in each JIT configuration; import checks pass | `completed-dual-x64.log` |
+| x64/i386 atomics | 196/196 native comparisons; 45/45 units in each JIT configuration; import checks pass | `completed-dual-x64-atomics.log` |
+| VEX physical oracle | 50,688 combinations; zero classification differences | `completed-vex/summary.json` |
+| XED target representatives | 194,147; zero decode, length or unclassified-UD errors | `completed-xed-dispatch.tsv` |
+| A64 normal and atomics | 77 runner checks each; 138 passed, one expected skip, zero failures with/without host SIMD; import checks pass | `completed-dual-a64.log`, `completed-dual-a64-atomics.log` |
+| Rebuilt UP/SMP kernels | Build and bundle complete | `completed-dual-up-build.log`, `completed-dual-smp-build.log` |
+| Final kernel matrix | 79/79 | `completed-dual-kernel/summary.json` |
+| x86 shadow-stack audit | Five x86 workloads, all lowered stack-pointer writes in UP/SMP and JIT/no-JIT | `completed-stack-{up,smp}-{jit,nojit}.log` |
 
-Recorded results on the environment above:
+A64/shared source files are unchanged by the final x64-only decoder/BMI delta.
+The final kernel matrix uses a host vCPU budget of eight with the same UP/SMP,
+JIT/no-JIT and guest CPU configurations. The first review kernel matrix was
+41/42: the migration assertion sampled one CPU despite 182 moves, with zero
+bad computations. Its isolated repeat sampled both CPUs and passed. A later
+matrix's RNG output comparison failed because asynchronous host stderr split
+a guest output line in the merged log. The driver now preserves both streams
+and compares the guest stdout stream exactly; all property assertions, panic
+checks and exit checks remain. These failed records are retained alongside
+the final 42/42 run.
 
-- x64 normal and atomics builds: all 112 guest/runner comparisons and both
-  object-import checks pass in each build. Both Wasm JIT unit configurations
-  report 25 passed, zero skipped and zero failed.
-- A64 normal and atomics builds: the guest, unit and interpreter/JIT
-  lockstep checks pass. Each Wasm JIT unit configuration reports 138 passed,
-  one expected skip and zero failed; qemu comparison is unavailable.
-- UP/SMP kernels and the base test image build successfully. All seven
-  full kwtest configurations and six dual-ABI abitest configurations report
-  zero failures in the initial matrix. Five additional SMP race repetitions
-  and a built-bundle SMP boot pass. After the final repairs, the repeated
-  18-case kernel matrix passes 18/18; the rebuilt bundle's SMP kwtest also
-  reports zero failures and exits successfully.
+The 79-case kernel matrix covers UP memory32/memory64 with JIT on/off,
+SMP 2/4 CPUs, dual-ABI abitest, native fault-frame comparisons, RNG and
+atomic tests, mixed A64/x86 exec, and five additional SMP repetitions. PID 1
+test programs that successfully
+exit cause Linux's `Attempted to kill init! exitcode=0` panic and CLI status
+253; only the exact successful-exit case with matching output is accepted.
+An arbitrary panic or failed assertion is rejected.
 
-Subsequent kernel stress is **not wholly passing**: the concurrent-host
-18-case run passes 17, failing one wakeup-placement deadline; a serial
-18-case run also passes 17, failing that assertion in full SMP no-JIT
-kwtest. Neither failing run reports register, FP, TLS, atomic-operation or
-code-coherence corruption. Twenty isolated SMP race runs pass. Comparisons
-with an unmodified baseline pass 20/20 for each build with concurrent JIT
-VMs, and 20/20 for each build with serial no-JIT SMP-only checks. These
-non-reproductions do not establish that the failure is pre-existing or rule
-out a regression. Full no-JIT kwtest comparisons additionally pass 12/12
-on each build. The placement failure's cause remains unresolved.
+## Remaining verification limits
 
-Successful x64/ia32 abitest prints zero failures for both ABIs, then exits
-PID 1. Linux consequently panics with `Attempted to kill init! exitcode=0`,
-and the CLI returns 253. That existing test termination behavior is recorded
-separately from the assertion results; an arbitrary panic is not a pass.
+- Inputs, invalid prefix combinations, feature-mask combinations, segmentation
+  and memory-restart states are not exhaustive. Testing one physical Intel
+  CPU does not establish identical approximation or undocumented behavior on
+  every Intel/AMD CPU. Non-default descriptor configurations are less covered.
+- Historical kernel runs include intermittent SMP wakeup-placement timing
+  and migration-sampling failures, including a 41/42 serial checkpoint and a
+  42/42 parallel checkpoint.
+  Their cause is unresolved; passing runs do not erase the failures or prove
+  that they predate the repairs. No register, FP, TLS, atomic or coherence
+  corruption was reported by those failing placement assertions.
+- The x86-host SMP matrix does not establish x86 TSO on an AArch64 host or all
+  unaligned atomic interactions. Physical AArch64/qemu-aarch64 differential
+  evidence is unavailable on desktop; the available A64 regressions are run.
+- Browser tests were not requested and are not run; browser data is preserved.
+  The original Arch llama CLI/model/browser invocation and an actual OpenSSH
+  login have not been rerun. Earlier llama CPU-backend validation covered
+  115 unary and 30 IQ2_XXS matrix cases in UP/SMP with JIT on/off; no further
+  llama build work is part of this review.
+- Release/deployment, distro/network and persistent-disk matrices are not
+  covered by these results. The test bundle has no persistent data-disk template.
 
-## Current verification checkpoint (2026-11-30)
-
-All compilation, builds and execution are on `ssh desktop`, in the isolated
-`/home/jeremy/unkernel-isa-audit-20261129` checkout. The local computer is used
-for source edits and inspection. No feature is removed, no optimization is
-disabled, and no external emulator is used as an execution backend.
-
-- The feature-controlled Intel XED inventory probes 62,914,560 encodings and
-  retains 194,147 representatives across 32-bit and 64-bit modes. Its table
-  contains 3,308 decoder templates; 3,222 have sampled representatives and
-  86 remain explicitly listed. Some templates describe alternative CPU
-  encodings or code/stack modes. These are not counted as semantic passes.
-  Dispatch comparison reports zero decoder failures, zero length differences
-  and zero unclassified illegal-instruction candidates. Intentional UD
-  instructions, RSM outside SMM, and Intel-incompatible-mode SYSCALL/SYSRET
-  have explicit classifications. XED is an offline decoder reference only.
-- The complete normal and atomics x64 matrices after the final repairs pass
-  all 196 physical-CPU guest/runner comparisons (`28` x86-64/i386 guests
-  across 7 runners), both object-import checks, and all 42 Wasm64 JIT unit
-  tests (both with and without host Wasm SIMD). Logs: `audit-logs/final-x64.log`,
-  `audit-logs/final-x64-par.log` (40.4s across 24 CPUs), and
-  `audit-logs/final-x64-atomics.log`.
-- The rebuilt x64 UP/SMP kernels and `base-test.cpio` run through
-  `test/x64-kernel-audit.mjs`: the vCPU-budgeted parallel run passes 42/42 in
-  9.6s (`audit-logs/final-kernel-par-summary.log`); the serial run passes
-  41/42 (`audit-logs/final-kernel-summary.log`), failing the existing
-  intermittent `kwtest-smp4` wakeup-placement timing check (`0 away, 60 better
-  CPUs named`) with no register, FP, TLS, atomic, or coherence failures.
-- A64 normal and atomics regressions pass after the final changes
-  (`audit-logs/final-a64.log` and `audit-logs/final-a64-atomics.log`): 77
-  guest/runner checks, both object-import checks, and 138 passed / 1 expected
-  skip / 0 failed in both `a64` and `a64-nosimd` Wasm64 JIT unit tests. The
-  independent qemu-aarch64 oracle is unavailable on desktop.
-- The original VTESTPS bytes are tested directly. Independent Ed25519 tests
-  cover RFC 8032 vectors and generated/corrupted signatures. The llama CPU
-  backend's 115 unary and 30 IQ2_XXS matrix cases passed earlier in UP/SMP with
-  JIT on and off. Full CLI/model/browser integration is deferred as requested.
-
-Additional implemented repairs include architectural GP propagation for
-noncanonical addresses; fresh kernel/host entropy for RDRAND/RDSEED with
-explicit success/failure completion (x64 ABI 6, A64 unchanged); precise SIMD
-exception priority; REX.W/66 stack-width priority; privilege and reserved
-control/debug-register checks; INT1/INT3 retirement and signal differences;
-Linux signal trap/error metadata; descriptor queries, segment caches/limits/rights,
-REP partial-progress preservation, and the Linux x64 TLS GDT slots; far
-calls/returns and IRET; BOUND/INTO exception classification; Intel SYSCALL mode
-restrictions and RCX/R11 effects; x87 pending, rounding, stack, environment,
-conversion, constant, and transcendental (`PE`/argument-reduction) semantics;
-scalar integer/zero-count shifts; overlength `#GP`, UD0 page-boundary,
-`PROT_NONE`, `#AC`, and read-only RMW fault-flag semantics; `POPF` NT and
-`WRFSBASE`/`WRGSBASE` canonical checks; `TF` single-stepping; and `MOV/POP SS`/
-`LSS` `interrupt_shadow` preservation across `runRef`, kernel `user_mode_loop`,
-and JIT `reload()`/`regionSide`. Their focused tests are in the source tree
-and the remote `audit-logs` directory.
-
-## Outstanding verification and limits
-
-- Invalid prefix/register combinations, feature-mask combinations, and all
-  memory-restart and segmentation states are not exhaustive. An encoding
-  inventory is not an ISA completeness percentage.
-- Timing and entropy are checked by architectural properties and source
-  behavior; random bytes and cycle counts are not compared for equality.
-- Kernel runs still exhibit an intermittent SMP `kwtest` wakeup-placement
-  timing failure (observed in `kwtest-smp4` during the serial final run,
-  though passing in the parallel final run); baseline comparisons and earlier
-  failures are preserved, and its cause is not yet established.
-- The SMP matrix runs on an x86 host. It does not establish x86 TSO on an
-  AArch64 host, every unaligned atomic case, or browser-engine behavior.
-- Browser tests were not requested and are not run. Existing browser data
-  is preserved. The original Arch llama ELF/model/browser CLI and an actual
-  OpenSSH login have not been rerun after the latest repairs.
-- The test bundle has no persistent data-disk template. Release, distro,
-  persistence and network matrices are not represented by these results.
-
-The final report must distinguish repaired behavior, directly verified
-behavior, and these remaining limits; it must not equate sampled coverage
-with a proof of every architectural behavior.
+This audit is complete under the requested stopping criterion: the observed
+ISA defects are repaired and the final meaningful checks pass. The limitations
+above remain explicit; the results do not prove theoretical absolute correctness.
+Further repeated runs without a new failure or hypothesis are not part of this
+completion.

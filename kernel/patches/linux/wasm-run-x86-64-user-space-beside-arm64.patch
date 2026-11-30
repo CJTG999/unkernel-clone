@@ -50,7 +50,7 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/include/asm/ptrace.h               |  43 ++
  arch/wasm/include/asm/seccomp.h              |   7 +
  arch/wasm/include/asm/syscall.h              |  42 +-
- arch/wasm/include/asm/thread_info.h          |   3 +
+ arch/wasm/include/asm/thread_info.h          |  10 +-
  arch/wasm/include/asm/unistd.h               |  12 +
  arch/wasm/include/asm/x86.h                  | 264 +++++++++++++
  arch/wasm/kernel/Makefile                    |   1 +
@@ -69,9 +69,10 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/kernel/x86_signal.c                | 319 +++++++++++++++
  arch/wasm/kernel/x86_sys.c                   | 337 ++++++++++++++++
  arch/wasm/kernel/x86_syscall_table.c         |  28 ++
+ arch/wasm/mm/fault.c                         |  14 +
  arch/wasm/mm/sigpage.c                       | 126 ++++++
  arch/wasm/mm/tlb.c                           |   6 +
- 33 files changed, 2647 insertions(+), 18 deletions(-)
+ 34 files changed, 2667 insertions(+), 19 deletions(-)
  create mode 100644 arch/wasm/include/asm/x86.h
  create mode 100644 arch/wasm/kernel/syscalls/Makefile
  create mode 100644 arch/wasm/kernel/syscalls/syscall_x86_64.tbl
@@ -258,7 +259,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  #endif
  
 -#define KW_ABI_VERSION 4
-+#define KW_ABI_VERSION 5
++#define KW_ABI_VERSION 6
  
  /*
   * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -669,7 +670,23 @@ diff --git a/arch/wasm/include/asm/syscall.h b/arch/wasm/include/asm/syscall.h
 diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
 --- a/arch/wasm/include/asm/thread_info.h
 +++ b/arch/wasm/include/asm/thread_info.h
-@@ -44,5 +44,8 @@ struct thread_info {
+@@ -10,9 +10,14 @@
+  * The kernel stack is the C "shadow" stack in linear memory, addressed by the
+  * __stack_pointer Wasm global. Wasm locals and return addresses live on the
+  * engine's own stack (one per task, switched with JSPI), so usage is modest,
+- * but the emulator and deep VFS paths share it: use 16 KiB.
++ * but the emulator and deep VFS paths share it. The x86 SIMD reference
++ * executor needs more room than the arm64 one, so use 32 KiB with x86.
+  */
++#ifdef CONFIG_WASM_X86
++#define THREAD_SIZE_ORDER	(3)
++#else
+ #define THREAD_SIZE_ORDER	(2)
++#endif
+ #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
+ #define THREAD_MASK		(~(THREAD_SIZE - 1))
+ 
+@@ -44,5 +49,8 @@ struct thread_info {
  /* ptrace single-step: kw_run() one instruction at a time (traps.c) */
  #define TIF_SINGLESTEP		18
  #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
@@ -3081,6 +3098,30 @@ new file mode 100644
 +	[0 ... __NR_x86_syscalls - 1] = __wasm_sys_ni_syscall,
 +#include <asm/syscalls_x86_64.h>
 +};
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -177,6 +177,20 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+ 	vm_fault_t fault;
+ 	int code;
+ 
++#ifdef CONFIG_WASM_X86
++	if (pt_regs_is_x86(regs)) {
++		pte_t *ptep = addr < TASK_SIZE ? kw_walk(mm, addr) : NULL;
++
++		/* Capture P before fault handling changes the hardware-visible
++		 * mapping. PROT_NONE is not present, even with a resident page.
++		 */
++		current->thread.error_code = 4 |
++			(access == KW_ACCESS_WRITE ? 2 : 0) |
++			(access == KW_ACCESS_EXEC ? 16 : 0) |
++			(ptep && (pte_val(READ_ONCE(*ptep)) & _PAGE_PRESENT) ? 1 : 0);
++	}
++#endif
++
+ 	if (addr < TASK_SIZE && kw_fixup_ad(mm, addr, access))
+ 		return;
+ 
 diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
 --- a/arch/wasm/mm/sigpage.c
 +++ b/arch/wasm/mm/sigpage.c
