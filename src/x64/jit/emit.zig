@@ -251,6 +251,7 @@ fn spill(e: *Emit, u: Use) void {
 
 fn reload(e: *Emit) void {
     loadRegs(e, e.use.?.*);
+    e.x.vec.mxcsr_cached = false;
 }
 
 pub const l_npc = cm.l_npc;

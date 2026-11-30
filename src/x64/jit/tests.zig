@@ -345,6 +345,139 @@ test "x64 jit audit: unmasked SSE exceptions preserve destination and flags" {
     };
 }
 
+test "x64 jit: scalar FP guards preserve MXCSR, exceptions and register merges" {
+    const pairs32 = [_][2]u64{
+        .{ 0x3f800000, 0x40490fdb }, .{ 0x80000000, 0 },          .{ 0, 0 },                   .{ 0x3f800000, 0 },
+        .{ 0x7f7fffff, 0x40000000 }, .{ 0x00800000, 0x3f000000 }, .{ 1, 0x3f800000 },          .{ 0x7fa00001, 0x3f800000 },
+        .{ 0x7fc00001, 0xff800000 }, .{ 0x7f800000, 0x7f800000 }, .{ 0x00800001, 0x00800000 }, .{ 0x72000000, 0x0d800000 },
+    };
+    const pairs64 = [_][2]u64{
+        .{ 0x3ff0000000000000, 0x400921fb54442d18 }, .{ 0x8000000000000000, 0 },                  .{ 0, 0 },                                   .{ 0x3ff0000000000000, 0 },
+        .{ 0x7fefffffffffffff, 0x4000000000000000 }, .{ 0x0010000000000000, 0x3fe0000000000000 }, .{ 1, 0x3ff0000000000000 },                  .{ 0x7ff4000000000001, 0x3ff0000000000000 },
+        .{ 0x7ff8000000000001, 0xfff0000000000000 }, .{ 0x7ff0000000000000, 0x7ff0000000000000 }, .{ 0x0010000000000001, 0x0010000000000000 }, .{ 0x6000000000000000, 0x1000000000000000 },
+    };
+    const csrs = [_]u32{ 0x1f80, 0x1fa0, 0x1fbf, 0x3f80, 0x5f80, 0x7f80, 0x9f80, 0x1fc0, 0x9fc0, 0x1f00, 0x1e80, 0x1d80, 0x1b80, 0x1780, 0x0f80 };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const initial = ms[0].regs;
+        for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |vex| for ([_]u8{ 0x10, 0x11, 0x58, 0x59, 0x5c, 0x5e }) |opcode| {
+            const bytes: [5]u8 = if (vex)
+                .{ 0xc5, if (wide) 0xf3 else 0xf2, opcode, 0xc2, 0xcc } // dst xmm0, upper lanes xmm1, rhs xmm2
+            else
+                .{ if (wide) 0xf2 else 0xf3, 0x0f, opcode, 0xc2, 0xcc };
+            for (&ms) |*m| m.code(0x10000, &bytes);
+            for (if (wide) pairs64 else pairs32) |pair| for (csrs) |csr| {
+                for (&ms) |*m| {
+                    m.regs = initial;
+                    m.regs.rip = 0x10000;
+                    m.regs.mxcsr = csr;
+                    m.regs.rflags = 0xad7;
+                    for (0..3) |i| m.regs.ymm[i] = .{ 0xaaaaaaaa_55555555, 2 + i, 3 + i, 4 + i };
+                    // Test old-destination merging and VEX's distinct source.
+                    m.regs.ymm[0][0] = (if (wide) @as(u64, 0) else 0xaaaa5555_00000000) | pair[0];
+                    m.regs.ymm[1][0] = (if (wide) @as(u64, 0) else 0xbbbb6666_00000000) | pair[0];
+                    m.regs.ymm[2][0] = (if (wide) @as(u64, 0) else 0xcccc7777_00000000) | pair[1];
+                }
+                const a = ms[0].run(100);
+                const b = ms[1].runRef(100);
+                expectEqMachines(&ms[0], &ms[1], a, b) catch |err| {
+                    std.debug.print("scalar FP mode={} wide={} vex={} op={x} inputs={x}/{x} mxcsr={x}\n", .{ compat, wide, vex, opcode, pair[0], pair[1], csr });
+                    return err;
+                };
+            };
+        };
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
+
+test "x64 jit: scalar FP control guards reload after MXCSR changes" {
+    const csrs = [_]u32{ 0x1f80, 0x1fa0, 0x3f80, 0x5f80, 0x7f80, 0x9fc0, 0x0f80 };
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |wide| for (csrs) |csr| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            const data = m.mapPage(0x20000, PTE_R | PTE_W);
+            std.mem.writeInt(u32, data[0..4], csr, .little);
+            const p: u8 = if (wide) 0xf2 else 0xf3;
+            m.code(0x10000, &.{
+                p, 0x0f, 0x58, 0xc1, // establish the guard: addss/sd xmm0,xmm1
+                0x66, 0x0f, 0x38, 0x00, 0xdc, // pshufb uses SIMD scratch locals
+                p, 0x0f, 0x59, 0xc2, // reuse it: mulss/sd xmm0,xmm2
+                0x0f, 0xae, 0x17, // ldmxcsr [rdi] invalidates the cached controls
+                p,    0x0f, 0x58, 0xc1, // new rounding, PE state or exception mask
+                0xcc,
+            });
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 0x20000;
+            m.regs.rflags = 0xad7;
+            m.regs.mxcsr = 0x1fa0;
+            m.regs.ymm[0][0] = if (wide) 0x3ff0000000000000 else 0x3f800000;
+            m.regs.ymm[1][0] = if (wide) 0x3ca0000000000000 else 0x33800000;
+            m.regs.ymm[2][0] = m.regs.ymm[0][0];
+            m.regs.ymm[3] = .{ 0x0123456789abcdef, 0xfedcba9876543210, 3, 4 };
+            m.regs.ymm[4] = .{ 0x0706050403020100, 0x0f0e0d0c0b0a0908, 5, 6 };
+        }
+        const a = ms[0].run(100);
+        const b = ms[1].runRef(100);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    };
+}
+
+test "x64 jit: scalar FP memory faults precede arithmetic and preserve all state" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |vex| for ([_]u8{ 0x10, 0x11, 0x58, 0x59, 0x5c, 0x5e }) |opcode| for (0..8) |scenario| {
+        if (vex and opcode >= 0x58) continue;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            const high: u64 = 0x0000_8000_0000_0000;
+            m.mapData(0x20000, 1, PTE_R | PTE_W);
+            if (!compat and scenario == 6) _ = m.mapPage(high, PTE_R | PTE_W);
+            var code: [12]u8 = .{ 0x01, 0xda, if (wide) 0xf2 else 0xf3, 0x0f, opcode, if (scenario == 7) 0x04 else 0x07, 0x24, 0xcc, 0, 0, 0, 0 };
+            if (vex) {
+                code[2] = 0xc5;
+                code[3] = if (wide) 0xfb else 0xfa;
+            }
+            var len: usize = 8;
+            if (scenario != 7) {
+                code[6] = 0xcc;
+                len = 7;
+            }
+            m.code(0x10000, code[0..len]);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RBX] = 0x7fffffff;
+            m.regs.gpr[state.RDX] = 1;
+            const va: u64 = switch (scenario) {
+                1 => 0x21000,
+                2 => 0x20fff,
+                3 => 0x20001,
+                6 => if (compat) 0x20000 else high,
+                else => 0x20000,
+            };
+            m.regs.gpr[state.RDI] = va;
+            m.regs.gpr[state.RSP] = va;
+            m.regs.mxcsr = if (scenario == 4) 0 else 0x1fa0;
+            m.regs.ymm[0] = .{ if (wide) 0x7ff4000000000001 else 0x7fa00001, 2, 3, 4 };
+            m.regs.rflags = 0xad7 | (if (scenario == 3) @as(u64, 0x40000) else 0);
+            if (scenario != 1 and scenario != 2) {
+                try m.cpu.store(u64, va, if (wide) 0x3ff0000000000000 else 0x3f800000);
+                _ = try m.cpu.load(u64, va);
+            }
+            if (scenario == 5) {
+                m.slot(va).* &= ~PTE_W;
+                m.cpu.flushRange(va, va + 4096);
+            }
+            if (compat and scenario == 6) m.regs.seg_limit[3] = 0x1ffff;
+            if (compat and scenario == 7) m.regs.seg_attr[2] = 0;
+        }
+        const a = ms[0].run(100);
+        const b = ms[1].runRef(100);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    };
+}
+
 test "x64 jit audit: XSAVE component isolation and XRSTOR validation" {
     for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| {
         var m = try Machine.init(t.allocator, compat);

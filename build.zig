@@ -41,6 +41,7 @@ const x64_guests = [_][]const u8{
     "control-audit",
     "x87-audit",
     "x87-fp-audit",
+    "fpscalar",
 };
 const i386_guests = [_][]const u8{
     "hello32",
@@ -179,6 +180,7 @@ pub fn build(b: *std.Build) void {
         addX64Guest(b, x64_install, i386_target, "i386", "kbench", "test/guest/kbench.c");
         addX64Guest(b, x64_install, i386_target, "i386", "isa-audit", "test/guest/x64/isa-audit.c");
         addX64Guest(b, x64_install, i386_target, "i386", "fp-audit", "test/guest/x64/fp-audit.c");
+        addX64Guest(b, x64_install, i386_target, "i386", "fpscalar", "test/guest/x64/fpscalar.c");
         addX64Guest(b, x64_install, i386_target, "i386", "rng-audit", "test/guest/x64/rng-audit.c");
         addX64Guest(b, x64_install, i386_target, "i386", "descriptor-audit", "test/guest/x64/descriptor-audit.c");
         addX64Guest(b, x64_install, i386_target, "i386", "x87-audit", "test/guest/x64/x87-audit.c");

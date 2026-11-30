@@ -554,8 +554,13 @@ pub const Machine = struct {
         m.print("[kwemu-generic]", .{});
         const words = st[ji + 2 + 192 + 40 + 64 ..][0 .. 3 * 256];
         for (0..256) |i| {
-            if (words[3 * i + 1] != 0 or words[3 * i + 2] != 0)
+            if ((words[3 * i] >> 32 == 2 or words[3 * i] == 0) and (words[3 * i + 1] != 0 or words[3 * i + 2] != 0))
                 m.print(" {x}:{d}/{d}", .{ words[3 * i] & 0xffff_ffff, words[3 * i + 1], words[3 * i + 2] });
+        }
+        m.print("\n[kwemu-fp]", .{});
+        for (0..256) |i| {
+            if (words[3 * i] >> 32 == 3)
+                m.print(" {x}:{d}", .{ words[3 * i] & 0xffff_ffff, words[3 * i + 1] });
         }
         m.print("\n", .{});
     }

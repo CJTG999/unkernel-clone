@@ -32,7 +32,8 @@ pub const l_q: u32 = l_vhi_base + 16;
 pub const n_q = 8;
 pub const l_w: u32 = l_q + n_q;
 pub const n_w = 8;
-pub const n_locals_simd: u32 = l_w + n_w;
+pub const l_mxcsr: u32 = l_w + n_w;
+pub const n_locals_simd: u32 = l_mxcsr + 1;
 
 comptime {
     std.debug.assert(l_region + jc.n_region_locals == l_rflags);

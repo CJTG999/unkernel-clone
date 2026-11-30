@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Jeremy Su
+// Copyright (C) 2026 Gabriel Pérez
 const std = @import("std");
 const ops = @import("../ops.zig");
 const state = @import("../state.zig");
 const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
 const cm = @import("common.zig");
+const vec = @import("vec.zig");
 const Op = ops.Op;
 const H = ops.H;
 const Use = jit.Use;
@@ -66,8 +68,12 @@ pub fn usage(o: Op) Use {
         .store_r => memAddrUse(o).with(.{ .read = cm.gprCodeBit(o.d), .flags_read = true }),
         .push_r => .{ .read = cm.xbit(o.d) | cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true },
         .pop_r => .{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP) | cm.xbit(o.d), .flags_read = true },
-        .load_v => memAddrUse(o).with(.{ .vwrite = cm.vbit(o.d) }),
-        .store_v => memAddrUse(o).with(.{ .vread = cm.vbit(o.d) }),
+        .load_v => memAddrUse(o).with(.{
+            .vwrite = cm.vbit(o.d),
+            .vread = if ((o.sz & 0x40) != 0) cm.vbit(o.d) else 0,
+            .flags_read = (o.sz & 0x0f) == 4 or (o.sz & 0x0f) == 8,
+        }),
+        .store_v => memAddrUse(o).with(.{ .vread = cm.vbit(o.d), .flags_read = (o.sz & 0x3f) == 4 or (o.sz & 0x3f) == 8 }),
         .alu_m => memAddrUse(o).with(.{
             .read = cm.xbit(o.d & 15),
             .write = if (o.d >> 4 == 7) 0 else cm.xbit(o.d & 15),
@@ -352,6 +358,46 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const is_vex = (o.sz & 0x80) != 0;
             const is_256 = (o.sz & 0x3f) == 32;
             const aligned = (o.aux & 0x80) != 0;
+            const nsc: u64 = o.sz & 0x0f;
+            if (nsc == 4 or nsc == 8) {
+                // movss / movsd load: lane 0 from memory, the rest of the xmm register zero
+                emitVaRaw(e, o, cm.l_va);
+                segmentCheck(e, at, memorySegment(o), nsc, false);
+                alignmentCheck(e, at, nsc);
+                e.tlbCheck(at.k, at.pc, jc.tlb_r_off, nsc);
+                if (e.mem32) e.op(W.i64_ext_u);
+                e.set(lt0);
+                if ((o.sz & 0x40) != 0) {
+                    // addss xmm, m32 and the like (legacy forms only)
+                    e.get(lt0);
+                    e.addr();
+                    if (nsc == 8) {
+                        e.mem(W.i64_load, 0, 0);
+                        e.set(vec.fp_lb64);
+                    } else {
+                        e.mem(W.i32_load, 0, 0);
+                        e.set(vec.fp_lb32);
+                    }
+                    vec.fpArith(e, at, @truncate(o.aux >> 6), nsc == 8, o.d, o.d, false);
+                    return;
+                }
+                cm.k128(e, 0, 0);
+                e.get(lt0);
+                e.addr();
+                if (nsc == 4) {
+                    e.mem(W.i32_load, 0, 0);
+                    e.vlane(cm.S.i32x4_replace_lane, 0);
+                } else {
+                    e.mem(W.i64_load, 0, 0);
+                    e.vlane(cm.S.i64x2_replace_lane, 0);
+                }
+                e.set(cm.vloLoc(o.d));
+                if (is_vex) {
+                    cm.k128(e, 0, 0);
+                    e.set(cm.vhiLoc(o.d));
+                }
+                return;
+            }
             const nbytes: u64 = if (is_256) 32 else 16;
             emitVaRaw(e, o, cm.l_va);
             segmentCheck(e, at, memorySegment(o), nbytes, o.h == .store_v);
@@ -389,6 +435,27 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .store_v => {
             const is_256 = (o.sz & 0x3f) == 32;
             const aligned = (o.aux & 0x80) != 0;
+            const nsc: u64 = o.sz & 0x3f;
+            if (nsc == 4 or nsc == 8) {
+                // movss / movsd store: lane 0 only
+                emitVaRaw(e, o, cm.l_va);
+                segmentCheck(e, at, memorySegment(o), nsc, true);
+                alignmentCheck(e, at, nsc);
+                e.tlbCheck(at.k, at.pc, jc.tlb_w_off, nsc);
+                if (e.mem32) e.op(W.i64_ext_u);
+                e.set(lt0);
+                e.get(lt0);
+                e.addr();
+                e.get(cm.vloLoc(o.d));
+                if (nsc == 4) {
+                    e.vlane(cm.S.i32x4_extract_lane, 0);
+                    e.mem(W.i32_store, 0, 0);
+                } else {
+                    e.vlane(cm.S.i64x2_extract_lane, 0);
+                    e.mem(W.i64_store, 0, 0);
+                }
+                return;
+            }
             const nbytes: u64 = if (is_256) 32 else 16;
             emitVaRaw(e, o, cm.l_va);
             segmentCheck(e, at, memorySegment(o), nbytes, o.h == .store_v);

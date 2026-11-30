@@ -163,7 +163,7 @@ and memory-indirect branches were added to the decoded/JIT tiers.
 These gains do not establish the Box64 acceptance target. The short x64
 fib run becomes slower and i386 FP also becomes slower; longer runs and
 profiles are needed to distinguish fixed compilation costs from sustained
-execution regressions. Scalar FP remains on the reference SIMD helper.
+execution regressions. These measurements precede the scalar FP paths below.
 No instruction count, output or JIT compilation validation failed in this
 CPU-only table.
 
@@ -228,24 +228,113 @@ The reference instruction executor remains the oracle. Shared code-store
 completion and compatibility-mode CS-limit corrections also have explicit
 regressions.
 
+## Scalar floating point
+
+Scalar SSE/AVX moves and register add/subtract/multiply/divide now have
+decoded operations. Legacy arithmetic also accepts memory operands; VEX
+arithmetic with a memory operand retains the reference path. Scalar loads
+and stores use the shared MMU and retain alignment, segment, canonical
+address, page-fault and code-store handling. Register merges and zeroing
+follow the legacy/VEX distinction, including the upper half of YMM.
+The initial scalar design is adapted from
+[upstream PR #113](https://github.com/pithings/unkernel/pull/113).
+
+The decoded tier uses the existing exact FP helpers, with reference
+execution whenever an exception is unmasked. The Wasm JIT accepts only
+default rounding, exception masks and denormal controls, non-denormal
+inputs, and results safely inside the normal exponent range or provably
+exact zero. All other cases return to the existing executor before
+changing architectural state. NaN handling, underflow/overflow boundaries,
+nondefault rounding and unmasked exceptions retain that executor's behavior.
+
+A scalar profile found 1,797,121 decoded double add/multiply attempts with
+the precision flag clear in the portable FP workload. Requiring that flag
+already be set would repeatedly reject exact arithmetic. The JIT therefore
+proves exactness when PE is clear, without setting PE to enable a fast path:
+
+- Add/subtract use a TwoSum residual at the operand's actual precision;
+  subtraction consistently uses the negated second operand. A zero
+  residual proves exactness under the guarded conditions. See Algorithm
+  3.1 and Theorem 3.4 of
+  [Ogita, Rump and Oishi, Accurate Sum and Dot Product (2005)](https://ogilab.w.waseda.jp/ogita/math/doc/2005_OgRuOi.pdf).
+- Double multiply removes powers of two from both significands and
+  checks whether their odd product fits 53 bits. Double divide checks
+  divisibility of the odd significands. These are the predicates already
+  used by `src/cpu/fpu.zig`; the guarded product comparison cannot accept
+  an overflowing integer product, and the remainder divisor is nonzero.
+- Single multiply compares its exact double product to the single result;
+  single divide compares the exact double product of result and divisor
+  to the dividend. Binary32 products fit within binary64's precision and
+  exponent range. A guarded zero result is handled separately.
+
+A successful guard leaves MXCSR unchanged. Its value can consequently
+be reused within a compiled block member, in a dedicated local that SIMD
+scratch operations cannot overwrite. Every member entry and unknown
+helper reload invalidates this cache. Disabling the helper invalidation
+makes the new LDMXCSR differential regression fail. The reference
+executor and its precise exception path remain unchanged.
+
+The first scalar implementation also slowed integer decoded execution.
+V8 profiles showed the central dispatch function growing from a 936-byte
+native frame to 1344 bytes, with SIMD temporaries contributing to the
+larger frame. Keeping vector execution in a non-inlined function recovers
+decoded integer throughput. A separate scalar-only helper did not recover
+it and is not used. These profiler observations guide the change; the
+following uninstrumented five-round measurements establish its effect.
+
+The control below includes narrow ALU and canonical-address validation;
+the scalar candidate includes exactness proofs and vector outlining,
+before the additional MXCSR control cache. All times are median ms.
+
+| Workload | Control decoded | Scalar decoded | Control JIT | Scalar JIT |
+| --- | ---: | ---: | ---: | ---: |
+| x64 fib 34 | 1082.46 | 824.20 | 126.37 | 126.56 |
+| x64 interp 5 | 725.50 | 646.42 | 251.00 | 261.84 |
+| x64 fp 1 | 237.24 | 43.41 | 214.47 | 20.09 |
+| i386 fib 34 | 1163.41 | 912.92 | 227.00 | 226.60 |
+| i386 interp 5 | 881.29 | 823.70 | 419.94 | 412.27 |
+| i386 fp 1 | 306.17 | 298.34 | 293.60 | 292.04 |
+
+The x64 interpreter workload's JIT regression is retained; this candidate
+does not improve every path. Portable i386 FP uses x87, so scalar SSE
+compilation does not remove its main execution cost. A separate rotated
+comparison of the outlined candidate and the control-cache candidate
+gives x64 FP 1 JIT 19.51 to 19.46 ms and FP 8 JIT 84.26 to 82.09 ms;
+i386 FP JIT changes from 276.38 to 280.82 ms. Broader comparisons remain
+necessary before attributing that variation or claiming a general gain.
+
+`fpscalar.c` retains its edge-value, rounding and merge matrix and adds
+393,216 randomized single-operation result/MXCSR comparisons per guest
+mode. Each operation resets and immediately captures MXCSR, preventing
+a later inexact operation from hiding a missing precision flag. JIT
+differential tests cover masked/unmasked exceptions, nondefault controls,
+memory fault priority, warmed noncanonical TLB entries and helper cache
+invalidation. Full normal and atomics x86 suites each pass 210 physical
+comparisons and 56 JIT units in both SIMD configurations. Both AArch64
+builds each pass 77 guest comparisons and 138 JIT units with one expected
+skip per SIMD configuration. Kernel integration checks are tracked below.
+
 ## Correctness evidence and remaining limits
 
 2026-12-01, the same physical host and Node 24.21.0:
 
-- Normal and atomics x86 builds: 196 physical guest comparisons each;
-  50 Wasm JIT unit tests each with SIMD enabled and disabled, no failures.
+- Normal and atomics x86 builds: 210 physical guest comparisons each;
+  56 Wasm JIT unit tests each with SIMD enabled and disabled, no failures.
 - Normal and atomics AArch64 builds: 77 guest comparisons each against
   qemu-aarch64; 138 Wasm JIT units pass with one expected skip per SIMD
   configuration. Native unit/fuzz and import checks also pass.
 - XED inventory: 62,914,560 patterns, 194,147 representatives, 86 explicitly
   unprobed templates; zero decode, length or unclassified-UD mismatches.
   Physical VEX audit: 50,688 combinations over 99 forms, no mismatches.
-  This inventory preceded the shared code-store completion correction;
-  encoding/dispatch code did not change in that correction.
-- The modified kernel matrix passes 76/79. All code-coherence, atomic,
-  mixed-ISA and fault checks pass. Three four-CPU scheduling-placement
-  assertions remain unresolved. An original-kernel control passes 79/79;
-  that control alone does not prove these intermittent failures unrelated.
+  Regenerating the inventory after scalar FP changes produces identical
+  representatives; dispatch and physical VEX checks still have zero errors.
+- The rebuilt scalar-FP kernel matrix passes 77/79. All code-coherence,
+  atomic, mixed-ISA and fault checks pass. Two x86 repeated cases, on two
+  and four CPUs, fail the wakeup-placement assertion: all 60 wakeups keep
+  the sleeper on the busy CPU, with no incorrect read results. The earlier
+  modified matrix passed 76/79 with three four-CPU placement failures.
+  An original-kernel control passed 79/79; that control alone does not
+  prove these intermittent failures unrelated. They remain unresolved.
 - All four UP/SMP, JIT/no-JIT shadow-stack audits and five kernel
   patch/lowering/bundle checks pass. Disposable amd64 Alpine SSH and
   Python comparisons pass on one/two CPUs, JIT and no JIT.
@@ -253,8 +342,9 @@ regressions.
   concurrent tests. Default host-sized concurrency previously had two
   snapshot/audio timing failures, retained as a verification limitation.
 
-Application comparison results and a final rerun after subsequent changes
-remain outstanding. i386 has CPU-harness coverage; the unified Linux
+The four stack audits, kernel patch checks, API and Alpine checks above
+precede the scalar-FP change; their new rerun and the corrected full
+application comparison remain outstanding. i386 has CPU-harness coverage; the unified Linux
 kernel still has no CONFIG_COMPAT for i386 tasks. Tests on an x86 host do
 not establish x86 memory ordering on a physical AArch64 host. Browser
 tests have not been run. No existing ISA tests are removed or relaxed.

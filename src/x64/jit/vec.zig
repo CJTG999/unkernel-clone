@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Jeremy Su
+// Copyright (C) 2026 Gabriel Pérez
 const std = @import("std");
 const ops = @import("../ops.zig");
 const state = @import("../state.zig");
@@ -18,7 +19,9 @@ const W = jc.W;
 
 pub const kinds = [_]H{.vec_op};
 
-pub const Ext = struct {};
+pub const Ext = struct {
+    mxcsr_cached: bool = false,
+};
 
 const aes_off: u64 = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "jit") + @offsetOf(jc.State, "aes");
 const tab_te: u64 = @offsetOf(jc.AesTab, "te");
@@ -66,7 +69,8 @@ pub fn usage(o: Op) Use {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
-    _ = .{ e, o };
+    _ = o;
+    e.x.vec.mxcsr_cached = false;
 }
 
 pub fn sync(e: *Emit) void {
@@ -380,8 +384,328 @@ fn emitSha256Msg2(e: *Emit, dst: u8, s1: u8, s2: u8) void {
     e.set(cm.vloLoc(dst));
 }
 
+const mxcsr_off: u64 = @offsetOf(state.Regs, "mxcsr");
+const op_i32_sub: u8 = 0x6b;
+const op_i32_lt_u: u8 = 0x49;
+const op_i32_ge_u: u8 = 0x4f;
+const op_i64_lt_u: u8 = 0x54;
+const op_i64_ge_u: u8 = 0x5a;
+const op_i64_eqz: u8 = 0x50;
+
+/// addss/subss/mulss/divss and the sd forms, lane 0 (fp_s). wasm computes the IEEE result in round-to-nearest; it
+/// is the x86 result with default MXCSR controls, no denormal input (DE),
+/// and a safe normal result or exact zero. When PE is clear we also prove
+/// exactness before committing; otherwise the interpreter supplies flags.
+fn emitFpScalar(e: *Emit, o: Op, at: At, dst: u8, s1: u8, s2: u8, is_vex: bool) void {
+    const is_f64 = (o.aux & 4) != 0;
+    if ((o.aux & 8) != 0) {
+        // movss / movsd between registers: lane 0 of s2 into s1
+        e.get(cm.vloLoc(s1));
+        e.get(cm.vloLoc(s2));
+        if (is_f64) {
+            e.vlane(cm.S.i64x2_extract_lane, 0);
+            e.vlane(cm.S.i64x2_replace_lane, 0);
+        } else {
+            e.vlane(cm.S.i32x4_extract_lane, 0);
+            e.vlane(cm.S.i32x4_replace_lane, 0);
+        }
+        e.set(cm.vloLoc(dst));
+        storeDst(e, dst, is_vex, false);
+        return;
+    }
+    const k: u2 = @truncate(o.aux & 3);
+    e.get(cm.vloLoc(s2));
+    if (is_f64) {
+        e.vlane(cm.S.i64x2_extract_lane, 0);
+        e.set(fp_lb64);
+    } else {
+        e.vlane(cm.S.i32x4_extract_lane, 0);
+        e.set(fp_lb32);
+    }
+    fpArith(e, at, k, is_f64, dst, s1, is_vex);
+}
+
+/// The second operand's bits, for fpArith: an i64 temporary for sd, an i32 one for ss.
+pub const fp_lb64: u32 = cm.l_t + 1;
+pub const fp_lb32: u32 = cm.l_w + 1;
+
+/// dst = s1 with lane 0 replaced by (lane 0 of s1) op (fp_lb64 or fp_lb32), or a hand-back (see emitFpScalar).
+pub fn fpArith(e: *Emit, at: At, k: u2, is_f64: bool, dst: u8, s1: u8, is_vex: bool) void {
+    const zero_ok_always = k <= 1; // a sum that is zero is exact
+    if (is_f64) {
+        const la = cm.l_t;
+        const lb = fp_lb64;
+        const lr = cm.l_t + 2;
+        e.get(cm.vloLoc(s1));
+        e.vlane(cm.S.i64x2_extract_lane, 0);
+        e.set(la);
+        e.get(la);
+        e.op(W.f64_reinterpret);
+        e.get(lb);
+        e.op(W.f64_reinterpret);
+        e.op(@as(u8, 0xa0) + @as(u8, k));
+        e.op(W.i64_reinterpret);
+        e.set(lr);
+        mxcsrFast(e);
+        for ([_]u32{ la, lb }) |l| {
+            // not denormal: (x << 1) - 1 >= 2^53 - 1 (unsigned)
+            e.get(l);
+            e.k64(1);
+            e.op(W.i64_shl);
+            e.k64(1);
+            e.op(W.i64_sub);
+            e.k64((@as(u64, 1) << 53) - 1);
+            e.op(op_i64_ge_u);
+            e.op(W.i32_and);
+        }
+        // normal result: exponent in [2, 2045]
+        e.get(lr);
+        e.k64(1);
+        e.op(W.i64_shl);
+        e.k64(@as(u64, 2) << 53);
+        e.op(W.i64_sub);
+        e.k64(@as(u64, 2044) << 53);
+        e.op(op_i64_lt_u);
+        // or an exact zero
+        e.get(lr);
+        e.k64(1);
+        e.op(W.i64_shl);
+        e.op(op_i64_eqz);
+        if (!zero_ok_always) {
+            zeroInput64(e, la);
+            if (k == 2) {
+                zeroInput64(e, lb);
+                e.op(W.i32_or);
+            }
+            e.op(W.i32_and);
+        }
+        e.op(W.i32_or);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
+        e.handBack(at.k, at.pc);
+        e.close();
+        precisionCheck(e, at, k, true);
+        e.get(cm.vloLoc(s1));
+        e.get(lr);
+        e.vlane(cm.S.i64x2_replace_lane, 0);
+    } else {
+        const la = cm.l_w;
+        const lb = fp_lb32;
+        const lr = cm.l_w + 2;
+        e.get(cm.vloLoc(s1));
+        e.vlane(cm.S.i32x4_extract_lane, 0);
+        e.set(la);
+        e.get(la);
+        e.op(W.f32_reinterpret);
+        e.get(lb);
+        e.op(W.f32_reinterpret);
+        e.op(@as(u8, 0x92) + @as(u8, k));
+        e.op(W.i32_reinterpret);
+        e.set(lr);
+        mxcsrFast(e);
+        for ([_]u32{ la, lb }) |l| {
+            e.get(l);
+            e.k32(1);
+            e.op(W.i32_shl);
+            e.k32(1);
+            e.op(op_i32_sub);
+            e.k32((1 << 24) - 1);
+            e.op(op_i32_ge_u);
+            e.op(W.i32_and);
+        }
+        // normal result: exponent in [2, 253]
+        e.get(lr);
+        e.k32(1);
+        e.op(W.i32_shl);
+        e.k32(2 << 24);
+        e.op(op_i32_sub);
+        e.k32(@bitCast(@as(u32, 252) << 24));
+        e.op(op_i32_lt_u);
+        e.get(lr);
+        e.k32(1);
+        e.op(W.i32_shl);
+        e.op(W.i32_eqz);
+        if (!zero_ok_always) {
+            zeroInput32(e, la);
+            if (k == 2) {
+                zeroInput32(e, lb);
+                e.op(W.i32_or);
+            }
+            e.op(W.i32_and);
+        }
+        e.op(W.i32_or);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
+        e.handBack(at.k, at.pc);
+        e.close();
+        precisionCheck(e, at, k, false);
+        e.get(cm.vloLoc(s1));
+        e.get(lr);
+        e.vlane(cm.S.i32x4_replace_lane, 0);
+    }
+    e.set(cm.vloLoc(dst));
+    storeDst(e, dst, is_vex, false);
+}
+
+const fp_mxcsr = cm.l_mxcsr;
+
+/// Default rounding, masks and denormal controls; sticky flags are retained.
+fn mxcsrFast(e: *Emit) void {
+    // Compiled arithmetic either leaves MXCSR unchanged or hands back.
+    // A successful guard therefore dominates later operations in this
+    // member. Unknown helpers invalidate it through the register reload.
+    if (e.x.vec.mxcsr_cached) {
+        e.k32(1);
+        return;
+    }
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i32_load, 2, mxcsr_off);
+    e.tee(fp_mxcsr);
+    e.k32(0xffc0);
+    e.op(W.i32_and);
+    e.k32(0x1f80);
+    e.op(W.i32_eq);
+    e.x.vec.mxcsr_cached = true;
+}
+
+fn getFloat(e: *Emit, local: u32, wide: bool, negate: bool) void {
+    e.get(local);
+    if (negate) {
+        if (wide) e.k64(0x8000_0000_0000_0000) else e.k32(@bitCast(@as(u32, 0x8000_0000)));
+        e.op(if (wide) W.i64_xor else W.i32_xor);
+    }
+    e.op(if (wide) W.f64_reinterpret else W.f32_reinterpret);
+}
+
+/// Use the same exactness predicates as cpu/fpu.zig's RNE fast paths.
+/// No architectural state changes until both the range and this proof pass.
+fn precisionCheck(e: *Emit, at: At, k: u2, wide: bool) void {
+    e.get(fp_mxcsr);
+    e.k32(0x20);
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    exactScalar(e, k, wide);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+    e.close();
+}
+
+fn exactScalar(e: *Emit, k: u2, wide: bool) void {
+    const la = if (wide) cm.l_t else cm.l_w;
+    const lb = la + 1;
+    const lr = la + 2;
+    if (k <= 1) {
+        // Knuth TwoSum: bb = r-a; error = (a-(r-bb)) + (b-bb).
+        // Its residual is exact even with gradual underflow. Subtraction
+        // uses -b consistently, while r is the already computed a-b.
+        const bb = la + 3;
+        const sub: u8 = if (wide) W.f64_sub else 0x93;
+        getFloat(e, lr, wide, false);
+        getFloat(e, la, wide, false);
+        e.op(sub);
+        e.op(if (wide) W.i64_reinterpret else W.i32_reinterpret);
+        e.set(bb);
+        getFloat(e, la, wide, false);
+        getFloat(e, lr, wide, false);
+        getFloat(e, bb, wide, false);
+        e.op(sub);
+        e.op(sub);
+        getFloat(e, lb, wide, k == 1);
+        getFloat(e, bb, wide, false);
+        e.op(sub);
+        e.op(if (wide) W.f64_add else 0x92);
+        e.op(if (wide) W.i64_reinterpret else W.i32_reinterpret);
+        if (wide) e.k64(1) else e.k32(1);
+        e.op(if (wide) W.i64_shl else W.i32_shl);
+        e.op(if (wide) W.i64_eqz else W.i32_eqz);
+        return;
+    }
+    // The preceding range check admits a zero only when it is exact.
+    if (wide) zeroInput64(e, lr) else zeroInput32(e, lr);
+    if (!wide) {
+        // A product of binary32 significands has at most 48 bits and its
+        // entire exponent range fits binary64. Both products below are
+        // exact, including the division check r*b == a.
+        getFloat(e, if (k == 2) la else lr, false, false);
+        e.op(W.f64_promote);
+        getFloat(e, lb, false, false);
+        e.op(W.f64_promote);
+        e.op(W.f64_mul);
+        getFloat(e, if (k == 2) lr else la, false, false);
+        e.op(W.f64_promote);
+        e.op(W.f64_eq);
+    } else {
+        const ma = cm.l_t + 4;
+        const mb = cm.l_t + 5;
+        const za = cm.l_t + 6;
+        const zb = cm.l_t + 7;
+        for ([_]u32{ la, lb }, [_]u32{ ma, mb }, [_]u32{ za, zb }) |input, mantissa, zeros| {
+            e.get(input);
+            e.k64(0x000f_ffff_ffff_ffff);
+            e.op(W.i64_and);
+            e.k64(1 << 52);
+            e.op(W.i64_or);
+            e.tee(mantissa);
+            e.op(W.i64_ctz);
+            e.set(zeros);
+        }
+        if (k == 2) {
+            // Odd-significand product fits 53 bits iff t>=53, or t==52
+            // and the product is below 2^53. Only the latter case uses
+            // the product comparison, and its product is at most 54 bits.
+            e.get(za);
+            e.get(zb);
+            e.op(W.i64_add);
+            e.tee(cm.l_t + 3);
+            e.k64(53);
+            e.op(W.i64_ge_u);
+            e.get(cm.l_t + 3);
+            e.k64(52);
+            e.op(W.i64_eq);
+        }
+        e.get(ma);
+        e.get(za);
+        e.op(W.i64_shr_u);
+        e.get(mb);
+        e.get(zb);
+        e.op(W.i64_shr_u);
+        if (k == 2) {
+            e.op(W.i64_mul);
+            e.k64(1 << 53);
+            e.op(W.i64_lt_u);
+            e.op(W.i32_and);
+            e.op(W.i32_or);
+        } else {
+            // The implicit bit makes both odd significands nonzero, so
+            // remainder cannot trap. Division is exact iff ob divides oa.
+            e.op(W.i64_rem_u);
+            e.op(W.i64_eqz);
+        }
+    }
+    e.op(W.i32_or);
+}
+
+fn zeroInput32(e: *Emit, l: u32) void {
+    e.get(l);
+    e.k32(1);
+    e.op(W.i32_shl);
+    e.op(W.i32_eqz);
+}
+
+fn zeroInput64(e: *Emit, l: u32) void {
+    e.get(l);
+    e.k64(1);
+    e.op(W.i64_shl);
+    e.op(op_i64_eqz);
+}
+
 pub fn emit(e: *Emit, o: Op, at: At) void {
-    _ = at;
     const is_vex = (o.sz & 0x80) != 0;
     const is_256 = (o.sz & 0x40) != 0;
     const vk: VecKind = @enumFromInt(o.sz & 0x3f);
@@ -390,6 +714,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     const s2: u8 = o.e & 0xf;
 
     switch (vk) {
+        .fp_s => emitFpScalar(e, o, at, dst, s1, s2, is_vex),
         .vmov => {
             e.get(cm.vloLoc(s2));
             e.set(cm.vloLoc(dst));
