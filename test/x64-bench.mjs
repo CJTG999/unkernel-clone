@@ -31,6 +31,7 @@ const report = {
   date: new Date().toISOString(), node: process.version, v8: process.versions.v8,
   host: { hostname: hostname(), platform: platform(), release: release(), cpus: cpus() },
   spec, specSha256: digest(await readFile(specPath)),
+  timingEligible: true,
   variants: variants.map(({ module, ...v }) => v), workloads: [], samples: [],
 };
 const inspector = spec.profiles ? new Session() : null;
@@ -69,7 +70,10 @@ async function run(v, elf, args, profile, executableName) {
   }
   const stats = /instret=(\d+).*time=(\d+)ms.*MIPS=([\d.]+)/.exec(stderr);
   if (!stats) throw new Error(`missing harness statistics: ${stderr}`);
+  const statsInstrumented = stderr.includes("[kwemu-stats]");
+  if (statsInstrumented) report.timingEligible = false;
   return { status, stdout, stderr, wallMs, instructions: stats[1], guestMs: +stats[2], mips: +stats[3],
+    statsInstrumented, timingEligible: !statsInstrumented && !profile,
     jit: { ...jit.stats, compileNs: String(jit.stats.compileNs) } };
 }
 
@@ -104,5 +108,5 @@ const median = (a) => { a.sort((x, y) => x - y); return (a[Math.floor(a.length /
 for (const w of spec.workloads) for (const v of variants) {
   const samples = report.samples.filter((s) => s.workload === w.name && s.variant === v.name && s.round > 0 && s.round <= rounds);
   const times = samples.map((s) => s.wallMs);
-  console.log(`${w.name}\t${v.name}\t${median(times).toFixed(2)} ms\t${Math.min(...times).toFixed(2)}–${Math.max(...times).toFixed(2)}`);
+  console.log(`${w.name}\t${v.name}\t${report.timingEligible ? `${median(times).toFixed(2)} ms\t${Math.min(...times).toFixed(2)}–${Math.max(...times).toFixed(2)}` : "DIAGNOSTIC"}`);
 }

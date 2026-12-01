@@ -29,6 +29,10 @@ exit status, guest instruction count and JIT errors against physical
 execution. Each sample uses a fresh Wasm instance. Round zero is retained
 as warmup; at least three measured rounds rotate variant order. Optional
 inspector profiles run in an additional round excluded from the median.
+Statistics instrumentation observed in harness output marks the report
+`timingEligible: false` and replaces timing summaries with `DIAGNOSTIC`.
+Keep per-sample eligibility as well, so profile rounds cannot be mistaken
+for accepted timings when reading raw JSON.
 `variableInstructions` is only for a workload with variable diagnostic
 output such as CoreMark's elapsed time; deterministic workloads must have
 identical retirement counts. `compareLines` selects validated outputs
