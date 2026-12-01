@@ -57,6 +57,15 @@ For a separate diagnostic run, preload `test/kwemu-jit-capture.mjs` with
 and original error without replacing that error or changing successful
 module construction. Diagnostic timings do not count for acceptance.
 
+For per-process CPU profiles, add `"profiles": "vendor/build/app-profiles"`
+to a separate application specification. The driver starts and stops the
+Node inspector around each guest execution, saves its `.cpuprofile`, and
+retains the file name in the sample. It records before/after kwemu words
+when the kernel exposes statistics (`kernel/build.sh stats`). Such a
+profiled report, or one with observed kwemu instrumentation, sets
+`timingEligible` to false and prints `DIAGNOSTIC` instead of timing medians.
+Output, signal and cumulative host-JIT validation remain mandatory.
+
 CoreMark must receive `0 0 0x66 3000`: setting `ITERATIONS` at build time
 does not prevent the argument-based port from auto-calibrating when
 invoked without arguments. Check both the reported iteration count and
