@@ -1560,11 +1560,12 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
                 e.k64(10);
                 e.op(W.i64_shr_u);
-                e.tee(I.l_va);
+                e.set(I.l_va);
                 e.k64(1);
                 e.get(I.l_va);
+                e.get(I.l_va);
                 e.op(W.i64_eqz);
-                e.op(W.select);
+                e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
                 e.op(W.i64_mul);
                 e.op(W.i64_ge_u);
                 e.op(W.br_if);

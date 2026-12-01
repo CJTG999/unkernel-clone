@@ -311,6 +311,23 @@ test "a64 jit: modules entered by compiled code (chaining): budgets, interrupts"
         try t.expectEqual(R.cpu.icount, T.cpu.icount);
         try t.expect(std.mem.eql(u8, std.mem.asBytes(&T.regs), std.mem.asBytes(&R.regs)));
     }
+    // Open regions (room for members, the default growth threshold): the
+    // exits are counted towards growth in compiled code and still chained,
+    // apart from the few that grow a region.
+    // (T again: the machines of one test instance share its slots.)
+    if (jc.enabled and T.cpu.priv.jit.chain) {
+        T.cpu.resetCache();
+        T.cpu.flushAll();
+        T.regs.pc = 0x10000;
+        T.cpu.priv.jit.region_max = jc.max_members;
+        T.cpu.priv.jit.grow_threshold = 1000;
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+        const e0 = T.cpu.priv.jit.entries;
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+        try t.expect(T.cpu.priv.jit.entries - e0 < 40);
+        T.cpu.priv.jit.region_max = 1;
+        T.cpu.priv.jit.grow_threshold = std.math.maxInt(u32);
+    }
     // A doorbell rung in C is seen before D runs: at D's start, after A, B
     // and C (2 + 2 + 3 instructions), as the interpreter sees it at C's end.
     const bell: *volatile u32 = @ptrCast(@alignCast(T.at(0x40000).ptr));
