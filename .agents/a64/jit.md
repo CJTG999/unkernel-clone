@@ -47,7 +47,10 @@ hands them back and a block is compiled up to its first one.
   regs.pc; a side exit at op k (`code_side + k`) refunds the rest of
   `jc.lastBlock` (a region's own side exits refund themselves and return
   `code_done_side`); then the interrupt poll and epoch check of every
-  block end, and `noteExit` (region growth).
+  block end, and `noteExit` (region growth). With chaining (kwemu.md,
+  Regions) the module that returns may be a later one that compiled code
+  entered itself: `jc.lastBlock` and `jc.lastSlot` name it, and jl counts
+  everything it ran.
 - Hand-back (`code < 64`): op `code` of `lastBlock` and the rest of that
   pass run through `runOps` from op k of the same decode. `run` stores 0
   into slot 32 first (compiled code writes pc there at every exit, and

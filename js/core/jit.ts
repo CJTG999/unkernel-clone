@@ -208,6 +208,29 @@ export function jitFma(): boolean {
 		return false;
 	}
 }
+/** The engine's tail calls are cheap (V8, SpiderMonkey; not JavaScriptCore): kwemu may tail-call between its functions and modules. */
+const CAP_TAIL = 128;
+/** Regions in module format v2 (one function per cluster of members). */
+const CAP_V2 = 256;
+/** Compiled code enters the next compiled module itself (needs CAP_TAIL). */
+const CAP_CHAIN = 512;
+/** A module whose function is `return_call 0`: engines without tail calls do not validate it. */
+const TAIL_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]);
+/** Whether this engine has cheap tail calls (cap bit 7): it validates them and is not JavaScriptCore (3-7.5 ns per hop there). */
+export function jitTail(): boolean {
+	const g = globalThis as { Bun?: unknown; navigator?: { userAgent?: string } };
+	const ua = g.navigator?.userAgent ?? "";
+	if (g.Bun !== undefined || (/AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg|Firefox/.test(ua))) return false;
+	try {
+		return WebAssembly.validate(TAIL_PROBE);
+	} catch {
+		return false;
+	}
+}
+/** An environment variable of the host process, where there is one (Node, Deno, Bun). */
+function hostEnv(name: string): string | undefined {
+	return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+}
 /** kw_host_jit_compile flags bit 0: f(x, 0, irqp, jl) returns 0 at once. */
 const WARM = 1;
 /** kwemu's emit buffer is 32 KiB; anything much larger is not from kwemu. */
@@ -274,6 +297,8 @@ export class JitHost {
 	#simd: boolean | undefined;
 	/** Its relaxed multiply-adds are fused (asked like #simd). */
 	#fma: boolean | undefined;
+	/** The engine has cheap tail calls (asked once, like #simd). */
+	#tail: boolean | undefined;
 	#buf: number | undefined;
 	/** The compiles were judged slow (COST_SLOW_US_PER_KIB). */
 	#slow = false;
@@ -357,8 +382,11 @@ export class JitHost {
 		const shared = typeof SharedArrayBuffer !== "undefined" && this.#opts.memory().buffer instanceof SharedArrayBuffer;
 		this.#simd ??= jitSimd();
 		this.#fma ??= this.#simd && jitFma();
+		this.#tail ??= jitTail();
+		// Chaining between modules (kwemu.md) unless KW_JIT_CHAIN=0; module format v2 only with KW_JIT_V2=1.
+		const v2 = hostEnv("KW_JIT_V2") === "1", chain = this.#tail && hostEnv("KW_JIT_CHAIN") !== "0";
 		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0) |
-			(this.#fma ? CAP_FMA : 0);
+			(this.#fma ? CAP_FMA : 0) | (this.#tail ? CAP_TAIL : 0) | (v2 ? CAP_V2 : 0) | (chain ? CAP_CHAIN : 0);
 	}
 
 	compile(ptr: bigint | number, len: bigint | number, slot: number, flags = 0): number {
