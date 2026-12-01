@@ -68,9 +68,9 @@ and rejected designs are in kwemu.md.
   entries of key = word with Rd and Rn cleared, executions, calls from
   compiled code; `KwemuStats.words` from word 501 on; disassemble the
   keys with llvm-mc). `kwemu.Gx` (in JitStats.hb from 100): stores that
-  took the code-page path and those that hit a marked chunk (of them in
-  a wild slot), exec-TLB entries retired by them, wild and marked slots
-  per nursery reset; block-table replacement (`jc.victim`): counting
+  took the code-page path and those that hit a marked chunk, mark
+  evictions, exec-TLB entries retired by them, marked pages and full mark
+  sets per nursery reset; block-table replacement (`jc.victim`): counting
   blocks replaced while the other way was compiled and the progress they
   lost, both ways compiled, the progress halving took; and the
   instructions of blocks counting down by log2 of their progress, with
