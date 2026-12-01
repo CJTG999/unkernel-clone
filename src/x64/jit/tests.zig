@@ -1455,6 +1455,125 @@ test "x64 jit: narrow lazy ALU conditions and carry chains" {
     }
 }
 
+test "x64 jit: byte and word shifts preserve partial aliases and masked counts" {
+    const Form = enum { immediate, one, cl };
+    const counts = [_]u8{ 0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 255 };
+    const values = [_]u64{ 0, 1, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const initial = ms[0].regs;
+        for ([_]u8{ 8, 16 }) |width| for ([_]u8{ 0, 1, 4, 5, 6, 7 }) |kind| for (std.enums.values(Form)) |form| for (counts) |count| {
+            if (form == .one and count != 1) continue;
+            for ([_]u8{ 0, 1, 4, 7 }) |dst| for ([_]u8{ 0, 0x40, 0x41 }) |rex_byte| {
+                const rex = rex_byte != 0;
+                if (rex and (compat or (width == 16 and rex_byte == 0x40))) continue;
+                var code: [8]u8 = undefined;
+                var n: usize = 0;
+                if (width == 16) {
+                    code[n] = 0x66;
+                    n += 1;
+                }
+                if (rex) {
+                    code[n] = rex_byte;
+                    n += 1;
+                }
+                code[n] = (switch (form) {
+                    .immediate => @as(u8, 0xc0),
+                    .one => 0xd0,
+                    .cl => 0xd2,
+                }) | @as(u8, @intFromBool(width == 16));
+                code[n + 1] = 0xc0 | (kind << 3) | dst;
+                n += 2;
+                if (form == .immediate) {
+                    code[n] = count;
+                    n += 1;
+                }
+                code[n] = 0xcc;
+                n += 1;
+                for (&ms) |*m| m.code(0x10000, code[0..n]);
+                const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
+                const op = ms[0].cpu.opArena(@import("../ops.zig").Op)[ms[0].cpu.opIndex(block.op)];
+                if (form != .cl and count & 31 == 0) {
+                    try t.expectEqual(@import("../ops.zig").H.nop, op.h);
+                } else {
+                    try t.expectEqual(if (form == .cl) @import("../ops.zig").H.shift_rc else .shift_ri, op.h);
+                    try t.expectEqual(width, op.sz);
+                }
+                const high = width == 8 and !rex and dst >= 4;
+                const slot = if (high) dst - 4 else dst + (if (rex_byte & 1 != 0) @as(u8, 8) else 0);
+                const shift: u6 = if (high) 8 else 0;
+                const mask: u64 = if (width == 8) 0xff else 0xffff;
+                for (values) |value| for ([_]u64{ 0x246, 0xad7 }) |flags| {
+                    for (&ms) |*m| {
+                        m.regs = initial;
+                        m.regs.rip = 0x10000;
+                        m.regs.rflags = flags;
+                        m.regs.gpr = @splat(0x1234_5678_9abc_def0);
+                        m.regs.gpr[slot] = (m.regs.gpr[slot] & ~(mask << shift)) | ((value & mask) << shift);
+                        if (form == .cl) m.regs.gpr[state.RCX] = (m.regs.gpr[state.RCX] & ~@as(u64, 0xff)) | count;
+                    }
+                    const a = ms[0].run(100);
+                    const b = ms[1].runRef(100);
+                    expectEqMachines(&ms[0], &ms[1], a, b) catch |err| {
+                        std.debug.print("narrow shift compat={} width={} kind={} form={s} count={} dst={} rex={x} value={x} flags={x}\n", .{ compat, width, kind, @tagName(form), count, dst, rex_byte, value, flags });
+                        return err;
+                    };
+                };
+            };
+        };
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
+
+test "x64 jit: narrow shift lazy flags feed every condition and carry chain" {
+    const values = [_]u64{ 0, 1, 0x7f, 0x80, 0x7fff, 0x8000, 0xffff };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const initial = ms[0].regs;
+        for ([_]u8{ 8, 16 }) |width| for ([_]u8{ 0, 1, 4, 5, 6, 7 }) |kind| for ([_]bool{ false, true }) |cl| for ([_]u8{ 0, 1, 2, 8, 16, 31, 32, 255 }) |count| for (0..16) |cc| {
+            var code: [24]u8 = undefined;
+            code[0..2].* = .{ 0x01, 0xda }; // preceding lazy ADD survives a zero count or rotate
+            var n: usize = 2;
+            if (width == 16) {
+                code[n] = 0x66;
+                n += 1;
+            }
+            code[n] = (if (cl) @as(u8, 0xd2) else 0xc0) | @as(u8, @intFromBool(width == 16));
+            code[n + 1] = 0xc0 | (kind << 3) | (if (width == 8) @as(u8, 4) else 0); // AH or AX
+            n += 2;
+            if (!cl) {
+                code[n] = count;
+                n += 1;
+            }
+            code[n..][0..7].* = .{ 0x70 + @as(u8, @intCast(cc)), 5, 0xbf, 0xef, 0xbe, 0xad, 0xde };
+            n += 7;
+            code[n..][0..5].* = .{ 0x10, 0xdb, 0x18, 0xff, 0xcc }; // ADC BL,BL; SBB BH,BH; INT3
+            n += 5;
+            for (&ms) |*m| m.code(0x10000, code[0..n]);
+            for (values) |value| {
+                for (&ms) |*m| {
+                    m.regs = initial;
+                    m.regs.rip = 0x10000;
+                    m.regs.rflags = 0xad7;
+                    m.regs.gpr[state.RAX] = if (width == 8) 0x1234_5678_abcd_00ef | ((value & 0xff) << 8) else 0x1234_5678_abcd_0000 | value;
+                    m.regs.gpr[state.RBX] = if (value & 1 == 0) 0xffff_ffff else 0;
+                    m.regs.gpr[state.RDX] = 1;
+                    m.regs.gpr[state.RCX] = count;
+                }
+                const a = ms[0].run(100);
+                const b = ms[1].runRef(100);
+                expectEqMachines(&ms[0], &ms[1], a, b) catch |err| {
+                    std.debug.print("shift flags compat={} width={} kind={} cl={} count={} cc={} value={x}\n", .{ compat, width, kind, cl, count, cc, value });
+                    return err;
+                };
+            }
+        };
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
+
 test "x64 jit: memory ALU and TEST preserve widths, high bytes and carry" {
     const values = [_]u64{ 0, 1, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff, 0x8000_0000, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff };
     const Form = enum { mem_reg, reg_mem, immediate, short_immediate, test_reg, test_immediate };

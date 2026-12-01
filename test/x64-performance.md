@@ -406,8 +406,69 @@ still take 4,709,927 reference steps. The two largest remaining generic
 families are byte SHR with an immediate count (5,255,971) and count one
 (875,980). Profiler samples still expose generic dispatch and decoding.
 These counts guide the next investigation; the run's timings are excluded
-because application diagnostics ran concurrently. An isolated timing
-comparison for memory arithmetic remains outstanding.
+because application diagnostics ran concurrently. A later isolated
+five-round comparison measures CoreMark at 3414.48 ms before memory
+arithmetic and 1887.09 ms afterward. x64 interpreter JIT time falls from
+247.16 to 110.48 ms, and i386 from 407.97 to 189.95 ms. The same comparison
+retains regressions: x64 decoded fib rises from 815.40 to 834.45 ms and
+i386 JIT FP from 285.95 to 291.44 ms. Full application acceptance remains
+outstanding.
+
+## Narrow register shifts and rotations
+
+Decode and compile byte/word SHL/SAL, SHR, SAR, ROL and ROR, including
+immediate, count-one and CL forms, high bytes and REX aliases. Latch CL
+before an aliased destination changes. Preserve zero masked counts,
+nonzero full-width rotations, partial registers and the reference's
+choices for undefined flags and oversized counts. Constant shifts defer
+SZAP while keeping CF/OF exact; variable shifts and rotates preserve the
+incoming flags whenever required. Memory shifts and RCL/RCR still use
+the existing reference path.
+
+Keep narrow execution in a separate helper and retain the original
+specialized 32/64-bit rotations. Generalizing all widths in the central
+decoded dispatcher increased decoded x64 SHA from 257.97 to 278.41 ms,
+with unchanged retirement, decode and cache counts. Profiles locate the
+extra time in `runOps`. A separate five-round comparison after separating
+the narrow helper gives the complete table below (ms). All samples pass
+the physical output, retirement-count and host-JIT checks.
+
+| Workload | Memory decoded | Narrow decoded | Memory JIT | Narrow JIT |
+| --- | ---: | ---: | ---: | ---: |
+| x64 mem 2 | 66.35 | 66.39 | 13.76 | 14.10 |
+| x64 fib 34 | 836.30 | 834.54 | 126.54 | 126.61 |
+| x64 sha 1 | 258.86 | 261.35 | 27.48 | 27.69 |
+| x64 interp 5 | 473.14 | 473.42 | 112.49 | 112.96 |
+| x64 fp 1 | 43.61 | 43.75 | 19.24 | 19.43 |
+| x64 fp 8 | 320.22 | 319.32 | 82.51 | 82.40 |
+| i386 mem 2 | 372.62 | 375.06 | 237.40 | 238.43 |
+| i386 fib 34 | 936.55 | 936.86 | 225.40 | 224.93 |
+| i386 sha 1 | 360.54 | 366.83 | 133.27 | 132.94 |
+| i386 interp 5 | 545.93 | 546.71 | 183.53 | 186.51 |
+| i386 fp 1 | 299.82 | 302.63 | 288.85 | 290.62 |
+
+CoreMark in that batch falls from 1851.27 to 1572.50 ms. Separating the
+helper recovers most of the initial decoded SHA regression, but the table
+retains smaller decoded SHA, i386 FP and i386 JIT interpreter regressions.
+These results do not establish the Box64 target.
+
+Two new differentials cover all widths, aliases, count forms, edge counts,
+all 16 conditions and ADC/SBB carry chains after a lazy producer. The
+physical integer guest adds low/high-byte shifts and rotates for every
+CL value, retaining its existing cases and defined-flag masks. Normal and
+atomics x86 builds pass 210 physical comparisons and 63 JIT units per
+SIMD configuration; A64 builds pass 77 comparisons and 140 JIT units with
+one expected skip per SIMD configuration.
+
+The current kernel matrix is 76/79: two wakeup-placement assertions and
+one A64 vregs assertion requiring an involuntary preemption fail, with
+no incorrect computed values or register-content report. An isolated,
+serial control alternates three rounds of the original and modified
+kernels over UP64 JIT/no-JIT, x86 SMP2 JIT/no-JIT and A64 SMP4. The original
+passes 15/15; the modified kernel passes 13/15, failing x86 SMP2 wakeup
+placement twice. This controlled difference remains unresolved and cannot
+be attributed to concurrent build load. The original assertions remain
+intact; the earlier passing matrices do not establish that it is harmless.
 
 ## Shared region ISA identity
 

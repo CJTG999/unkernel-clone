@@ -110,7 +110,9 @@ static struct result name(uintptr_t a,uintptr_t count,uintptr_t initial){ \
 #define SHIFTS(suf,mod) \
 SHIFT(shl##suf,"shl" #suf,mod) SHIFT(shr##suf,"shr" #suf,mod) SHIFT(sar##suf,"sar" #suf,mod) \
 SHIFT(rol##suf,"rol" #suf,mod) SHIFT(ror##suf,"ror" #suf,mod) SHIFT(rcl##suf,"rcl" #suf,mod) SHIFT(rcr##suf,"rcr" #suf,mod)
-SHIFTS(w,"w") SHIFTS(l,"k")
+SHIFTS(b,"b") SHIFTS(w,"w") SHIFTS(l,"k")
+SHIFT(shlh,"shlb","h") SHIFT(shrh,"shrb","h") SHIFT(sarh,"sarb","h")
+SHIFT(rolh,"rolb","h") SHIFT(rorh,"rorb","h") SHIFT(rclh,"rclb","h") SHIFT(rcrh,"rcrb","h")
 #ifdef __x86_64__
 SHIFTS(q,"q")
 #endif
@@ -123,11 +125,11 @@ static const struct {const char *name;wide_op fn;unsigned bits;} wide_cases[]={
 #endif
 #undef ENTRY
 };
-static const struct {const char *name;wide_op fn;unsigned bits,kind;} shift_cases[]={
-#define SHIFT_ENTRIES(suf,bits) {"shl" #suf,shl##suf,bits,0},{"shr" #suf,shr##suf,bits,1},{"sar" #suf,sar##suf,bits,2},{"rol" #suf,rol##suf,bits,3},{"ror" #suf,ror##suf,bits,4},{"rcl" #suf,rcl##suf,bits,5},{"rcr" #suf,rcr##suf,bits,6},
-    SHIFT_ENTRIES(w,16) SHIFT_ENTRIES(l,32)
+static const struct {const char *name;wide_op fn;unsigned bits,kind,high;} shift_cases[]={
+#define SHIFT_ENTRIES(suf,bits,high) {"shl" #suf,shl##suf,bits,0,high},{"shr" #suf,shr##suf,bits,1,high},{"sar" #suf,sar##suf,bits,2,high},{"rol" #suf,rol##suf,bits,3,high},{"ror" #suf,ror##suf,bits,4,high},{"rcl" #suf,rcl##suf,bits,5,high},{"rcr" #suf,rcr##suf,bits,6,high},
+    SHIFT_ENTRIES(b,8,0) SHIFT_ENTRIES(h,8,1) SHIFT_ENTRIES(w,16,0) SHIFT_ENTRIES(l,32,0)
 #ifdef __x86_64__
-    SHIFT_ENTRIES(q,64)
+    SHIFT_ENTRIES(q,64,0)
 #endif
 };
 static uint64_t wide_count,shift_count;
@@ -153,6 +155,7 @@ static void wider_audit(void){
         const unsigned bits=shift_cases[i].bits,kind=shift_cases[i].kind;
         for(unsigned j=0;j<n;j++)for(unsigned raw=0;raw<256;raw++)for(unsigned carry=0;carry<2;carry++){
             uintptr_t a=values[j];if(bits==16)a=(SENTINEL & ~(uintptr_t)0xffff)|(a & 0xffff);
+            if(bits==8){unsigned shift=shift_cases[i].high?8:0;a=(SENTINEL & ~((uintptr_t)255<<shift))|((a & 255)<<shift);}
             const unsigned cnt=raw & (bits==64?63:31);
             uintptr_t defined;
             if(!cnt)defined=0x8d5;

@@ -480,28 +480,30 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = false,
                 };
             },
-            0xc1, 0xd1, 0xd3 => if (insn.isReg() and (insn.op_size == 32 or insn.op_size == 64)) {
+            0xc0, 0xc1, 0xd0, 0xd1, 0xd2, 0xd3 => if (insn.isReg()) {
+                const size: u8 = if (insn.op & 1 == 0) 8 else insn.op_size;
+                const dst = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else @as(u8, insn.rmField());
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
                 if (sub <= 1 or sub >= 4) {
                     // 0/1/2: SHL/SHR/SAR; 3/4: ROL/ROR. Rotates preserve
                     // SZAP, unlike shifts; both mask the count to 5/6 bits.
                     const kind: u8 = if (sub <= 1) 3 + @as(u8, sub) else if (sub == 5) 1 else if (sub == 7) 2 else 0;
-                    if (insn.op == 0xd3) {
+                    if (insn.op == 0xd2 or insn.op == 0xd3) {
                         return .{
-                            .op = .{ .h = .shift_rc, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = kind, .off = off },
+                            .op = .{ .h = .shift_rc, .d = dst, .sz = size, .len = insn.len, .aux = kind, .off = off },
                             .ends = false,
                         };
                     }
-                    const raw_cnt: u8 = if (insn.op == 0xd1) 1 else @truncate(insn.imm);
-                    const cnt = raw_cnt & (if (insn.op_size == 64) @as(u8, 63) else @as(u8, 31));
+                    const raw_cnt: u8 = if (insn.op == 0xd0 or insn.op == 0xd1) 1 else @truncate(insn.imm);
+                    const cnt = raw_cnt & (if (size == 64) @as(u8, 63) else @as(u8, 31));
                     if (cnt == 0) {
-                        return .{ .op = if (insn.op_size == 32)
+                        return .{ .op = if (size == 32)
                             .{ .h = .mov_rr, .d = insn.rmField(), .e = insn.rmField(), .sz = 32, .len = insn.len, .off = off }
                         else
                             .{ .h = .nop, .len = insn.len, .off = off }, .ends = false };
                     }
                     return .{
-                        .op = .{ .h = .shift_ri, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = kind, .off = off, .imm = cnt },
+                        .op = .{ .h = .shift_ri, .d = dst, .sz = size, .len = insn.len, .aux = kind, .off = off, .imm = cnt },
                         .ends = false,
                     };
                 }

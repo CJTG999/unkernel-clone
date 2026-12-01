@@ -186,6 +186,7 @@ fn branchTarget(s: c.St, op: Op) c.Error!u64 {
 }
 
 inline fn execShiftOp(r: *Regs, op_d: u8, kind: u8, size: u8, raw_cnt: u64) void {
+    if (size < 32) return execNarrowShiftOp(r, op_d, kind, size, raw_cnt);
     const mask_cnt: u64 = if (size == 64) 63 else 31;
     const count: u8 = @intCast(raw_cnt & mask_cnt);
     if (count == 0) {
@@ -225,6 +226,75 @@ inline fn execShiftOp(r: *Regs, op_d: u8, kind: u8, size: u8, raw_cnt: u64) void
             cf = ((v >> @intCast(count - 1)) & 1) != 0;
             const sx = sextVal(v, size);
             v = @as(u64, @bitCast(@as(i64, @bitCast(sx)) >> sh)) & m;
+        },
+    }
+    writeGprSized(r, op_d, size, v);
+    var f = r.rflags & ~(c.CF | c.OF | c.SF | c.ZF | c.PF | c.AF);
+    if (cf) f |= c.CF;
+    if (count == 1 and of) f |= c.OF;
+    if (v == 0) f |= c.ZF;
+    if ((v & sb) != 0) f |= c.SF;
+    f |= c.parity8(@truncate(v));
+    r.rflags = f;
+}
+
+// Keep narrow alias and oversized-count handling out of the wide shift
+// and central dispatch code. Those paths retain their specialized rotates.
+noinline fn execNarrowShiftOp(r: *Regs, op_d: u8, kind: u8, size: u8, raw_cnt: u64) void {
+    std.debug.assert(size == 8 or size == 16);
+    const count: u8 = @intCast(raw_cnt & 31);
+    if (count == 0) return;
+    if (kind >= 3) {
+        const old = readGprCode(r, op_d) & widthMask(size);
+        const turn = count % size;
+        const v = if (turn == 0) old else blk: {
+            const sh: u6 = @intCast(turn);
+            const other: u6 = @intCast(size - turn);
+            break :blk (if (kind == 3) (old << sh) | (old >> other) else (old >> sh) | (old << other)) & widthMask(size);
+        };
+        writeGprSized(r, op_d, size, v);
+        const cf = if (kind == 3) (v & 1) else (v >> @intCast(size - 1));
+        const of = if (kind == 3) (v >> @intCast(size - 1)) ^ cf else (v >> @intCast(size - 1)) ^ (v >> @intCast(size - 2));
+        r.rflags = (r.rflags & ~(c.CF | c.OF)) | cf | (if (count == 1) (of & 1) << 11 else 0);
+        return;
+    }
+    const m = widthMask(size);
+    const sb = signBit(size);
+    var v = readGprCode(r, op_d) & m;
+    var cf = false;
+    var of = false;
+    const sh: u6 = @intCast(count);
+    switch (kind) {
+        0 => {
+            if (count >= size) {
+                cf = count == size and (v & 1) != 0;
+                v = 0;
+            } else {
+                cf = ((v >> @intCast(size - count)) & 1) != 0;
+                v = (v << sh) & m;
+            }
+            of = ((v & sb) != 0) != cf;
+        },
+        1 => {
+            of = (v & sb) != 0;
+            if (count >= size) {
+                cf = count == size and (v & sb) != 0;
+                v = 0;
+            } else {
+                cf = ((v >> @intCast(count - 1)) & 1) != 0;
+                v = v >> sh;
+            }
+        },
+        else => {
+            of = false;
+            if (count >= size) {
+                cf = (v & sb) != 0;
+                v = if (cf) m else 0;
+            } else {
+                cf = ((v >> @intCast(count - 1)) & 1) != 0;
+                const sx = sextVal(v, size);
+                v = @as(u64, @bitCast(@as(i64, @bitCast(sx)) >> sh)) & m;
+            }
         },
     }
     writeGprSized(r, op_d, size, v);

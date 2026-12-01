@@ -34,12 +34,12 @@ pub const kinds = [_]H{
     .bit_r,
 };
 
-pub const FlagKind = enum { exact, add8, add16, add32, add64, sub8, sub16, sub32, sub64, logic8, logic16, logic32, logic64 };
+pub const FlagKind = enum { exact, add8, add16, add32, add64, sub8, sub16, sub32, sub64, logic8, logic16, logic32, logic64, shift8, shift16 };
 
 fn flagSize(kind: FlagKind) u8 {
     return switch (kind) {
-        .add8, .sub8, .logic8 => 8,
-        .add16, .sub16, .logic16 => 16,
+        .add8, .sub8, .logic8, .shift8 => 8,
+        .add16, .sub16, .logic16, .shift16 => 16,
         .add32, .sub32, .logic32 => 32,
         else => 64,
     };
@@ -112,6 +112,7 @@ const lt5 = cm.l_t + 5;
 
 const mask_6flags: u64 = ~(state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF);
 const mask_5flags: u64 = ~(state.PF | state.AF | state.ZF | state.SF | state.OF);
+const mask_4flags: u64 = ~(state.PF | state.AF | state.ZF | state.SF);
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
@@ -217,7 +218,9 @@ pub fn sync(e: *Emit) void {
     const k = e.x.alu.kind;
     if (k == .exact) return;
     e.get(cm.l_rflags);
-    e.k64(if (e.x.alu.cf_kept) mask_5flags else mask_6flags);
+    // Narrow immediate shifts already hold CF and OF in rflags; only
+    // parity, auxiliary carry, zero and sign remain deferred.
+    e.k64(if (k == .shift8 or k == .shift16) mask_4flags else if (e.x.alu.cf_kept) mask_5flags else mask_6flags);
     e.op(W.i64_and);
 
     if (!e.x.alu.cf_kept) {
@@ -237,6 +240,7 @@ pub fn sync(e: *Emit) void {
                 e.op(W.i64_or);
             },
             .logic8, .logic16, .logic32, .logic64, .exact => {},
+            .shift8, .shift16 => unreachable, // CF is always kept for these kinds
         }
     }
 
@@ -263,7 +267,7 @@ pub fn sync(e: *Emit) void {
             e.op(W.i64_and);
             e.op(W.i64_or);
         },
-        .logic8, .logic16, .logic32, .logic64, .exact => {},
+        .logic8, .logic16, .logic32, .logic64, .shift8, .shift16, .exact => {},
     }
 
     e.get(l_res);
@@ -320,7 +324,7 @@ pub fn sync(e: *Emit) void {
             e.op(W.i64_and);
             e.op(W.i64_or);
         },
-        .logic8, .logic16, .logic32, .logic64, .exact => {},
+        .logic8, .logic16, .logic32, .logic64, .shift8, .shift16, .exact => {},
     }
 
     e.set(cm.l_rflags);
@@ -358,6 +362,7 @@ fn pushCf(e: *Emit) void {
             e.op(W.i64_lt_u);
         },
         .logic8, .logic16, .logic32, .logic64 => e.k32(0),
+        .shift8, .shift16 => unreachable, // handled by cf_kept above
         .exact => unreachable,
     }
 }
@@ -673,7 +678,7 @@ fn emitAluDest(e: *Emit, opk: u3, size: u8, dst: AluDest, rhs_imm: ?u64, rhs_reg
     }
 }
 
-fn emitLogicPzs(e: *Emit, is_32: bool) void {
+fn emitLogicPzs(e: *Emit, size: u8) void {
     e.get(l_res);
     e.k64(0xff);
     e.op(W.i64_and);
@@ -694,14 +699,146 @@ fn emitLogicPzs(e: *Emit, is_32: bool) void {
     e.op(W.i64_or);
 
     e.get(l_res);
-    e.k64(if (is_32) 24 else 56);
+    e.k64(size - 8);
     e.op(W.i64_shr_u);
     e.k64(0x80);
     e.op(W.i64_and);
     e.op(W.i64_or);
 }
 
+fn narrowCount(e: *Emit, immediate: ?u64) void {
+    if (immediate) |count| e.k64(count) else e.get(lt1);
+}
+
+fn narrowOverflow(e: *Emit, kind: u8, size: u8) void {
+    e.get(if (kind == 1) lt0 else l_res);
+    e.k64(size - 1);
+    e.op(W.i64_shr_u);
+    if (kind == 0 or kind == 3) {
+        e.get(l_cf);
+        e.op(W.i64_xor);
+    } else if (kind == 4) {
+        e.get(l_res);
+        e.k64(size - 2);
+        e.op(W.i64_shr_u);
+        e.op(W.i64_xor);
+    }
+    e.k64(1);
+    e.op(W.i64_and);
+    e.k64(11);
+    e.op(W.i64_shl);
+}
+
+fn emitNarrowShift(e: *Emit, dst: u8, kind: u8, size: u8, immediate: ?u64) void {
+    std.debug.assert(size == 8 or size == 16);
+    // Rotates retain SZAP. A variable zero count retains all flags, so
+    // materialize the incoming state before either path can reuse locals.
+    if (kind >= 3 or immediate == null) exactNow(e);
+    if (immediate == null) {
+        e.get(cm.localGpr(state.RCX));
+        e.k64(31);
+        e.op(W.i64_and);
+        e.tee(lt1);
+        e.op(W.i64_eqz);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
+    }
+    getSized(e, dst, size);
+    if (kind == 2) {
+        e.k64(64 - size);
+        e.op(W.i64_shl);
+        e.k64(64 - size);
+        e.op(W.i64_shr_s);
+    }
+    e.set(lt0);
+    if (kind >= 3) {
+        narrowCount(e, immediate);
+        e.k64(size - 1);
+        e.op(W.i64_and);
+        e.set(lt2);
+        e.get(lt0);
+        e.get(lt2);
+        e.op(if (kind == 3) W.i64_shl else W.i64_shr_u);
+        e.get(lt0);
+        e.k64(size);
+        e.get(lt2);
+        e.op(W.i64_sub);
+        e.op(if (kind == 3) W.i64_shr_u else W.i64_shl);
+        e.op(W.i64_or);
+    } else {
+        e.get(lt0);
+        narrowCount(e, immediate);
+        e.op(if (kind == 0) W.i64_shl else if (kind == 1) W.i64_shr_u else W.i64_shr_s);
+    }
+    e.k64(widthMask(size));
+    e.op(W.i64_and);
+    e.tee(l_res);
+    cm.setGprSized(e, dst, size);
+
+    if (kind >= 3) {
+        e.get(l_res);
+        if (kind == 4) {
+            e.k64(size - 1);
+            e.op(W.i64_shr_u);
+        }
+    } else if (kind == 0 and immediate != null and immediate.? > size) {
+        e.k64(0);
+    } else {
+        e.get(lt0);
+        if (kind == 0) {
+            e.k64(size);
+            narrowCount(e, immediate);
+            e.op(W.i64_sub);
+            // For counts above the width, Wasm wraps this negative shift
+            // to [41,63]. An 8/16-bit input then contributes zero carry.
+        } else {
+            narrowCount(e, immediate);
+            e.k64(1);
+            e.op(W.i64_sub);
+        }
+        e.op(W.i64_shr_u);
+    }
+    e.k64(1);
+    e.op(W.i64_and);
+    e.set(l_cf);
+    e.get(cm.l_rflags);
+    e.k64(~@as(u64, state.CF | state.OF));
+    e.op(W.i64_and);
+    e.get(l_cf);
+    e.op(W.i64_or);
+    if (kind != 2 and immediate != null and immediate.? == 1) {
+        narrowOverflow(e, kind, size);
+        e.op(W.i64_or);
+    }
+    e.set(cm.l_rflags);
+    if (kind != 2 and immediate == null) {
+        e.get(lt1);
+        e.k64(1);
+        e.op(W.i64_eq);
+        e.open(W.@"if", W.void_t);
+        e.get(cm.l_rflags);
+        narrowOverflow(e, kind, size);
+        e.op(W.i64_or);
+        e.set(cm.l_rflags);
+        e.close();
+    }
+    if (kind < 3) {
+        if (immediate != null) {
+            e.x.alu.kind = if (size == 8) .shift8 else .shift16;
+            e.x.alu.cf_kept = true;
+        } else {
+            e.get(cm.l_rflags);
+            e.k64(mask_4flags);
+            e.op(W.i64_and);
+            emitLogicPzs(e, size);
+            e.set(cm.l_rflags);
+        }
+    }
+    if (immediate == null) e.close();
+}
+
 fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
+    if (size < 32) return emitNarrowShift(e, dst_reg, kind, size, cnt_imm);
     if (kind >= 3) return emitRotate(e, dst_reg, kind == 4, size, cnt_imm);
     const is_32 = size == 32;
     const sh_mask: u64 = if (is_32) 31 else 63;
@@ -795,7 +932,7 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
                 },
                 else => {},
             }
-            emitLogicPzs(e, is_32);
+            emitLogicPzs(e, size);
             e.set(cm.l_rflags);
             e.x.alu.kind = .exact;
             e.x.alu.cf_kept = false;
@@ -923,7 +1060,7 @@ fn emitShiftCnt(e: *Emit, dst_reg: u8, kind: u8, size: u8, cnt_imm: ?u64) void {
         e.op(W.i64_or);
     }
 
-    emitLogicPzs(e, is_32);
+    emitLogicPzs(e, size);
 
     e.set(cm.l_rflags);
     e.close();
