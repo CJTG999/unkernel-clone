@@ -130,6 +130,16 @@ async function waitEvent(events: string[], ev: string, ms = 60000) {
 	}
 }
 
+/**
+ * Tests that `ownerThread()` defers to their own suite after the concurrent one, where they run alongside each other
+ * only: worker-mode capture from a source on this thread (sound in's read(), the camera's read()). The worker records
+ * silence or a black frame wherever this thread answers late, and with the whole suite at once it runs every inline
+ * kernel: there a source on it fell 200 ms or more behind (2026-12-01).
+ */
+const ownerThreadTests: Array<() => void> = [];
+/** Registers `register`'s test now, or with a source on this thread (`onThread`) after the concurrent suite. */
+const ownerThread = (onThread: boolean, register: () => void) => (onThread ? void ownerThreadTests.push(register) : register());
+
 describe("api", { concurrency: CONCURRENCY }, () => {
 	// Powering off with exit code 0 is checked by the display, data disk, jit and device tests.
 	for (const { worker, shared, name, transport } of TRANSPORTS) describe(`createKernel() with no devices, one kernel (${spec}, ${name})`, { concurrency: 1 }, () => {
@@ -537,7 +547,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		const st = vm.stats().soundIn; // in a worker: its last report, at the exit
 		assert.ok(st && st.opens === 2 && st.starts === 2 && st.frames >= 12000 + 4000, JSON.stringify(st));
 	};
-	for (const { worker, shared, name } of TRANSPORTS) test(`sound in: a guest records the source's samples through ALSA hw:0,0 and /dev/dsp (read(), ${name})`, { skip: noCaptureTools }, async (t) => {
+	for (const { worker, shared, name } of TRANSPORTS) ownerThread(worker, () => test(`sound in: a guest records the source's samples through ALSA hw:0,0 and /dev/dsp (read(), ${name})`, { skip: noCaptureTools }, async (t) => {
 		const events: string[] = [];
 		let pos = 0;
 		await captureRoundTrip(t, {
@@ -553,7 +563,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 				},
 			},
 		}, events, !worker);
-	});
+	}));
 	for (const { worker, name } of MODES) test(`sound in: a producer on its own clock writes the capture ring (onRing, ${name})`, { skip: noCaptureTools }, async (t) => {
 		const events: string[] = [];
 		let producer: Worker | undefined, started: Promise<unknown> | undefined;
@@ -636,7 +646,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		// ones skip, never rush), so only the first frame's lateness shortens the span, by less than an interval.
 		assert.ok(frames.at(-1)!.ms >= (frames.at(-1)!.seq - frames[0]!.seq - 1) * 1000 / fps * 0.95, `${frames.at(-1)!.ms} ms for ${count} frames at ${fps} fps`);
 	};
-	for (const { worker, shared, name } of TRANSPORTS) test(`camera: a guest captures the source's frames through V4L2 /dev/video0, I420, NV12 and YUYV (${name})`, { skip: noCaptureTools }, async (t) => {
+	for (const { worker, shared, name } of TRANSPORTS) ownerThread(worker, () => test(`camera: a guest captures the source's frames through V4L2 /dev/video0, I420, NV12 and YUYV (${name})`, { skip: noCaptureTools }, async (t) => {
 		const made = new Map<string, number>();
 		const streams: string[] = [];
 		const src = sdk.patternSource((n, frame) => made.set(fnv1a(frame), n));
@@ -666,7 +676,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		const st = vm.stats().camera;
 		assert.ok(st && st.starts === 4 && st.stops === 4 && st.frames >= 31 && (worker || st.blackFrames === 0), JSON.stringify(st));
 		assert.deepEqual(vm.camera, { format: null });
-	});
+	}));
 	test("camera: without a picture the guest gets black frames at its rate; without the option no /dev/video0", { skip: noCaptureTools }, async (t) => {
 		const vm = await boot(t, { log: () => {}, disks: [], camera: true });
 		const r = await vm.exec("sh", ["-c", "kwcap nv12 320 240 10 5"], { timeout: 120000 });
@@ -3317,6 +3327,10 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		await assert.rejects(boot(t, { kernel: up, cpus: 2, vsock: false, restore: snapSmp, log: () => {} }), /the snapshot has 2 CPUs, this machine has 1/);
 	});
 
+});
+
+describe("api: worker-mode capture from a source on this thread, after the concurrent suite", { concurrency: CONCURRENCY }, () => {
+	for (const register of ownerThreadTests) register();
 });
 
 // Not with the others: it replaces WebAssembly.Memory, which every boot uses.
