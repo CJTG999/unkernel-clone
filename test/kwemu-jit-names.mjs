@@ -31,7 +31,7 @@ WebAssembly.Module = new Proxy(original, {
     const source = args[0];
     const raw = Buffer.from(ArrayBuffer.isView(source)
       ? Buffer.from(source.buffer, source.byteOffset, source.byteLength) : Buffer.from(source));
-    let at = 8, count = 0;
+    let at = 8, count = 0, entry = false;
     const read = () => {
       let value = 0, scale = 1, byte;
       do {
@@ -46,9 +46,18 @@ WebAssembly.Module = new Proxy(original, {
       const id = raw[at++], size = read(), end = at + size;
       if (end > raw.length) throw new Error("truncated section payload");
       if (id === 3) count = read();
+      if (id === 7 && read() === 1) {
+        const length = read(), nameEnd = at + length;
+        if (nameEnd >= end) throw new Error("truncated export name");
+        const name = raw.toString("utf8", at, nameEnd);
+        at = nameEnd;
+        entry = name === "f" && raw[at] === 0;
+      }
       at = end;
     }
-    if (!count) return Reflect.construct(target, args, newTarget);
+    // The emitter exports only function f. Leave other modules alone:
+    // Node's TypeScript loader also constructs a Wasm module synchronously.
+    if (!count || !entry) return Reflect.construct(target, args, newTarget);
     const sha256 = createHash("sha256").update(raw).digest("hex");
     const names = [...leb(count)];
     for (let i = 0; i < count; i++) names.push(...leb(i), ...str(`kwjit_${sha256}_${i}`));
