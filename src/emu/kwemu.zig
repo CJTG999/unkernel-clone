@@ -238,6 +238,46 @@ pub inline fn count(cpu: *Cpu, comptime field: []const u8, n: u64) void {
     if (stats_on) @field(cpu.priv.stats, field) += n;
 }
 
+/// -Dkwemu-stats: block-cache counters in the unused tail of JitStats.hb
+/// (`Gx.base + i`, past every op kind and before jitcore's `Cx`).
+pub const Gx = struct {
+    pub const base = 100;
+    /// Stores that took the code-page path (`codeStore`), those that hit a
+    /// marked chunk (exec generations retired, the block ended), of these
+    /// the ones in a wild mark slot, and exec-TLB entries retired.
+    pub const cs_calls = 0;
+    pub const cs_hits = 1;
+    pub const cs_hits_wild = 2;
+    pub const cs_retired = 3;
+    /// Per nursery reset (summed): mark slots that were wild / held a mask.
+    pub const wild_at_reset = 4;
+    pub const marked_at_reset = 5;
+    /// Block-table replacement (jitcore `victim`): a counting block lost its
+    /// way to a new block while the other way was compiled, and the
+    /// progress it lost; both ways compiled (a compiled block replaced);
+    /// survivors halved and the progress halving took.
+    pub const v_by_compiled = 6;
+    pub const v_by_compiled_lost = 7;
+    pub const v_both_compiled = 8;
+    pub const v_halved = 9;
+    pub const v_halved_lost = 10;
+    /// retireAll calls; IC IVAU (icInvalidate) calls.
+    pub const retire_all = 11;
+    pub const ic_inval = 12;
+    /// Interpreted instructions of blocks counting down, by log2 of the
+    /// progress the block had made (`cd_n` buckets; A64 tier.zig
+    /// countdownHist), and blocks whose progress crossed 2^15 / 2^16.
+    pub const cross15 = 13;
+    pub const cross16 = 14;
+    pub const cd_hist = 15;
+    pub const cd_n = 20;
+    pub const end = cd_hist + cd_n;
+};
+
+pub inline fn gx(cpu: *Cpu, i: usize, n: u64) void {
+    if (stats_on) cpu.priv.stats.jit.hb[Gx.base + i] += n;
+}
+
 /// Emulator-private part of struct kw_cpu.
 const Priv = extern struct {
     hart: core.Hart,
@@ -345,6 +385,7 @@ pub const Cpu = extern struct {
     /// stays in the arena, so blocks that did not change cost one compare
     /// of their raw words.
     pub fn retireAll(self: *Cpu) void {
+        gx(self, Gx.retire_all, 1);
         for (&self.priv.tlb_x) |*e| {
             if (e.gen != 0) e.gen = self.newGen();
         }
@@ -359,6 +400,7 @@ pub const Cpu = extern struct {
     /// (an unmapped va has no decoded code that could still be trusted: its
     /// unmap was flushed).
     pub fn icInvalidate(self: *Cpu, va: u64) void {
+        gx(self, Gx.ic_inval, 1);
         const vpn = va >> page_shift;
         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
             if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
@@ -594,13 +636,18 @@ pub const Cpu = extern struct {
     noinline fn codeStore(self: *Cpu, host: u64, len: u64) bool {
         const page = host & ~page_mask;
         const m = self.markSlot(page);
+        gx(self, Gx.cs_calls, 1);
         if (m.key != page | 1 and m.key != mark_wild) return false;
         const bits = chunkMask(host & page_mask, len);
         if (m.mask & bits != 0) {
+            gx(self, Gx.cs_hits, 1);
+            if (m.key == mark_wild) gx(self, Gx.cs_hits_wild, 1);
             m.mask &= ~bits;
             for (&self.priv.tlb_x) |*e| {
-                if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
+                if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page)) {
+                    gx(self, Gx.cs_retired, 1);
                     e.gen = self.newGen();
+                }
             }
             self.priv.smc = 1;
         }
@@ -641,6 +688,10 @@ pub const Cpu = extern struct {
     noinline fn resetNursery(self: *Cpu) void {
         count(self, "resets", 1);
         if (stats_on) a64_tier.axReset(self);
+        if (stats_on) for (&self.priv.marks) |m| {
+            if (m.mask != 0) gx(self, Gx.marked_at_reset, 1);
+            if (m.mask != 0 and m.key == mark_wild) gx(self, Gx.wild_at_reset, 1);
+        };
         // Code marks are rebuilt from the blocks whose ops stay: only
         // tenured blocks can still be valid.
         self.clearMarks();
