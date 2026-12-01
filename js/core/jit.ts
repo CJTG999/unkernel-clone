@@ -12,7 +12,8 @@
 //                                    shared memory, bit 4 the kernel's table
 //                                    is offered as env.table
 //                                    (always, here), bit 5 the engine
-//                                    compiles fixed-width SIMD (v128)
+//                                    compiles fixed-width SIMD (v128), bit 6
+//                                    its relaxed multiply-adds are fused
 //   kw_host_jit_compile(ptr, len, slot, flags) -> i32
 //                                    compile the module at ptr (it imports
 //                                    env.memory and maybe env.table, exports
@@ -175,6 +176,35 @@ export function jitSimd(): boolean {
 		return false;
 	}
 }
+/** The engine's relaxed_madd/relaxed_nmadd (f32x4, f64x2) are fused: kwemu may emit them for fused multiply-adds. */
+const CAP_FMA = 64;
+/** A probe function: lane 0 of relaxed op `op` over its three scalar parameters splatted (t: 0x7c f64, 0x7d f32). */
+function fmaBody(t: number, op: number): number[] {
+	const splat = t === 0x7c ? 0x14 : 0x13, lane = t === 0x7c ? 0x21 : 0x1f;
+	const b = [0, 0x20, 0, 0xfd, splat, 0x20, 1, 0xfd, splat, 0x20, 2, 0xfd, splat, 0xfd, op, 2, 0xfd, lane, 0, 0x0b];
+	return [b.length, ...b];
+}
+/** Exports a (f64x2.relaxed_madd), b (f64x2.relaxed_nmadd), c (f32x4.relaxed_madd), d (f32x4.relaxed_nmadd). */
+const FMA_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 15, 2, 0x60, 3, 0x7c, 0x7c, 0x7c, 1, 0x7c, 0x60, 3, 0x7d, 0x7d, 0x7d, 1, 0x7d,
+	3, 5, 4, 0, 0, 1, 1, 7, 17, 4, 1, 97, 0, 0, 1, 98, 0, 1, 1, 99, 0, 2, 1, 100, 0, 3,
+	10, 85, 4, ...fmaBody(0x7c, 0x87), ...fmaBody(0x7c, 0x88), ...fmaBody(0x7d, 0x85), ...fmaBody(0x7d, 0x86)]);
+type Fma3 = (x: number, y: number, z: number) => number;
+/**
+ * Whether this engine compiles relaxed SIMD and its multiply-adds are fused
+ * here (cap bit 6). The spec allows a separate multiply and add (V8 on an
+ * x86-64 without FMA3, Safari has no relaxed SIMD at all), so it computes
+ * x * x - y with operands whose fused result (2^-54, 2^-24) differs from the
+ * unfused one (0).
+ */
+export function jitFma(): boolean {
+	try {
+		const { a, b, c, d } = new WebAssembly.Instance(new WebAssembly.Module(FMA_PROBE)).exports as Record<string, Fma3>;
+		const x = 1 + 2 ** -27, y = 1 + 2 ** -26, fx = 1 + 2 ** -12, fy = 1 + 2 ** -11;
+		return a!(x, x, -y) === 2 ** -54 && b!(x, x, y) === -(2 ** -54) && c!(fx, fx, -fy) === 2 ** -24 && d!(fx, fx, fy) === -(2 ** -24);
+	} catch {
+		return false;
+	}
+}
 /** kw_host_jit_compile flags bit 0: f(x, 0, irqp, jl) returns 0 at once. */
 const WARM = 1;
 /** kwemu's emit buffer is 32 KiB; anything much larger is not from kwemu. */
@@ -225,6 +255,8 @@ export class JitHost {
 	#cpuOfBuf: ((buf: bigint) => bigint) | undefined;
 	/** The engine compiles SIMD (asked once, at the first kw_host_jit_caps). */
 	#simd: boolean | undefined;
+	/** Its relaxed multiply-adds are fused (asked like #simd). */
+	#fma: boolean | undefined;
 	#buf: number | undefined;
 
 	constructor(opts: JitHostOptions) {
@@ -305,7 +337,9 @@ export class JitHost {
 		}
 		const shared = typeof SharedArrayBuffer !== "undefined" && this.#opts.memory().buffer instanceof SharedArrayBuffer;
 		this.#simd ??= jitSimd();
-		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0);
+		this.#fma ??= this.#simd && jitFma();
+		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0) |
+			(this.#fma ? CAP_FMA : 0);
 	}
 
 	compile(ptr: bigint | number, len: bigint | number, slot: number, flags = 0): number {

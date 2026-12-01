@@ -94,6 +94,12 @@ pub const cap_table: u32 = 16;
 /// crypto translated inline). A host sets it only after validating a module
 /// with SIMD instructions (V8 on x86-64 needs SSE4.1).
 pub const cap_simd: u32 = 32;
+/// The engine compiles relaxed SIMD and its f32x4/f64x2 relaxed_madd and
+/// relaxed_nmadd are fused (one rounding) on this machine: the ISA may emit
+/// them for fused multiply-adds (A64: FMADD and FMLA fast paths). Only with
+/// cap_simd. A host sets it only after checking, at start-up, operands whose
+/// fused and unfused results differ (the spec allows either).
+pub const cap_fma: u32 = 64;
 
 /// The host offers env.table (cap_table), so the ISA may translate ops into
 /// calls of kwemu functions (A64: `generic` ops). Set by every CPU's
@@ -101,6 +107,9 @@ pub const cap_simd: u32 = 32;
 pub var table_ok: bool = false;
 /// The host compiles SIMD (cap_simd); set like `table_ok`.
 pub var simd_ok: bool = false;
+/// The host's relaxed multiply-adds are fused (cap_fma, with cap_simd); set
+/// like `table_ok`.
+pub var fma_ok: bool = false;
 /// Most blocks in one compiled region (see "regions" below).
 pub const max_members = 16;
 /// A region compiled for a page also takes the blocks of that page that have
@@ -253,6 +262,7 @@ fn askHost(st: *State) void {
     st.caps = kw_host_jit_caps();
     table_ok = st.caps & cap_available != 0 and st.caps & cap_table != 0;
     simd_ok = st.caps & cap_available != 0 and st.caps & cap_simd != 0;
+    fma_ok = simd_ok and st.caps & cap_fma != 0;
     st.threshold = if (st.caps & cap_available == 0)
         never
     else if (st.caps & cap_eager != 0)
