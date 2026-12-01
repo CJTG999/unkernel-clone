@@ -108,6 +108,10 @@ pub const cap_v2: u32 = 256;
 /// module that leaves towards a compiled block enters that block's module
 /// itself, as `run` would (needs cap_tail and cap_table).
 pub const cap_chain: u32 = 512;
+/// Exits that stay in compiled code (`chainOut`) cost little, so a region
+/// grows along them only after 2^chain_grow_shift times as many exits as
+/// along exits through `run` (each grow compiles the region again).
+pub const chain_grow_shift = options.jit_chain_grow_shift;
 /// v2 without tail calls: member transfers nested deeper than this leave
 /// to `run` instead (a module global counts them).
 pub const v2_depth = 64;
@@ -1567,6 +1571,10 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_eqz);
                 e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
                 e.op(W.i64_mul);
+                if (chain_grow_shift != 0) {
+                    e.k64(chain_grow_shift);
+                    e.op(W.i64_shl);
+                }
                 e.op(W.i64_ge_u);
                 e.op(W.br_if);
                 e.uleb(2); // leave
