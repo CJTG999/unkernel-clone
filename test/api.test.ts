@@ -121,6 +121,17 @@ function screen(vm: Instance) {
 	};
 	return { s, waitFor };
 }
+/**
+ * The value of a guest's background counter, a loop of `echo $i > FILE`; `read` gives `cat FILE`'s output. The echo
+ * truncates the file before it writes, so a read in between finds it empty: read again then (a fork per write instead,
+ * an atomic rename, would load the guest, and inline this thread, much more).
+ */
+async function readCounter(read: () => Promise<string>): Promise<number> {
+	for (let i = 0; ; i++) {
+		const v = (await read()).trim();
+		if (v || i >= 50) return Number(v);
+	}
+}
 /** Waits until a device callback has recorded `ev` (anywhere in `events`: a slow host's later events do not hide it). */
 async function waitEvent(events: string[], ev: string, ms = 60000) {
 	const end = Date.now() + ms;
@@ -2597,7 +2608,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		assert.equal(p.sessionId, d.sessionId);
 		const sp = termScreen(p);
 		await sp.waitFor(/ready-2[\s\S]*still-6/);
-		const count = async () => Number((await vm2.exec("cat", ["/tmp/cnt"])).stdout);
+		const count = () => readCounter(async () => (await vm2.exec("cat", ["/tmp/cnt"])).stdout);
 		const n1 = await count();
 		await p.write("echo got-$X-$$; stty size\n");
 		await sp.waitFor(new RegExp(`got-kept-${d.pid}\\r?\\n30 100\\r?\\n`));
@@ -2890,7 +2901,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		const a = screen(vm), sh = shell(vm, a);
 		await a.waitFor(PROMPT);
 		await sh("X=kept; (i=0; while :; do i=$((i+1)); echo $i > /tmp/n; usleep 20000; done) & echo one > /data/one; sync");
-		const counter = async () => Number((await sh("cat /tmp/n")).trim());
+		const counter = () => readCounter(() => sh("cat /tmp/n"));
 		const uptime = async () => Number((await sh("cut -d' ' -f1 /proc/uptime")).trim());
 		const runsOn = async (what: string) => {
 			const n = await counter();
@@ -2938,9 +2949,10 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		const vm2 = await boot(t, { worker, kernel: module, vsock: false, disks: [disk()], restore: sdk.decodeSnapshot(bytes!), log: () => {} } as BootOptions);
 		const b = screen(vm2), sh2 = shell(vm2, b);
 		assert.equal((await sh2("echo got-$X-$(cat /data/one)-$(cat /data/two)")).trim(), "got-kept-one-two");
-		const n = Number((await sh2("cat /tmp/n")).trim());
+		const counter2 = () => readCounter(() => sh2("cat /tmp/n"));
+		const n = await counter2();
 		await new Promise((r) => setTimeout(r, 300));
-		assert.ok(Number((await sh2("cat /tmp/n")).trim()) > n, "the background task counts on after the restore");
+		assert.ok(await counter2() > n, "the background task counts on after the restore");
 		await vm2.stop({ reason: "test" });
 		await assert.rejects(boot(t, { worker, kernel: module, vsock: false, disks: [disk()], restore: held!, log: () => {} } as BootOptions), /was written after the snapshot/);
 	});
@@ -2978,7 +2990,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		await d.write("Y=det; echo d-ready-$((2+2))\n");
 		await p.write("Z=plain; echo p-ready-$((3+3))\n");
 		await Promise.all([sd.waitFor(/d-ready-4/), sp.waitFor(/p-ready-6/)]);
-		const counter = async () => Number((await sh("cat /tmp/n")).trim());
+		const counter = () => readCounter(() => sh("cat /tmp/n"));
 		const alive = async (pid: number) => (await sh(`[ -d /proc/${pid} ] && echo yes || echo no`)).trim() === "yes";
 		// snapshot() refuses while vsock packets are in flight (kwtty's last output may still be); the guest goes on.
 		const quietly = async (opts: NonNullable<Parameters<Instance["snapshot"]>[0]>) => {
