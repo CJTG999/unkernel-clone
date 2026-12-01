@@ -72,10 +72,18 @@ const bundleInitrd = Buffer.from(bundledBoot(kernelModule).initrd ?? []);
 const noCaptureTools = !(bundleInitrd.includes("usr/bin/kwrec") && bundleInitrd.includes("usr/bin/kwcap")) && "the bundle's initramfs has no kwrec and kwcap (a release build)";
 
 type BootOptions = NonNullable<Parameters<typeof createKernel>[0]>;
+/**
+ * With UNKERNEL_TEST_CPUS > 1, the SMP kernel boot() boots on more than one CPU unless a test gives a kernel: derived
+ * from the bundle and compiled once here. Given the bundle, createKernel() derives it at every such boot on this
+ * thread (about 0.2 s of patching), and the suite's boots at once held this thread, where the inline kernels and the
+ * device sources run, for 3 s and more. sharedKernel() still boots the bundle.
+ */
+const smpTestKernel = (testCpus ?? 1) > 1 ? await compileTestKernel() : undefined;
 // A failed assertion must not leave a kernel running (it would keep the test process alive).
 // Each test stops its own kernels: a shared afterEach would stop the kernels of tests still running.
 const boot = async (t: { after(fn: () => unknown): void }, opts: BootOptions) => {
-	const vm = await createKernel({ kernel: testKernel, cpus: testCpus, ...opts });
+	const kernel = smpTestKernel && (opts.cpus ?? testCpus ?? 1) > 1 ? smpTestKernel : testKernel;
+	const vm = await createKernel({ kernel, cpus: testCpus, ...opts });
 	t.after(() => vm.stop({ reason: "test cleanup" }));
 	return vm;
 };
