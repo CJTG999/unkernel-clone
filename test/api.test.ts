@@ -20,12 +20,14 @@
 import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { Worker } from "node:worker_threads";
@@ -298,6 +300,28 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 			await waitFor(/after-abort-42/, at);
 			assert.equal(await Promise.race([vm.exited.then(() => "exited"), new Promise((r) => setTimeout(r, 200, "running"))]), "running", name);
 		}));
+	});
+
+	// Workers inherit the flag, so the dist's inlined workers must not depend on Node detecting
+	// ES module syntax (each is a data:text/javascript URL; build.config.ts). The child runs a
+	// script file, not -e with --input-type=module: workers inherit that flag too, which would
+	// hide the failure. From source the workers are .ts files of a "type": "module" package.
+	test("worker mode under node --no-experimental-detect-module: the kernel worker and its CPU workers start", async (t) => {
+		const cpus = testCpus ?? (hasSmpPatch ? 2 : 1);
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-detect-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const script = path.join(dir, "boot.mjs");
+		writeFileSync(script, `const { createKernel } = await import(${JSON.stringify(import.meta.resolve(spec))});
+const vm = await createKernel({ worker: true, kernel: process.env.KERNEL || undefined, cpus: ${cpus}, log: () => {} });
+const { stdout } = await vm.exec("nproc");
+await vm.stop();
+console.log(stdout.trim());
+`);
+		// Not spawnSync: the other tests run on this event loop meanwhile. A failure rejects with the child's stderr.
+		const { stdout } = await promisify(execFile)(process.execPath, ["--no-experimental-detect-module", script], {
+			timeout: 120_000, env: { ...process.env, KERNEL: testKernel ?? "" },
+		});
+		assert.equal(stdout.trim(), String(cpus));
 	});
 
 	test("worker mode: the kernel from a relative path, bytes or a Module; an initrd from bytes", async (t) => {

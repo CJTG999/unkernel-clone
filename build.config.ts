@@ -60,10 +60,10 @@ const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
  * Worker entries and the module that starts each one with
  * `new URL("./<entry>", import.meta.url)`. The build bundles the entry
  * into a standalone chunk and replaces that expression with `wrap` of the
- * chunk's code as a string literal: on Node the string itself
- * (new Worker(code, { eval: true })), in browsers a Blob URL made from it
- * (js/web/worker.ts). `entries` are the dist entries that must carry it;
- * every other entry must not.
+ * chunk's code as a string literal: on Node a data: URL made from it
+ * (nodeWorkerUrl), in browsers a Blob URL made from it (js/web/worker.ts).
+ * `entries` are the dist entries that must carry it; every other entry
+ * must not.
  */
 interface WorkerSpec {
 	name: string;
@@ -75,10 +75,18 @@ interface WorkerSpec {
 	/** Workers this worker starts itself: inlined into its own bundle first. */
 	nested?: string[];
 }
+/**
+ * A Node worker's code as a `data:text/javascript` URL, which Node always
+ * loads as an ES module. `new Worker(code, { eval: true })` runs the code
+ * as an ES module only when Node detects its module syntax, which
+ * `--no-experimental-detect-module` (inherited by workers) turns off.
+ * The bundle imports only Node built-ins, which resolve from a data: URL.
+ */
+const nodeWorkerUrl = (s: string) => `new URL("data:text/javascript," + encodeURIComponent(${s}))`;
 const WORKERS: WorkerSpec[] = [
-	{ name: "cpu", starter: "js/node/cpu.ts", entry: "js/node/cpu-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"] },
-	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
-	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "cpu", starter: "js/node/cpu.ts", entry: "js/node/cpu-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
+	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },

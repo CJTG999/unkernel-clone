@@ -733,9 +733,12 @@ parts that are easy to get wrong.
 - Packaging: from source, `js/node/worker.ts` starts
   `new URL("./worker-entry.ts", import.meta.url)`. `pnpm build` bundles
   each entry with rolldown, and the `unkernel:inline-worker` plugin
-  replaces that expression (it must occur once) with the code as a string
-  (`new Worker(code, { eval: true })`), so the dist has no worker file and
-  needs nothing from a downstream bundler. In browsers `js/web/worker.ts`
+  replaces that expression (it must occur once) with a
+  `data:text/javascript` URL of the code, so the dist has no worker file and
+  needs nothing from a downstream bundler. Not `new Worker(code, { eval:
+  true })`: that runs the code as an ES module only when Node detects its
+  syntax, which `--no-experimental-detect-module` (inherited by workers)
+  turns off. In browsers `js/web/worker.ts`
   uses `new Worker(new URL("./web-worker-entry.ts", import.meta.url), {
   type: "module" })`, which Vite bundles when the page builds from source
   (`worker.format: "es"`); for the dist the plugin replaces it with
