@@ -488,13 +488,18 @@ stay arm64's; what x86-64 lays out or numbers differently is in
 ## Two builds: wasm64 and lowered
 
 `vmlinux` uses memory64 and table64. `kernel/build.sh lower` runs it
-through Binaryen (`wasm-opt -g --memory64-lowering --table64-lowering
+through Binaryen (`wasm-opt -g --strip-dwarf --memory64-lowering --table64-lowering
 -O2`, about 3 s) to make `vmlinux32.wasm`. Pointers stay i64 in the code
 and at the JS boundary, so imports, exports and JSPI are unchanged; only memory
 and table accesses are wrapped to i32, which is exact because RAM is below
 4 GiB. The runtime picks the memory type with `moduleIsMemory64()` and a
 shared memory with `moduleIsSharedMemory()`, which read the module's
 `target_features` section.
+
+Lowering retains function names for traps and profiles, but strips DWARF.
+The statistics library's line programs include `DW_LNE_define_file`, which
+Binaryen 133 cannot parse when retaining DWARF. The original `vmlinux`
+keeps that information; the lowered module keeps its name section.
 
 The lowering alone runs at the same speed in V8, is about 20% faster in
 JavaScriptCore, and needs no memory64; `-O2` makes the module about 4%
