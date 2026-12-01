@@ -18,13 +18,12 @@ case $1 in
 prep)
 	[ -n "$ASLR" ] && sudo sh -c "echo $ASLR > /proc/sys/kernel/randomize_va_space"
 	rm -rf $d && mkdir -p $d && cd $d || exit 1
-	cp /t/guest/work/work.pl /t/guest/work/pycpu.py /t/guest/app/cpu.js $d/ &&
-		cp -r /w/cproj $d/cproj && cp /w/big.ts $d/ || exit 1
+	cp /t/guest/work/* /t/guest/app/cpu.js $d/ && cp -r /w/cproj $d/cproj && cp /w/big.ts $d/ || exit 1
 	# A package tree for compileall (pure Python, no .pyc yet).
-	mkdir -p $d/pytree && for p in ${PY_TREE:-jinja2 docutils/parsers}; do
+	[ -d /usr/lib/python3/dist-packages/jinja2 ] && mkdir -p $d/pytree && for p in ${PY_TREE:-jinja2 docutils/parsers}; do
 		mkdir -p $d/pytree/$p && cp -r /usr/lib/python3/dist-packages/$p/. $d/pytree/$p/
 	done
-	find $d/pytree -name __pycache__ -prune -exec rm -rf {} +
+	[ -d $d/pytree ] && find $d/pytree -name __pycache__ -prune -exec rm -rf {} +
 	echo "ASLR $(cat /proc/sys/kernel/randomize_va_space)"
 	echo PREP-DONE
 	exit 0
@@ -36,6 +35,7 @@ esac
 row=$2
 cd $d || exit 1
 loop() { i=0; while [ $i -lt "$1" ]; do i=$((i + 1)); eval "$2"; done; }
+rm -f /tmp/wb-info
 s=$(date +%s%N)
 case $row in
 perl-k[1-6]) perl work.pl "${PERL_N:-1}" a "${row#perl-k}" ;;
@@ -58,9 +58,12 @@ node-cpu) node cpu.js "${NODE_CPU:-40}" ;;
 node-e0) node -e 0 ;;
 claude-version) loop 5 'claude --version' ;;
 bun-build) bun build big.ts --outfile out.js ;;
+# The desktop row (the Firefox disk, whose ~/ffprof was made by a first start).
+ff-page) bash ff-run.sh ~/ffprof file://$d/ff-page.html ;;
 *) echo "unknown row $row" >&2; exit 2 ;;
 esac >/dev/null 2>/tmp/wb-err
 rc=$?
 e=$(date +%s%N)
+[ -s /tmp/wb-info ] && echo "INFO $(cat /tmp/wb-info)" && rm -f /tmp/wb-info
 [ $rc = 0 ] || tail -3 /tmp/wb-err >&2
 echo "RES $row $(( (e - s) / 1000000 )) rc=$rc"

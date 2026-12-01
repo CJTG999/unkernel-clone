@@ -10,7 +10,7 @@
 // the first bundle, and writes every sample to a JSON file.
 //
 //   node test/work-bench.mjs [--rounds N] [--runs N] [--cpus N] [--stats] [--rows A,B]
-//     [--disk FILE] [--out FILE] [--raw] [--list] [NAME=]BUNDLE.wasm[,VAR=VALUE...] ...
+//     [--disk FILE] [--out FILE] [--raw] [--detail] [--list] [--from FILE.json] [NAME=]BUNDLE.wasm[,VAR=VALUE...] ...
 //
 // VAR=VALUE after a bundle sets test/work-bench.sh's variables for that
 // variant (ASLR=0, PERL_N=2, ...), so one bundle can be listed twice. --rows
@@ -20,7 +20,9 @@
 // see test/work-bench-setup.sh) is opened as a snapshot, with no network,
 // so runs share it and fetch nothing. --stats (a stats bundle, one CPU)
 // also takes kwemu's counters around every run (vm.stats().kwemu) and
-// prints them per row; --raw keeps every counter word in the JSON.
+// prints them per row (--detail: also interpreted instructions by reason,
+// exits, frees); --raw keeps every counter word in the JSON. --from FILE
+// prints the tables of an earlier run's JSON file again.
 // Each boot runs in a child process (this script with --child) that drives
 // the kernel through the SDK. Wall-time runs on a shared host take the
 // bench lock: flock jit2-scratch/bench.lock node test/work-bench.mjs ...
@@ -31,7 +33,8 @@ import path from "node:path";
 
 const root = path.resolve(import.meta.dirname, "..");
 
-// Rows in boot order, with their group.
+// Rows in boot order, with their group. The desktop group runs on its own
+// disk (another boot) and only when --rows names it.
 const ROWS = [
 	...[1, 2, 3, 4, 5, 6].map((k) => ["perl", `perl-k${k}`]),
 	["perl", "perl-start"],
@@ -40,21 +43,34 @@ const ROWS = [
 	["sh", "sh-procs"], ["sh", "dpkg"],
 	["node", "claude-help"], ["node", "npm-version"], ["node", "bun-cpu"], ["node", "node-cpu"], ["node", "node-e0"],
 	["node", "claude-version"], ["node", "bun-build"],
+	["desktop", "ff-page"],
 ];
+// Disks other than the work disk, with the memory their boots get.
+const DISKS = {
+	desktop: { env: "FF_DISK", file: "../jit2-scratch/disks/debian-firefox-work.img", mem: 2048 },
+};
 
 async function main() {
 	const argv = process.argv.slice(2);
 	const opt = (f, d) => (argv.includes(f) ? argv.splice(argv.indexOf(f), 2)[1] : d);
 	const flag = (f) => argv.includes(f) && !!argv.splice(argv.indexOf(f), 1);
 	const rounds = Number(opt("--rounds", 3)), runs = Number(opt("--runs", 3)), cpus = Number(opt("--cpus", 1));
-	const stats = flag("--stats"), raw = flag("--raw");
+	const stats = flag("--stats"), raw = flag("--raw"), detail = flag("--detail");
+	const from = opt("--from");
+	if (from) return report(JSON.parse(readFileSync(from, "utf8")), detail);
 	const disk = path.resolve(opt("--disk", process.env.WORK_DISK ?? path.join(root, "../jit2-scratch/disks/debian-work.img")));
 	const want = opt("--rows", "").split(",").filter(Boolean);
 	if (flag("--list")) {
 		for (const [g, r] of ROWS) console.log(`${g}\t${r}`);
 		return;
 	}
-	const rows = ROWS.filter(([g, r]) => !want.length || want.includes(g) || want.includes(r)).map(([, r]) => r);
+	const rows = ROWS.filter(([g, r]) => (!want.length && !DISKS[g]) || want.includes(g) || want.includes(r)).map(([, r]) => r);
+	// One boot per disk: the work disk's rows, then each other disk's.
+	const groupOf = (row) => ROWS.find(([, r]) => r === row)[0];
+	const parts = [{ disk, mem: 1024, rows: rows.filter((r) => !DISKS[groupOf(r)]) }];
+	for (const [g, d] of Object.entries(DISKS)) {
+		parts.push({ disk: path.resolve(process.env[d.env] ?? path.join(root, d.file)), mem: d.mem, rows: rows.filter((r) => groupOf(r) === g) });
+	}
 	for (const w of want) if (!ROWS.some(([g, r]) => g === w || r === w)) throw new Error(`unknown row or group ${w} (--list)`);
 	const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 	const out = path.resolve(opt("--out", `work-bench-${stamp}.json`));
@@ -65,7 +81,7 @@ async function main() {
 		if (env.some((e) => !/^[A-Z_]+=[\w.-]+$/.test(e))) throw new Error(`bad variable in ${a}`);
 		return { name: i < 0 ? [path.basename(file, ".wasm"), ...env].join(",") : spec.slice(0, i), file, env };
 	});
-	for (const f of [disk, ...bundles.map((b) => b.file)]) {
+	for (const f of [...parts.filter((p) => p.rows.length).map((p) => p.disk), ...bundles.map((b) => b.file)]) {
 		if (!existsSync(f)) {
 			console.error(`missing ${f}`);
 			process.exit(1);
@@ -87,16 +103,29 @@ async function main() {
 	for (let r = 0; r < rounds; r++) {
 		for (let k = 0; k < bundles.length; k++) {
 			const i = (k + r) % bundles.length, b = bundles[i];
-			const t0 = performance.now();
-			const res = await boot({ bundle: b.file, env: b.env, disk, rows, runs, cpus, stats, raw, gen, root });
-			result.boots.push({ bundle: i, round: r + 1, bootMs: res.bootMs, prep: res.prep, runs: res.runs });
-			save();
-			console.error(`round ${r + 1}/${rounds} ${b.name}: ${((performance.now() - t0) / 1000).toFixed(0)} s`);
+			for (const part of parts.filter((p) => p.rows.length)) {
+				const t0 = performance.now();
+				const res = await boot({ bundle: b.file, env: b.env, disk: part.disk, mem: part.mem, rows: part.rows, runs, cpus, stats, raw, gen, root });
+				result.boots.push({ bundle: i, round: r + 1, disk: part.disk, bootMs: res.bootMs, prep: res.prep, runs: res.runs });
+				save();
+				console.error(`round ${r + 1}/${rounds} ${b.name}${part.disk === disk ? "" : ` (${path.basename(part.disk)})`}: ${((performance.now() - t0) / 1000).toFixed(0)} s`);
+			}
 		}
 	}
 	rmSync(gen, { recursive: true, force: true });
 
+	report(result, detail);
+	console.log(`\nsamples: ${path.relative(process.cwd(), out)}`);
+}
+
+/** Prints the tables of a result (as written to the JSON file). */
+function report(result, detail) {
+	const median = (a) => {
+		const s = [...a].sort((x, y) => x - y);
+		return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+	};
 	// samples[bundle][row] = per boot: ms; "row first" is run 1, "row later" the median of the others.
+	const { bundles, rows, cpus, rounds, runs, stats } = result;
 	const samples = bundles.map(() => new Map());
 	const counters = bundles.map(() => new Map());
 	const tableRows = [];
@@ -148,8 +177,30 @@ async function main() {
 				console.log(`| ${row} | ${b.name} | ${v.join(" | ")} |`);
 			});
 		}
+		if (!detail) return;
+		// Where the instructions and the entries go: interpreted instructions by reason (share of all),
+		// exits from compiled code by kind (per entry), modules freed by reason, nursery resets.
+		const dk = ["never%", "cntdown%", "tail%", "hb-tail%", "hb", "exit side", "direct", "jalr", "stop", "hops/ent", "free grow", "exit_grow", "clock", "ring", "other", "resets", "revalid", "walks r/w/x"];
+		console.log(`\nDetail (medians over boots): interpreted instructions by reason (Ax: never compiled, counting down, tail after a` +
+			` static/dynamic stop, tail after a hand-back) as shares of all instructions; hand-backs; exits per kind; region hops per entry;` +
+			` modules freed by reason (jc.Why); nursery resets; revalidations; page walks`);
+		console.log(`| row | bundle | ${dk.join(" | ")} |`);
+		console.log(`| --- | --- | ${dk.map(() => "---:").join(" | ")} |`);
+		for (const row of tableRows) {
+			bundles.forEach((b, i) => {
+				const cs = counters[i].get(row);
+				if (!cs) return;
+				const m = (f) => median(cs.map(f));
+				const pc = (f) => m((c) => (f(c) * 100) / Math.max(c.insns, 1)).toFixed(1);
+				const v = [pc((c) => c.interp.never), pc((c) => c.interp.countdown), pc((c) => c.interp.tail_static + c.interp.tail_dyn),
+					pc((c) => c.interp.hb_static + c.interp.hb_dyn), m((c) => c.handbacks), m((c) => c.exits.side), m((c) => c.exits.direct),
+					m((c) => c.exits.jalr), m((c) => c.exits.stop), m((c) => c.region.hops / Math.max(c.entries, 1)).toFixed(2),
+					m((c) => c.free.grow), m((c) => c.free.exit_grow), m((c) => c.free.clock), m((c) => c.free.ring), m((c) => c.free.other),
+					m((c) => c.nurseryResets), m((c) => c.revalidated), `${m((c) => c.walks[0])}/${m((c) => c.walks[1])}/${m((c) => c.walks[2])}`];
+				console.log(`| ${row} | ${b.name} | ${v.join(" | ")} |`);
+			});
+		}
 	}
-	console.log(`\nsamples: ${path.relative(process.cwd(), out)}`);
 }
 
 /** One boot in a child process: { bootMs, prep, runs: [{ row, run, ms, hostMs, rc, c? }] }. */
@@ -207,7 +258,7 @@ async function child(cfg) {
 	const kernel = await WebAssembly.compile(bytes);
 	const worker = cfg.cpus > 1;
 	const vm = await createKernel({
-		kernel, memoryMiB: 1024, cpus: cfg.cpus, worker, jit: true, vsock: true, log: () => {},
+		kernel, memoryMiB: cfg.mem ?? 1024, cpus: cfg.cpus, worker, jit: true, vsock: true, log: () => {},
 		distro: path.join(cfg.root, "vendor/build/distro/debian.erofs"),
 		disks: [worker ? { kind: "file", path: cfg.disk, snapshot: true } : await openDisk(cfg.disk, { snapshot: true })],
 		mounts: { "/t": { fs: nodeFs(path.join(cfg.root, "test")), readOnly: true }, "/w": { fs: nodeFs(cfg.gen), readOnly: true } },
@@ -228,6 +279,8 @@ async function child(cfg) {
 			if (!m) throw new Error(`${row}: no result: ${r.stdout}${r.stderr}`);
 			const x = { row, run, ms: +m[2], hostMs: Math.round(hostMs), rc: +m[3] };
 			if (x.rc) x.err = r.stderr.trim().slice(-300);
+			const info = r.stdout.match(/^INFO (.*)$/m);
+			if (info) x.info = info[1];
 			if (a?.k && b?.k) x.c = counters(a.k, b.k, a.j, b.j, cfg.raw);
 			runs.push(x);
 		}
