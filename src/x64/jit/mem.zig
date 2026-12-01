@@ -20,6 +20,7 @@ pub const kinds = [_]H{
     .load_u,
     .load_s,
     .store_r,
+    .store_i,
     .push_r,
     .pop_r,
     .load_v,
@@ -34,7 +35,7 @@ const lt0 = cm.l_mem;
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .lea_m, .load_u, .load_s, .store_r, .push_r, .pop_r, .alu_m, .alu_mem => true,
+        .lea_m, .load_u, .load_s, .store_r, .store_i, .push_r, .pop_r, .alu_m, .alu_mem => true,
         .load_v, .store_v => true,
         else => false,
     };
@@ -72,6 +73,7 @@ pub fn usage(o: Op) Use {
         .lea_m => memAddrUse(o).with(.{ .write = cm.xbit(o.d) }),
         .load_u, .load_s => memAddrUse(o).with(.{ .write = cm.xbit(o.d), .flags_read = true }),
         .store_r => memAddrUse(o).with(.{ .read = cm.gprCodeBit(o.d), .flags_read = true }),
+        .store_i => memAddrUse(o).with(.{ .flags_read = true }),
         .push_r => .{ .read = cm.xbit(o.d) | cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true },
         .pop_r => .{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP) | cm.xbit(o.d), .flags_read = true },
         .load_v => memAddrUse(o).with(.{
@@ -348,7 +350,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 if (e.mem32) e.op(W.i64_ext_u);
                 e.set(pointer);
             }
-            const immediate: ?u64 = if (o.aux & 0x80 != 0) ops.aluMemImmediate(o) else null;
+            const immediate: ?u64 = if (o.aux & 0x80 != 0) ops.memoryImmediate(o) else null;
             if (immediate == null) {
                 cm.getGprCode(e, o.d & 31);
                 e.set(rhs);
@@ -380,6 +382,21 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 2 => e.mem(W.i64_store32, 0, 0),
                 3 => e.mem(W.i64_store, 0, 0),
             }
+        },
+        .store_i => {
+            const size: u64 = o.sz >> 3;
+            const address = ops.immediateMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
+            emitVaRaw(e, address, cm.l_va);
+            segmentCheck(e, at, memorySegment(address), size, true);
+            alignmentCheck(e, at, size);
+            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, size);
+            e.k64(ops.memoryImmediate(o));
+            e.mem(switch (size) {
+                1 => W.i64_store8,
+                2 => W.i64_store16,
+                4 => W.i64_store32,
+                else => W.i64_store,
+            }, 0, 0);
         },
         .push_r => {
             const step: u64 = o.sz >> 3;

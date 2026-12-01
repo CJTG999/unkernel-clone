@@ -470,6 +470,40 @@ placement twice. This controlled difference remains unresolved and cannot
 be attributed to concurrent build load. The original assertions remain
 intact; the earlier passing matrices do not establish that it is harmless.
 
+## Integer moves and immediate stores
+
+The Python mixed-workload diagnostic exposes byte-immediate stores,
+word stores, SIMD unpack and MOVQ among the hot generic families. A
+representative execution retires 6,954,958,351 instructions and enters
+generic handling 403,535,341 times. SIMD and immediate-store costs appear
+in both the encoding counters and the inspector profile, rather than
+being inferred from the workload's name.
+
+Extend register MOV and memory loads/stores to bytes and words, including
+high-byte and REX aliases. Add immediate register forms and all widths of
+memory-immediate stores. Pack raw disp32 and imm32 in one 16-byte op,
+resolve RIP/EIP-relative addresses at execution/emission, and sign extend
+imm32 only where the architectural destination requires it. Retain the
+shared MMU, alignment/segment checks, precise flags on faults and completed
+code-store publication. The reference executor is unchanged.
+
+New differentials cover partial registers, direction aliases, relative,
+indexed and segmented addressing, cold/warm faults after a lazy producer,
+invalid LOCK prefixes, and writes into the current or a compiled target
+instruction. The physical integer guest adds register, memory and
+immediate MOV matrices, checking register values, the surrounding eight
+memory bytes and unchanged flags. Normal and atomics builds each pass
+210 physical comparisons and 69 JIT units in both SIMD configurations.
+
+A second six-sample Python diagnostic produces correct output with zero
+host JIT failures. Its representative generic count falls to 206,826,747;
+reference steps remain about 11.76 million. SIMD unpack and MOVQ remain
+large visible families. The dictionary is nearly full (250/255 entries),
+with about 110 million generic calls in the overflow bucket; those calls
+remain unclassified. These instrumented timings are excluded from
+acceptance. Isolated application and broad CPU timing comparisons after
+these moves remain outstanding.
+
 ## Shared region ISA identity
 
 A longer application diagnostic captures malformed A64 JIT modules while

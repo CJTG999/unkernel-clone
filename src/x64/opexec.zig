@@ -806,7 +806,7 @@ pub fn runOps(
         switch (o[0].h) {
             .nop => {},
             .mov_rr => {
-                writeGprSized(r, o[0].d, o[0].sz, r.gpr[o[0].e]);
+                writeGprSized(r, o[0].d, o[0].sz, readGprCode(r, o[0].e));
             },
             .mov_ri => {
                 writeGprSized(r, o[0].d, o[0].sz, o[0].imm);
@@ -845,7 +845,7 @@ pub fn runOps(
                     const writing = op.d >> 5 != 7 and op.aux & 0x40 == 0;
                     return accessError(s, if (writing) c.rmwReadError(s, err) else err, o, cap);
                 };
-                const rhs = if (op.aux & 0x80 != 0) ops.aluMemImmediate(op) else readGprCode(r, op.d & 31);
+                const rhs = if (op.aux & 0x80 != 0) ops.memoryImmediate(op) else readGprCode(r, op.d & 31);
                 if (op.aux & 0x40 != 0) {
                     alu.setLogicFlags(r, lhs & rhs, op.sz);
                 } else {
@@ -952,6 +952,16 @@ pub fn runOps(
                 }
                 if (cpu.priv.smc != 0) {
                     r.rip = c.maskVa(r, vpage + o[0].off + o[0].len);
+                    return .{ .next = .side, .op = o, .left = cap };
+                }
+            },
+            .store_i => {
+                const op = o[0];
+                const next_pc = c.maskVa(r, vpage + op.off + op.len);
+                const va = calcEa(s, ops.immediateMemAddress(op, next_pc, is_compat));
+                writeScalar(s, va, op.sz, ops.memoryImmediate(op)) catch |err| return accessError(s, err, o, cap);
+                if (cpu.priv.smc != 0) {
+                    r.rip = next_pc;
                     return .{ .next = .side, .op = o, .left = cap };
                 }
             },

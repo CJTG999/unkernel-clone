@@ -1288,12 +1288,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .nop => {},
         .mov_rr => {
-            e.get(cm.localGpr(o.e));
+            cm.getGprCode(e, o.e);
             cm.setGprSized(e, o.d, o.sz);
         },
         .mov_ri => {
             e.k64(if (o.sz == 32) (o.imm & 0xffff_ffff) else o.imm);
-            e.set(cm.localGpr(o.d));
+            if (o.sz < 32) cm.setGprSized(e, o.d, o.sz) else e.set(cm.localGpr(o.d));
         },
         .movzx_rr => {
             cm.getGprCode(e, o.e);

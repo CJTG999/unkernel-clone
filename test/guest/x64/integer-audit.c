@@ -100,6 +100,72 @@ WIDTH(q,"q","0x7f001234")
 #else
 #define SET_FLAGS "pushl %3; popfl; "
 #endif
+static union {uint8_t b;uint16_t w;uint32_t l;uint64_t q;} move_slot;
+struct move_result {uintptr_t reg,flags;uint64_t memory;};
+typedef struct move_result (*move_op)(uintptr_t,uintptr_t,uintptr_t);
+#define MOVE_RESULT(a,f) (struct move_result){a,f & 0x8d5,move_slot.q}
+#define MOVE_WIDTH(name,field,insn,mod,srcmod,imm) \
+static struct move_result mov##name##_r(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %" srcmod "2,%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "c"(b),"r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+} \
+static struct move_result mov##name##_m(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %2,%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "m"(move_slot.field),"r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+} \
+static struct move_result mov##name##_d(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %" mod "0,%2; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags),"+m"(move_slot.field) : "r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+} \
+static struct move_result mov##name##_i(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " $" imm ",%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "r"(b),"r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+} \
+static struct move_result mov##name##_im(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " $" imm ",%2; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags),"+m"(move_slot.field) : "r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+}
+MOVE_WIDTH(b,b,"movb","b","b","-127")
+MOVE_WIDTH(h,b,"movb","h","b","-127")
+MOVE_WIDTH(w,w,"movw","w","w","0x8001")
+MOVE_WIDTH(l,l,"movl","k","k","0x80000001")
+#ifdef __x86_64__
+MOVE_WIDTH(q,q,"movq","","","-2147483648")
+#endif
+static const struct {const char *name;move_op fn;} move_cases[]={
+#define MOVE_ENTRIES(suf) {"mov" #suf "/r",mov##suf##_r},{"mov" #suf "/m",mov##suf##_m},{"mov" #suf "/d",mov##suf##_d},{"mov" #suf "/i",mov##suf##_i},{"mov" #suf "/im",mov##suf##_im},
+    MOVE_ENTRIES(b) MOVE_ENTRIES(h) MOVE_ENTRIES(w) MOVE_ENTRIES(l)
+#ifdef __x86_64__
+    MOVE_ENTRIES(q)
+#endif
+};
+static void move_audit(void){
+    static const uintptr_t edges[]={0,1,0x7f,0x80,0xff,0x7fff,0x8000,0xffff,0x7fffffff,(uintptr_t)0x80000000,(uintptr_t)-1};
+    uint64_t random=UINT64_C(0x3141592653589793),total=0;
+    for(unsigned c=0;c<sizeof(move_cases)/sizeof(move_cases[0]);c++){
+        uint64_t hash=UINT64_C(0xcbf29ce484222325);
+        for(unsigned i=0;i<4096;i++)for(unsigned f=0;f<2;f++){
+            random=random*UINT64_C(6364136223846793005)+1;
+            uintptr_t a=i<sizeof(edges)/sizeof(edges[0])?edges[i]:(uintptr_t)random;
+            random=random*UINT64_C(6364136223846793005)+1;
+            uintptr_t b=i<sizeof(edges)/sizeof(edges[0])?edges[sizeof(edges)/sizeof(edges[0])-i-1]:(uintptr_t)random;
+            const struct move_result r=move_cases[c].fn(a,b,f?0xad7:0x202);
+            hash=mix(mix(mix(hash,r.reg),r.memory),r.flags);total++;
+        }
+        printf("integer-mov: %s cases=8192 digest=%016llx\n",move_cases[c].name,(unsigned long long)hash);
+    }
+    printf("integer-mov: total=%llu\n",(unsigned long long)total);
+}
 #define SHIFT(name,insn,mod) \
 static struct result name(uintptr_t a,uintptr_t count,uintptr_t initial){ \
     uintptr_t flags; \
@@ -180,5 +246,6 @@ int main(void){
     }
     printf("integer-byte: total=%llu\n",(unsigned long long)count);
     wider_audit();
+    move_audit();
     return 0;
 }
