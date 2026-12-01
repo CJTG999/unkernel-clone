@@ -233,6 +233,13 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_v2nt.setEnvironmentVariable("KWEMU_JIT_V2", "1");
     unit_a64_wasm_v2nt.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
     unit_a64_wasm_v2nt.has_side_effects = true;
+    // And as jit.ts runs it by default: one-function regions with chaining.
+    const unit_a64_wasm_chain = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_chain.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_chain.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_chain.addArgs(&.{ "--name", "a64-chain" });
+    unit_a64_wasm_chain.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
+    unit_a64_wasm_chain.has_side_effects = true;
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
     test_step.dependOn(&b.addRunArtifact(unit_a64).step);
     test_step.dependOn(&unit_a64_wasm_run.step);
@@ -240,6 +247,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&unit_a64_wasm_nofma.step);
     test_step.dependOn(&unit_a64_wasm_v2.step);
     test_step.dependOn(&unit_a64_wasm_v2nt.step);
+    test_step.dependOn(&unit_a64_wasm_chain.step);
     test_step.dependOn(&a64_e2e.step);
 }
 

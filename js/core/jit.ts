@@ -220,7 +220,7 @@ const TAIL_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 
 export function jitTail(): boolean {
 	const g = globalThis as { Bun?: unknown; navigator?: { userAgent?: string } };
 	const ua = g.navigator?.userAgent ?? "";
-	if (g.Bun !== undefined || (/AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg|Firefox/.test(ua))) return false;
+	if (g.Bun !== undefined || (/AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(ua))) return false;
 	try {
 		return WebAssembly.validate(TAIL_PROBE);
 	} catch {
