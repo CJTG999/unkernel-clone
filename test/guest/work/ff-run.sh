@@ -13,7 +13,7 @@ firefox-esr --headless --no-remote --profile "$1" "$2" > $log 2>&1 &
 pid=$!
 if grep -m1 -q "^WB done" < <(timeout "${FF_TIMEOUT:-600}" tail -n +1 -f --pid=$pid $log); then rc=0; else rc=1; fi
 grep "^WB " $log | tr '\n' ' ' > /tmp/wb-info
-pkill -9 -f /usr/lib/firefox-esr/ 2>/dev/null
+kill -9 $pid 2>/dev/null; pkill -9 -f firefox-esr 2>/dev/null
 wait $pid 2>/dev/null
 [ $rc = 0 ] || tail -5 $log >&2
 exit $rc
