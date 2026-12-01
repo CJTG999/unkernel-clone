@@ -103,7 +103,9 @@ pub const Blocks = struct {
                         for (0..consumed) |k| raw_buf[k] = Cpu.hostRead(u8, page + off + k);
                         raw_len = @intCast(consumed);
                         mask |= chunkBits(off, off + consumed - 1);
-                        o[0] = .{ .h = .trap_ill, .aux = @intFromBool(e == error.TooLong), .off = @intCast(off), .len = @intCast(consumed), .imm = raw_buf[0] };
+                        // No complete instruction was decoded: match step's
+                        // zero illegal-instruction metadata, not a prefix byte.
+                        o[0] = .{ .h = .trap_ill, .aux = @intFromBool(e == error.TooLong), .off = @intCast(off), .len = @intCast(consumed) };
                         n = 1;
                         end = true;
                     }

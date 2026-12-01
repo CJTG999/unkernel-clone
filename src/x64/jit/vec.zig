@@ -106,7 +106,7 @@ fn emitWidenMul(e: *Emit, dst: u32, a: u32, b: u32, add_pairs: bool) void {
     e.set(dst);
 }
 
-fn emitSimpleBin(e: *Emit, dst: u8, s1: u8, s2: u8, is_vex: bool, is_256: bool, comptime wop: u32, comptime swap: bool) void {
+fn emitSimpleBin(e: *Emit, dst: u8, s1: u8, s2: u8, is_vex: bool, is_256: bool, wop: u32, comptime swap: bool) void {
     if (swap) {
         e.get(cm.vloLoc(s2));
         e.get(cm.vloLoc(s1));
@@ -791,12 +791,28 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .vandn => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.v128_andnot, true),
         .vor => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.v128_or, false),
         .vxor => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.v128_xor, false),
-        .paddb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_add, false),
-        .paddw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i16x8_add, false),
+        .paddb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, switch (o.aux) {
+            0 => cm.S.i8x16_add,
+            1 => cm.S.i8x16_add_sat_u,
+            else => cm.S.i8x16_add_sat_s,
+        }, false),
+        .paddw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, switch (o.aux) {
+            0 => cm.S.i16x8_add,
+            1 => cm.S.i16x8_add_sat_u,
+            else => cm.S.i16x8_add_sat_s,
+        }, false),
         .paddd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_add, false),
         .paddq => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i64x2_add, false),
-        .psubb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_sub, false),
-        .psubw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i16x8_sub, false),
+        .psubb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, switch (o.aux) {
+            0 => cm.S.i8x16_sub,
+            1 => cm.S.i8x16_sub_sat_u,
+            else => cm.S.i8x16_sub_sat_s,
+        }, false),
+        .psubw => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, switch (o.aux) {
+            0 => cm.S.i16x8_sub,
+            1 => cm.S.i16x8_sub_sat_u,
+            else => cm.S.i16x8_sub_sat_s,
+        }, false),
         .psubd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_sub, false),
         .psubq => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i64x2_sub, false),
         .pcmpeqb => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i8x16_eq, false),

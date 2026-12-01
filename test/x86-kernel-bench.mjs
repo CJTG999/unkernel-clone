@@ -26,7 +26,7 @@ const compare = (bytes, w) => w.compareLines
 	: Buffer.from(bytes);
 const report = { date: new Date().toISOString(), node: process.version, v8: process.versions.v8,
 	host: { hostname: hostname(), release: release(), cpus: cpus() }, spec,
-	specSha256: hash(await readFile(specFile)), timingEligible: !spec.profiles,
+	specSha256: hash(await readFile(specFile)), timingEligible: !spec.diagnostic && !spec.profiles,
 	inputs: [], references: [], samples: [], consoles: [] };
 const save = () => writeFile(output, JSON.stringify(report, null, 2) + "\n");
 const references = new Map();

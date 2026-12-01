@@ -716,6 +716,7 @@ fn validVexForm(insn: Insn) bool {
             0xc5 => pp == 1 and unused and short and insn.isReg(),
             0xd7 => pp == 1 and unused and insn.isReg(),
             0xf4, 0xf5 => pp == 1,
+            0xd8, 0xd9, 0xdc, 0xdd, 0xe8, 0xe9, 0xec, 0xed => pp == 1,
             0x5a => pp >= 2 or unused,
             0xe6 => pp != 0 and unused,
             else => true,

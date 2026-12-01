@@ -31,7 +31,7 @@ const report = {
   date: new Date().toISOString(), node: process.version, v8: process.versions.v8,
   host: { hostname: hostname(), platform: platform(), release: release(), cpus: cpus() },
   spec, specSha256: digest(await readFile(specPath)),
-  timingEligible: true,
+  timingEligible: !spec.diagnostic,
   variants: variants.map(({ module, ...v }) => v), workloads: [], samples: [],
 };
 const inspector = spec.profiles ? new Session() : null;
@@ -73,7 +73,7 @@ async function run(v, elf, args, profile, executableName) {
   const statsInstrumented = stderr.includes("[kwemu-stats]");
   if (statsInstrumented) report.timingEligible = false;
   return { status, stdout, stderr, wallMs, instructions: stats[1], guestMs: +stats[2], mips: +stats[3],
-    statsInstrumented, timingEligible: !statsInstrumented && !profile,
+    statsInstrumented, timingEligible: !spec.diagnostic && !statsInstrumented && !profile,
     jit: { ...jit.stats, compileNs: String(jit.stats.compileNs) } };
 }
 

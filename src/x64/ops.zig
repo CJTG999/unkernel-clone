@@ -73,6 +73,7 @@ pub const VecKind = enum(u8) {
     vandn = 3,
     vor = 4,
     vxor = 5,
+    // Byte/word add/sub aux: 0 wrapping, 1 unsigned saturation, 2 signed.
     paddb = 6,
     paddw = 7,
     paddd = 8,
@@ -272,6 +273,14 @@ fn fpScalarKind(op: u8) u64 {
 /// decoded tier runs it through the reference executor, which raises #XM exactly.
 fn fpScalarEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, op: u8, pp: u2, len: u8, off: u16) Dec {
     return vecOpEnc(d_reg, s1, s2, is_vex, 0, .fp_s, fpScalarKind(op) | (@as(u64, @intFromBool(pp == 3)) << 2), len, off);
+}
+
+fn packedSaturation(opcode: u8) u64 {
+    return switch (opcode) {
+        0xd8, 0xd9, 0xdc, 0xdd => 1,
+        0xe8, 0xe9, 0xec, 0xed => 2,
+        else => 0,
+    };
 }
 
 fn vecOpEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecKind, imm: u64, len: u8, off: u16) Dec {
@@ -881,12 +890,12 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             },
             0x64...0x66, 0x74...0x76, 0xd4, 0xd8...0xda, 0xdc...0xde, 0xe8...0xea, 0xec...0xee, 0xf8...0xfe => if (pp == 1 and insn.isReg()) {
                 const vk: ?VecKind = switch (insn.op) {
-                    0xfc => .paddb,
-                    0xfd => .paddw,
+                    0xdc, 0xec, 0xfc => .paddb,
+                    0xdd, 0xed, 0xfd => .paddw,
                     0xfe => .paddd,
                     0xd4 => .paddq,
-                    0xf8 => .psubb,
-                    0xf9 => .psubw,
+                    0xd8, 0xe8, 0xf8 => .psubb,
+                    0xd9, 0xe9, 0xf9 => .psubw,
                     0xfa => .psubd,
                     0xfb => .psubq,
                     0x74 => .pcmpeqb,
@@ -901,7 +910,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     0xee => .pmaxsw,
                     else => null,
                 };
-                if (vk) |k| return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, k, 0, insn.len, off);
+                if (vk) |k| return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, k, packedSaturation(insn.op), insn.len, off);
             },
             else => {},
         }
@@ -1098,12 +1107,12 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     },
                     0x64...0x66, 0x74...0x76, 0xd4, 0xd8...0xda, 0xdc...0xde, 0xe8...0xea, 0xec...0xee, 0xf8...0xfe => if (pp == 1 and insn.isReg() and allow_256_int) {
                         const vk: ?VecKind = switch (insn.op) {
-                            0xfc => .paddb,
-                            0xfd => .paddw,
+                            0xdc, 0xec, 0xfc => .paddb,
+                            0xdd, 0xed, 0xfd => .paddw,
                             0xfe => .paddd,
                             0xd4 => .paddq,
-                            0xf8 => .psubb,
-                            0xf9 => .psubw,
+                            0xd8, 0xe8, 0xf8 => .psubb,
+                            0xd9, 0xe9, 0xf9 => .psubw,
                             0xfa => .psubd,
                             0xfb => .psubq,
                             0x74 => .pcmpeqb,
@@ -1118,7 +1127,7 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                             0xee => .pmaxsw,
                             else => null,
                         };
-                        if (vk) |k| return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, k, 0, insn.len, off);
+                        if (vk) |k| return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, k, packedSaturation(insn.op), insn.len, off);
                     },
                     else => {},
                 }

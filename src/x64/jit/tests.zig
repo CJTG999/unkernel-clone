@@ -158,10 +158,10 @@ pub const Machine = struct {
 };
 
 fn expectEqMachines(a: *const Machine, b: *const Machine, ev_a: u32, ev_b: u32) !void {
-    if (ev_a != ev_b or a.cpu.ev.access != b.cpu.ev.access or a.cpu.ev.addr != b.cpu.ev.addr or a.cpu.icount != b.cpu.icount) {
-        std.debug.print("ev/icount mismatch: tier=({},{},{x},ic={}) ref=({},{},{x},ic={}) rip=({x},{x})\n", .{
-            ev_a,       a.cpu.ev.access, a.cpu.ev.addr, a.cpu.icount,
-            ev_b,       b.cpu.ev.access, b.cpu.ev.addr, b.cpu.icount,
+    if (ev_a != ev_b or a.cpu.ev.access != b.cpu.ev.access or a.cpu.ev.addr != b.cpu.ev.addr or a.cpu.ev.insn != b.cpu.ev.insn or a.cpu.icount != b.cpu.icount) {
+        std.debug.print("ev/icount mismatch: tier=({},{},{x},insn={x},ic={}) ref=({},{},{x},insn={x},ic={}) rip=({x},{x})\n", .{
+            ev_a,       a.cpu.ev.access, a.cpu.ev.addr, a.cpu.ev.insn, a.cpu.icount,
+            ev_b,       b.cpu.ev.access, b.cpu.ev.addr, b.cpu.ev.insn, b.cpu.icount,
             a.regs.rip, b.regs.rip,
         });
         return error.TestUnexpectedResult;
@@ -474,6 +474,14 @@ test "x64 jit: cached AVX paths follow XCR0 across calls" {
         &.{ 0xc5, 0xf1, 0x61, 0xc2 }, // VPUNPCKLWD
         &.{ 0xc5, 0xf1, 0xf4, 0xc2 }, // VPMULUDQ
         &.{ 0xc5, 0xfd, 0xf5, 0xc2 }, // VPMADDWD
+        &.{ 0xc5, 0xf1, 0xdc, 0xc2 }, // VPADDUSB
+        &.{ 0xc5, 0xfd, 0xdd, 0xc2 }, // VPADDUSW
+        &.{ 0xc5, 0xf1, 0xd8, 0xc2 }, // VPSUBUSB
+        &.{ 0xc5, 0xfd, 0xd9, 0xc2 }, // VPSUBUSW
+        &.{ 0xc5, 0xf1, 0xec, 0xc2 }, // VPADDSB
+        &.{ 0xc5, 0xfd, 0xed, 0xc2 }, // VPADDSW
+        &.{ 0xc5, 0xf1, 0xe8, 0xc2 }, // VPSUBSB
+        &.{ 0xc5, 0xfd, 0xe9, 0xc2 }, // VPSUBSW
         &.{ 0xc5, 0xfa, 0x7e, 0xc1 }, // VMOVQ register
         &.{ 0xc5, 0xfa, 0x7e, 7 }, // VMOVQ load
         &.{ 0xc5, 0xf9, 0xd6, 7 }, // VMOVQ store
@@ -546,6 +554,102 @@ test "x64 jit: disabling AVX state preserves hardware CPUID and compiled integer
             try t.expect(jitStats(&ms[0]).compiles != 0);
             try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
         }
+    };
+}
+
+test "x64 jit: saturating packed add and subtract retain wrapping variants and every lane" {
+    const O = @import("../ops.zig");
+    const aliases = [_][3]u8{ .{ 0, 0, 1 }, .{ 0, 0, 0 }, .{ 1, 0, 1 }, .{ 3, 1, 2 }, .{ 15, 14, 13 } };
+    const opcodes = [_]u8{ 0xd8, 0xd9, 0xdc, 0xdd, 0xe8, 0xe9, 0xec, 0xed, 0xf8, 0xf9, 0xfc, 0xfd };
+    const patterns = [_]u64{
+        0,                     0xffff_ffff_ffff_ffff, 0x0101_0101_0101_0101,
+        0x7f7f_7f7f_7f7f_7f7f, 0x8080_8080_8080_8080, 0x7fff_7fff_7fff_7fff,
+        0x8000_8000_8000_8000, 0x0001_0001_0001_0001, 0xfffe_fffe_fffe_fffe,
+        0x0000_ffff_7fff_8000, 0x0123_4567_89ab_cdef,
+    };
+    var seed: u64 = 0x0182_7364_a5b6_c7d8;
+    for ([_]bool{ false, true }) |compat| for (opcodes) |opcode| for (0..3) |form| {
+        for (aliases) |alias| for ([_]bool{ false, true }) |w| {
+            if (compat and (alias[0] >= 8 or alias[2] >= 8 or (form != 0 and alias[1] >= 8) or (form == 0 and w))) continue;
+            const first = if (form == 0) alias[0] else alias[1];
+            var code: [8]u8 = undefined;
+            var n: usize = 0;
+            if (form == 0) {
+                code[n] = 0x66;
+                n += 1;
+                if (w or alias[0] >= 8 or alias[2] >= 8) {
+                    code[n] = 0x40 | @as(u8, if (w) 8 else 0) | @as(u8, if (alias[0] >= 8) 4 else 0) | @as(u8, if (alias[2] >= 8) 1 else 0);
+                    n += 1;
+                }
+                code[n] = 0x0f;
+                n += 1;
+            } else {
+                code[n] = 0xc4;
+                code[n + 1] = 0x41 | @as(u8, if (alias[0] < 8) 0x80 else 0) | @as(u8, if (alias[2] < 8) 0x20 else 0);
+                code[n + 2] = (@as(u8, if (w) 1 else 0) << 7) | ((15 - first) << 3) | @as(u8, if (form == 2) 4 else 0) | 1;
+                n += 3;
+            }
+            code[n] = opcode;
+            code[n + 1] = 0xc0 | ((alias[0] & 7) << 3) | (alias[2] & 7);
+            code[n + 2] = 0xcc;
+            n += 3;
+            const word = opcode & 1 != 0;
+            const subtract = opcode & 4 == 0;
+            const saturation: u8 = if (opcode >= 0xf0) 0 else if (opcode >= 0xe0) 2 else 1;
+            const kind: O.VecKind = if (subtract) (if (word) .psubw else .psubb) else (if (word) .paddw else .paddb);
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| m.code(0x10000, code[0..n]);
+            for (0..2) |_| for (patterns) |a| for (patterns) |b| {
+                var input: [16][4]u64 = undefined;
+                for (&input) |*r| for (r) |*lane| {
+                    seed = seed *% 6364136223846793005 +% 1;
+                    lane.* = seed;
+                };
+                input[first] = .{ a, ~a, a ^ 0x1234_5678_9abc_def0, ~a ^ 0xfedc_ba98_7654_3210 };
+                input[alias[2]] = .{ b, ~b, b ^ 0xfedc_ba98_7654_3210, ~b ^ 0x1234_5678_9abc_def0 };
+                for (&ms) |*m| {
+                    moveTestRegs(&m.regs);
+                    m.regs.ymm = input;
+                    m.regs.rip = 0x10000;
+                    m.regs.mxcsr = 0xa5a5;
+                    m.cpu.icount = 0;
+                }
+                const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
+                const op = ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)];
+                try t.expectEqual(O.H.vec_op, op.h);
+                try t.expectEqual(@intFromEnum(kind), op.sz & 0x3f);
+                try t.expectEqual(saturation, op.aux);
+                try expectMoveComplete(&ms);
+                // An independent widened-integer oracle checks every active
+                // lane, including cases where both source registers alias.
+                const bits: u6 = if (word) 16 else 8;
+                const mask: u64 = if (word) 0xffff else 0xff;
+                const sign: i32 = if (word) 32768 else 128;
+                for (0..(if (form == 2) @as(usize, 256) else 128) / bits) |lane| {
+                    const q = lane * bits / 64;
+                    const shift: u6 = @intCast(lane * bits % 64);
+                    var x: i32 = @intCast((input[first][q] >> shift) & mask);
+                    var y: i32 = @intCast((input[alias[2]][q] >> shift) & mask);
+                    if (saturation == 2) {
+                        if (x >= sign) x -= sign * 2;
+                        if (y >= sign) y -= sign * 2;
+                    }
+                    const z = if (subtract) x - y else x + y;
+                    const result: i32 = switch (saturation) {
+                        1 => std.math.clamp(z, 0, @as(i32, @intCast(mask))),
+                        2 => std.math.clamp(z, -sign, sign - 1),
+                        else => z,
+                    };
+                    const expected = @as(u32, @bitCast(result)) & @as(u32, @intCast(mask));
+                    try t.expectEqual(expected, @as(u32, @intCast((ms[0].regs.ymm[alias[0]][q] >> shift) & mask)));
+                }
+            };
+            if (jc.enabled) {
+                try t.expect(jitStats(&ms[0]).compiles != 0);
+                try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            }
+        };
     };
 }
 
@@ -651,8 +755,104 @@ test "x64 jit: widening multiply feature faults and reference-only encodings" {
     };
 }
 
-test "x64 jit: invalid packed multiply prefixes raise UD before operand faults" {
-    for ([_]bool{ false, true }) |compat| for ([_]u8{ 0xf4, 0xf5 }) |opcode| for ([_]u8{ 0, 2, 3 }) |pp| for ([_]bool{ false, true }) |memory| {
+test "x64 jit: saturating arithmetic retains MMX and memory fallbacks and fault priority" {
+    const O = @import("../ops.zig");
+    const cases = [_]struct { vex: bool = false, ymm: bool = false, memory: bool = false, mmx: bool = false, locked: bool = false, missing: ?state.Feature = null }{
+        .{ .mmx = true },
+        .{ .memory = true },
+        .{ .vex = true, .memory = true },
+        .{ .vex = true, .ymm = true, .memory = true },
+        .{ .vex = true, .missing = .avx },
+        .{ .vex = true, .memory = true, .missing = .avx },
+        .{ .vex = true, .ymm = true, .missing = .avx2 },
+        .{ .vex = true, .ymm = true, .memory = true, .missing = .avx2 },
+        .{ .locked = true },
+        .{ .memory = true, .locked = true },
+        .{ .vex = true, .locked = true },
+        .{ .vex = true, .ymm = true, .memory = true, .locked = true },
+    };
+    for ([_]bool{ false, true }) |compat| for ([_]u8{ 0xd8, 0xd9, 0xdc, 0xdd, 0xe8, 0xe9, 0xec, 0xed }) |opcode| for (cases) |tc| {
+        var code: [6]u8 = undefined;
+        var n: usize = 0;
+        if (tc.locked) {
+            code[n] = 0xf0;
+            n += 1;
+        }
+        if (tc.vex) {
+            code[n] = 0xc5;
+            code[n + 1] = if (tc.ymm) 0xfd else 0xf9;
+            n += 2;
+        } else {
+            if (!tc.mmx) {
+                code[n] = 0x66;
+                n += 1;
+            }
+            code[n] = 0x0f;
+            n += 1;
+        }
+        code[n] = opcode;
+        code[n + 1] = if (tc.memory) 7 else 0xc1;
+        code[n + 2] = 0xcc;
+        n += 3;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, code[0..n]);
+            if (tc.missing) |feature| _ = xrun.setIsa(m.cpu, state.implemented & ~state.featureBit(feature));
+            moveTestRegs(&m.regs);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 0x30000;
+        }
+        const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
+        // LOCK before VEX is rejected while decoding the prefixes; legacy
+        // LOCK reaches the common encoding check in the generic executor.
+        const handler: O.H = if (tc.locked and tc.vex) .trap_ill else .generic;
+        try t.expectEqual(handler, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)].h);
+        const actual = ms[0].run(100);
+        try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(100));
+        try t.expectEqual(ms[1].cpu.ev.insn, ms[0].cpu.ev.insn);
+        const event: u32 = if (tc.locked or tc.missing != null) kw.KW_EV_ILLEGAL else if (tc.memory) kw.KW_EV_FAULT else kw.KW_EV_BREAKPOINT;
+        try t.expectEqual(event, actual);
+        try t.expectEqual(@as(u64, if (tc.mmx) 2 else 0), ms[0].cpu.icount);
+    };
+}
+
+test "x64 jit: cached failed VEX decodes retain fresh reference metadata" {
+    const O = @import("../ops.zig");
+    const cases = [_]struct { code: []const u8, only64: bool = false }{
+        .{ .code = &.{ 0xf0, 0xc5, 0xf9, 0xd9, 0xc1 } },
+        .{ .code = &.{ 0x66, 0xc5, 0xf9, 0xd9, 0xc1 } },
+        .{ .code = &.{ 0xf2, 0xc5, 0xf9, 0xd9, 0xc1 } },
+        .{ .code = &.{ 0xf3, 0xc5, 0xf9, 0xd9, 0xc1 } },
+        .{ .code = &.{ 0x48, 0xc5, 0xf9, 0xd9, 0xc1 }, .only64 = true },
+        .{ .code = &.{ 0xf0, 0xc4, 0xe1, 0xf9, 0xd9, 0xc1 } },
+        .{ .code = &.{ 0xc4, 0xe0, 0xf9, 0xd9, 0xc1 } },
+        .{ .code = &.{ 0xc4, 0xe4, 0xf9, 0xd9, 0xc1 } },
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |tc| {
+        if (compat and tc.only64) continue;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, tc.code);
+        for (0..3) |_| {
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(100);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(100));
+            try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), actual);
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.ev.insn);
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.icount);
+            const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
+            try t.expectEqual(O.H.trap_ill, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)].h);
+        }
+    };
+}
+
+test "x64 jit: invalid packed integer prefixes raise UD before operand faults" {
+    for ([_]bool{ false, true }) |compat| for ([_]u8{ 0xf4, 0xf5, 0xd8, 0xd9, 0xdc, 0xdd, 0xe8, 0xe9, 0xec, 0xed }) |opcode| for ([_]u8{ 0, 2, 3 }) |pp| for ([_]bool{ false, true }) |memory| {
         var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
         defer for (&ms) |*m| m.deinit();
         const code = [_]u8{ 0xc5, 0xf8 | pp, opcode, if (memory) 7 else 0xc1, 0xcc };

@@ -481,6 +481,16 @@ inline fn setL32(v: *[4]u64, i: usize, val: u32) void {
     v[i >> 1] = (v[i >> 1] & ~(@as(u64, 0xffff_ffff) << sh)) | (@as(u64, val) << sh);
 }
 
+inline fn saturatingAddSub(comptime T: type, comptime subtract: bool, a: T, b: T, signed: bool) T {
+    if (signed) {
+        const S = if (T == u8) i8 else i16;
+        const x: S = @bitCast(a);
+        const y: S = @bitCast(b);
+        return @bitCast(if (subtract) x -| y else x +| y);
+    }
+    return if (subtract) a -| b else a +| b;
+}
+
 // Vector temporaries otherwise enlarge the central dispatch's Wasm frame,
 // slowing integer-only blocks as well as vector execution.
 pub noinline fn execVecOp(r: *Regs, op: Op) void {
@@ -568,11 +578,19 @@ pub noinline fn execVecOp(r: *Regs, op: Op) void {
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .paddb => {
-            for (0..nbytes) |i| setL8(&out, i, getL8(a, i) +% getL8(b, i));
+            if (op.aux == 0) {
+                for (0..nbytes) |i| setL8(&out, i, getL8(a, i) +% getL8(b, i));
+            } else {
+                for (0..nbytes) |i| setL8(&out, i, saturatingAddSub(u8, false, getL8(a, i), getL8(b, i), op.aux == 2));
+            }
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .paddw => {
-            for (0..nbytes / 2) |i| setL16(&out, i, getL16(a, i) +% getL16(b, i));
+            if (op.aux == 0) {
+                for (0..nbytes / 2) |i| setL16(&out, i, getL16(a, i) +% getL16(b, i));
+            } else {
+                for (0..nbytes / 2) |i| setL16(&out, i, saturatingAddSub(u16, false, getL16(a, i), getL16(b, i), op.aux == 2));
+            }
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .paddd => {
@@ -584,11 +602,19 @@ pub noinline fn execVecOp(r: *Regs, op: Op) void {
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .psubb => {
-            for (0..nbytes) |i| setL8(&out, i, getL8(a, i) -% getL8(b, i));
+            if (op.aux == 0) {
+                for (0..nbytes) |i| setL8(&out, i, getL8(a, i) -% getL8(b, i));
+            } else {
+                for (0..nbytes) |i| setL8(&out, i, saturatingAddSub(u8, true, getL8(a, i), getL8(b, i), op.aux == 2));
+            }
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .psubw => {
-            for (0..nbytes / 2) |i| setL16(&out, i, getL16(a, i) -% getL16(b, i));
+            if (op.aux == 0) {
+                for (0..nbytes / 2) |i| setL16(&out, i, getL16(a, i) -% getL16(b, i));
+            } else {
+                for (0..nbytes / 2) |i| setL16(&out, i, saturatingAddSub(u16, true, getL16(a, i), getL16(b, i), op.aux == 2));
+            }
             writeVecOut(r, dst, is_vex, is_256, out);
         },
         .psubd => {

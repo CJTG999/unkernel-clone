@@ -33,6 +33,10 @@ Statistics instrumentation observed in harness output marks the report
 `timingEligible: false` and replaces timing summaries with `DIAGNOSTIC`.
 Keep per-sample eligibility as well, so profile rounds cannot be mistaken
 for accepted timings when reading raw JSON.
+Set `"diagnostic": "REASON"` in either driver's specification for a run
+with concurrent validation, a custom preload or another reason to exclude
+all timings. This forces the report, and CPU harness samples, to be
+ineligible while retaining every correctness check.
 `variableInstructions` is only for a workload with variable diagnostic
 output such as CoreMark's elapsed time; deterministic workloads must have
 identical retirement counts. `compareLines` selects validated outputs
@@ -69,6 +73,16 @@ when the kernel exposes statistics (`kernel/build.sh stats`). Such a
 profiled report, or one with observed kwemu instrumentation, sets
 `timingEligible` to false and prints `DIAGNOSTIC` instead of timing medians.
 Output, signal and cumulative host-JIT validation remain mandatory.
+
+For generated-module names in CPU profiles, preload
+`test/kwemu-jit-names.mjs` and set `KWEMU_PROFILE_MODULES` to an empty
+output directory. It saves original module bytes under their SHA256 and
+appends only a custom function-name section to the instantiated module.
+Profiles then identify generated functions by that original hash. The
+manifest records original and named sizes. This is a diagnostic run:
+set the specification's `diagnostic` reason and exclude its timings.
+The preload requires the generated code's current no-function-import
+contract; it does not alter instructions or supply an execution backend.
 
 CoreMark must receive `0 0 0x66 3000`: setting `ITERATIONS` at build time
 does not prevent the argument-based port from auto-calibrating when
@@ -953,7 +967,7 @@ before writing a destination half, retain legacy upper halves and clear
 the VEX.128 upper half. Preserve flags and MXCSR. The
 [Wasm SIMD specification](https://github.com/WebAssembly/simd/blob/main/proposals/simd/SIMD.md)
 defines the corresponding widening and wrapping operations. Hosts without
-SIMD retain the decoded helper path.
+SIMD use the existing generic JIT fallback or decoded executor.
 
 New differential groups exercise both modes, widths, ignored W bits,
 source/destination aliases and high registers, cold/warm runs, randomized
@@ -1054,6 +1068,139 @@ The cold CoreMark, gzip, sort, Python mix and Node startup regressions
 remain visible. No uniform improvement or final Box64 acceptance is
 established. The final comparison must run Box64 on the eventual common
 kernel rather than reuse medians from earlier installations.
+
+## Saturating packed arithmetic
+
+The statistics-only gzip run after widening multiply records 2,095,196
+generic operations among 820,578,235 retired instructions. PSUBUSW accounts
+for 2,088,889 of them: 2,055,549 compiled calls and 33,340 decoded
+executions. Implement the complete byte/word, signed/unsigned saturating
+add/subtract family: PADDUSB, PADDUSW, PADDSB, PADDSW, PSUBUSB, PSUBUSW,
+PSUBSB and PSUBSW. This is an instruction-family optimization, without
+workload addresses, inputs or output substitutions.
+
+Reuse the byte/word add/subtract vector kinds with auxiliary modes for
+wrapping, unsigned saturation and signed saturation. Existing wrapping
+forms keep auxiliary zero and their previous decoded arithmetic. No
+selector renumbering, op growth or shared CPU layout change is needed.
+The decoded helper saturates in the appropriate signed or unsigned type;
+the SIMD JIT selects the matching standard Wasm saturating instruction
+while emitting code, without adding a guest runtime mode branch. Legacy
+XMM, VEX.128 and AVX2 VEX.256 register forms retain independent lanes,
+source snapshots, flags, MXCSR and upper-half rules. MMX and memory forms
+remain reference operations.
+
+Differentials cover the existing wrapping forms as well as all eight
+new operations, both modes, widths, ignored W bits, high registers and
+aliases, cold/warm execution, full-state canaries and edge-value pairs.
+An independent widened-integer oracle also checks every active lane.
+Feature-disabled and invalid LOCK cases compare exact exceptions,
+retirement and state. Extend XCR0 changes across all eight families.
+
+The expanded physical VEX oracle adds 32 forms without renumbering the
+previous ones: 139 forms, 71,168 combinations and 58,152 #UD results.
+Another 6,144 invalid saturating-prefix accesses to an unmapped operand
+all raise #UD, in addition to the previous 1,536 multiply cases. The old
+shared validator misclassifies 12,288 new combinations; adding `pp == 1`
+for these eight opcodes produces zero dispatcher mismatches. Reference
+decoding and arithmetic remain independent of the optimized paths. An
+initial test fixture incorrectly expects the generic handler for LOCK
+before VEX; the raw decoder already rejects that prefix combination as
+`trap_ill`. Correct the fixture to require that exact handler while
+retaining all full-state, event and retirement comparisons. Keep its
+failure separately from the actual prefix-validator defect.
+
+The complete event comparison then exposes a distinct cached-decode
+metadata error: `trap_ill` stores the first prefix byte although fresh
+reference decoding returns zero when no instruction can be completed.
+Keep the consumed raw bytes for invalidation, but emit zero metadata for
+that cached failure. Leave the reference executor unchanged. The common
+x86 machine comparison now includes `ev.insn` for every existing and new
+differential. Add cold and repeated cached failures for LOCK, 66/F2/F3,
+REX and invalid VEX maps in both applicable modes; require zero retirement
+and unchanged state. The retained pre-fix test reports reference zero
+against cached `0xf0`.
+
+Normal and atomics builds pass 210 physical x86 comparisons each and 95
+Wasm JIT units per SIMD setting, with zero compilation failures or module
+leaks after the metadata correction. Both AArch64 configurations pass 77
+oracle comparisons, 140 Wasm units with one expected skip per setting and
+300-seed fuzz. The identical cached native image independently reports
+197 passed, eight skipped and zero failures. The final rebuilt kernel
+matrix passes 79/79; all four stack guards pass all five programs and
+check 14,653 UP or 15,068 SMP assignments. All five final patch/bundle
+checks pass, including byte-identical UP/SMP remapping. All four disposable
+Alpine SSH configurations and their twelve Python comparisons pass.
+
+Retain two API failures rather than changing assertions: a timed-out
+snapshot commit's background counter under concurrent validation, and
+capture replay already reporting `stop` during a separate suite run. A
+full comparison using the preceding bundle passes 156 tests with three
+optional skips; that control initially overlaps the patch check. A
+subsequent isolated run of the unchanged final bundle also passes 156
+with three skips. Both use two guest CPUs and suite concurrency four.
+The intermittent snapshot causes remain unresolved verification limits.
+
+Eighteen correct statistics samples have zero warnings or JIT failures;
+their timings remain ineligible. The representative gzip generic count
+falls to 6,307 with the same 820,578,235 retired instructions. CoreMark
+records 1,126 generic operations and Python mix 11,895,215. A separate
+normal-code diagnostic retains five correct CoreMark samples, excludes
+every timing through the explicit diagnostic flag, and captures 43
+original generated modules totaling 417,419 bytes. All saved SHA256
+digests match their original bytes. Three C ABI anchors verify the
+function-index offset used to symbolize the root module; the profile
+still spends substantial time in generated code and `kw_x64_run`.
+These profiles run alongside validation and cannot establish speedups.
+
+An isolated five-round CPU comparison retains 264 correct harness samples
+and twelve correct CoreMark samples, all statistics-free and eligible.
+The process runs on host CPUs 0-7 without overlapping builds, tests or
+profiles. Values below are decoded / JIT medians:
+
+| Workload | Widening multiply (ms) | With saturating arithmetic (ms) |
+| --- | --- | --- |
+| x64 memory | 66.08 / 13.53 | 66.22 / 13.52 |
+| x64 fibonacci | 832.19 / 126.17 | 832.03 / 125.93 |
+| x64 SHA256 | 260.10 / 26.54 | 260.38 / 26.96 |
+| x64 interpreter | 475.90 / 110.15 | 464.11 / 111.47 |
+| x64 FP, scale 1 | 42.99 / 18.61 | 43.69 / 18.88 |
+| x64 FP, scale 8 | 313.39 / 81.30 | 323.60 / 81.49 |
+| i386 memory | 322.73 / 182.57 | 320.62 / 180.43 |
+| i386 fibonacci | 935.88 / 224.14 | 941.41 / 224.48 |
+| i386 SHA256 | 350.73 / 121.67 | 350.34 / 121.97 |
+| i386 interpreter | 520.05 / 183.99 | 524.53 / 189.60 |
+| i386 FP | 298.56 / 292.61 | 298.78 / 286.11 |
+
+CoreMark JIT is effectively unchanged: 1252.81 to 1252.85 ms. The preceding
+instruction distribution does not identify saturating arithmetic as a
+CoreMark hot path. Retain the i386 interpreter, x64 FP and other regressions.
+
+A separate isolated application comparison retains 132 correct samples
+over three rotated boots per kernel, default guest ASLR, zero host
+warnings and zero JIT failures:
+
+| Workload | Widening multiply first / later (ms) | With saturating arithmetic first / later (ms) |
+| --- | --- | --- |
+| CoreMark 3000 | 1304.58 / 1234.43 | 1258.82 / 1163.68 |
+| gzip -6, 8 MiB | 834.39 / 937.67 | 800.65 / 797.12 |
+| SHA256, 4 MiB | 40.76 / 40.55 | 40.50 / 40.11 |
+| numeric sort, 200k | 920.85 / 924.99 | 911.10 / 909.79 |
+| Python loop | 12526.53 / 12001.05 | 11002.26 / 12043.97 |
+| Python mix | 9542.90 / 9524.33 | 9145.11 / 9784.76 |
+| Python startup | 256.41 / 254.51 | 250.92 / 254.07 |
+| dash spawning 40 true | 97.83 / 91.83 | 94.96 / 95.12 |
+| Node 24 CPU | 3822.90 / 3132.32 | 3341.50 / 2320.39 |
+| Node 24 crypto | 4756.92 / 4550.37 | 4731.37 / 4626.06 |
+| Node 24 startup | 418.93 / 439.26 | 440.80 / 395.40 |
+
+These are net results of the complete implementation, including the
+opcode-emission change and correctness repairs; improvements in workloads
+without substantial saturating execution cannot be attributed to that
+instruction family alone. Later Python mix, process spawning and crypto,
+and first Node startup still regress. This is not a uniform improvement.
+The final common-kernel fastest-valid Box64 comparison remains pending;
+the overall acceptance target is not met.
 
 ## PALIGNR feature checks
 
