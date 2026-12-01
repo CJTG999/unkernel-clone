@@ -66,7 +66,9 @@ pub const Blocks = struct {
         var cur = pc;
         var end = false;
         var mask: u64 = 0;
-        const isa = cpu.priv.x64.isa;
+        // SIMD VEX forms require enabled XMM/YMM state. Keep raw CPUID
+        // features intact; integer BMI VEX forms do not depend on XCR0.
+        const isa = cpu.priv.x64.isa & (if (cpu.priv.x64.avx_disabled) ~c.featureBit(.avx) else std.math.maxInt(u64));
 
         while (n < max_block) {
             const off = cur & page_mask;

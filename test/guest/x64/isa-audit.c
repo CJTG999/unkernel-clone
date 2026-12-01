@@ -95,10 +95,23 @@ static void op##id##_v256_r(void) { BODY("v" #op " $" #imm ", %%ymm1, %%ymm0, %%
 static void op##id##_v256_m(void) { BODY("v" #op " $" #imm ", %2, %%ymm0, %%ymm0"); }
 #define IMM_VALUES(F, op) F(op, _00, 0) F(op, _07, 7) F(op, _38, 56) F(op, _ff, 255)
 IMM_VALUES(DEFINE_IMM, mpsadbw)
+#define WORD_SHUFFLE_VALUES(F, op) F(op, _00, 0) F(op, _1b, 27) F(op, _4e, 78) F(op, _55, 85) \
+    F(op, _a5, 165) F(op, _aa, 170) F(op, _e4, 228) F(op, _ff, 255)
+#define DEFINE_WORD_SHUFFLE(op, id, imm) \
+static void op##id##_sse_r(void) { BODY(#op " $" #imm ", %%xmm1, %%xmm0"); } \
+static void op##id##_sse_m(void) { BODY(#op " $" #imm ", %2, %%xmm0"); } \
+static void op##id##_v128_r(void) { BODY("v" #op " $" #imm ", %%xmm1, %%xmm0"); } \
+static void op##id##_v128_m(void) { BODY("v" #op " $" #imm ", %2, %%xmm0"); } \
+static void op##id##_v256_r(void) { BODY("v" #op " $" #imm ", %%ymm1, %%ymm0"); } \
+static void op##id##_v256_m(void) { BODY("v" #op " $" #imm ", %2, %%ymm0"); }
+WORD_SHUFFLE_VALUES(DEFINE_WORD_SHUFFLE, pshuflw) WORD_SHUFFLE_VALUES(DEFINE_WORD_SHUFFLE, pshufhw)
 #define DEFINE_ALIGN(op, id, imm) DEFINE_IMM(op, id, imm) \
 static void op##id##_mm_r(void) { MM(#op " $" #imm ", %%mm1, %%mm0"); } \
 static void op##id##_mm_m(void) { MM(#op " $" #imm ", %2, %%mm0"); }
 IMM_VALUES(DEFINE_ALIGN, palignr)
+#define ALIGN_BOUNDARIES(F, op) F(op, _01, 1) F(op, _08, 8) F(op, _0f, 15) F(op, _10, 16) \
+    F(op, _11, 17) F(op, _1f, 31) F(op, _20, 32) F(op, _21, 33) F(op, _7f, 127)
+ALIGN_BOUNDARIES(DEFINE_ALIGN, palignr)
 #define SHIFT_VALUES(F, op) F(op, _00, 0) F(op, _01, 1) F(op, _0f, 15) F(op, _10, 16) \
     F(op, _1f, 31) F(op, _20, 32) F(op, _3f, 63) F(op, _40, 64) F(op, _ff, 255)
 #define SHIFT_OPS(F) F(psrlw) F(psraw) F(psllw) F(psrld) F(psrad) F(pslld) F(psrlq) F(psllq)
@@ -233,6 +246,8 @@ static const struct form forms[] = {
     ENTRY(vmovss_store_reg) ENTRY(vmovsd_store_reg)
     STRING_OPS(STRING_ENTRIES)
     UNPACK_QUAD_OPS(SIMD_ENTRIES)
+    WORD_SHUFFLE_VALUES(IMM_ENTRIES, pshuflw) WORD_SHUFFLE_VALUES(IMM_ENTRIES, pshufhw)
+    ALIGN_BOUNDARIES(ALIGN_ENTRIES, palignr)
 };
 int main(int argc, char **argv) {
     const unsigned count = sizeof(forms) / sizeof(forms[0]);

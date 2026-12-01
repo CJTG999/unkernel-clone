@@ -53,7 +53,7 @@ pub fn usage(o: Op) Use {
         .pmovmskb => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
         .mov_g2x => .{ .read = cm.xbit(s2), .vwrite = cm.vbit(o.d) },
         .mov_x2g => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
-        .vmov, .movq, .pshufd, .psllw_i, .psrlw_i, .psraw_i, .pslld_i, .psrld_i, .psrad_i, .psllq_i, .psrlq_i, .vpbroadcastb, .vpbroadcastw, .vpbroadcastd, .vpbroadcastq, .aesimc => .{
+        .vmov, .movq, .pshufd, .pshufw, .psllw_i, .psrlw_i, .psraw_i, .pslld_i, .psrld_i, .psrad_i, .psllq_i, .psrlq_i, .vpbroadcastb, .vpbroadcastw, .vpbroadcastd, .vpbroadcastq, .aesimc => .{
             .vread = cm.vbit(s2),
             .vwrite = cm.vbit(o.d),
         },
@@ -109,6 +109,17 @@ fn emitSimpleBin(e: *Emit, dst: u8, s1: u8, s2: u8, is_vex: bool, is_256: bool, 
         cm.k128(e, 0, 0);
         e.set(cm.vhiLoc(dst));
     }
+}
+
+fn emitByteShuffle(e: *Emit, dst: u8, first: u8, second: ?u8, is_vex: bool, is_256: bool, perm: *const [16]u8) void {
+    for (0..(if (is_256) @as(usize, 2) else 1)) |lane| {
+        e.get(if (lane == 0) cm.vloLoc(first) else cm.vhiLoc(first));
+        if (second) |reg| e.get(if (lane == 0) cm.vloLoc(reg) else cm.vhiLoc(reg)) else cm.k128(e, 0, 0);
+        e.vop(cm.S.i8x16_shuffle);
+        e.ops(perm);
+        e.set(if (lane == 0) cm.vloLoc(dst) else cm.vhiLoc(dst));
+    }
+    if (!is_256) storeDst(e, dst, is_vex, false);
 }
 
 fn tabAddr(e: *Emit, q_loc: u32, b: u8, shift: u5) void {
@@ -824,6 +835,34 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (is_256) {
                 swizOne(e, cm.vhiLoc(s1), cm.vhiLoc(s2), cm.vhiLoc(dst));
             } else storeDst(e, dst, is_vex, false);
+        },
+        .pshufw => {
+            const imm: u8 = @truncate(o.imm);
+            const first: usize = if (o.imm & 0x100 != 0) 8 else 0;
+            var perm: [16]u8 = undefined;
+            for (&perm, 0..) |*v, i| v.* = @intCast(i);
+            for (0..4) |i| {
+                const dest = first + i * 2;
+                const from = first + ((imm >> @intCast(i * 2)) & 3) * 2;
+                perm[dest] = @intCast(from);
+                perm[dest + 1] = @intCast(from + 1);
+            }
+            emitByteShuffle(e, dst, s2, s2, is_vex, is_256, &perm);
+        },
+        .palignr => {
+            const imm: u8 = @truncate(o.imm);
+            if (imm >= 32) {
+                cm.k128(e, 0, 0);
+                e.set(cm.vloLoc(dst));
+                if (is_256 or is_vex) {
+                    cm.k128(e, 0, 0);
+                    e.set(cm.vhiLoc(dst));
+                }
+            } else {
+                var perm: [16]u8 = undefined;
+                for (&perm, 0..) |*v, i| v.* = @intCast((imm & 15) + i);
+                emitByteShuffle(e, dst, if (imm < 16) s2 else s1, if (imm < 16) s1 else null, is_vex, is_256, &perm);
+            }
         },
         .pshufd => {
             const imm: u8 = @truncate(o.imm);

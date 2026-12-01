@@ -679,6 +679,29 @@ pub noinline fn execVecOp(r: *Regs, op: Op) void {
             }
             writeVecOut(r, dst, is_vex, is_256, out);
         },
+        .pshufw => {
+            const imm: u8 = @truncate(op.imm);
+            const first: usize = if (op.imm & 0x100 != 0) 4 else 0;
+            out = b;
+            for (0..(if (is_256) @as(usize, 2) else 1)) |lane| {
+                const base = lane * 8 + first;
+                for (0..4) |i| setL16(&out, base + i, getL16(b, base + ((imm >> @intCast(i * 2)) & 3)));
+            }
+            writeVecOut(r, dst, is_vex, is_256, out);
+        },
+        .palignr => {
+            const imm: usize = @intCast(op.imm & 0xff);
+            if (imm < 32) {
+                for (0..(if (is_256) @as(usize, 2) else 1)) |lane| {
+                    const base = lane * 16;
+                    for (0..16) |i| {
+                        const at = imm + i;
+                        setL8(&out, base + i, if (at < 16) getL8(b, base + at) else if (at < 32) getL8(a, base + at - 16) else 0);
+                    }
+                }
+            }
+            writeVecOut(r, dst, is_vex, is_256, out);
+        },
         .pshufd => {
             const imm: u8 = @truncate(op.imm);
             for (0..(if (is_256) @as(usize, 2) else @as(usize, 1))) |l128| {

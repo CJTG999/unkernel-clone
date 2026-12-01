@@ -582,6 +582,119 @@ families are PSHUFLW (41,834,219) and PALIGNR (4,533,574). This batch runs
 beside correctness fuzzing to collect exact counters; all its timings are
 ineligible. These are operation counts, not measured application speedups.
 
+## Word shuffles and byte alignment
+
+With interleaves and MOVQ specialized, the representative mixed Python
+diagnostic attributes 41,834,219 remaining generic operations to PSHUFLW
+and 4,533,574 to PALIGNR. Extend register PSHUFLW/PSHUFHW and PALIGNR across
+legacy, VEX.128 and VEX.256 encodings. Keep memory operands on the reference
+path. Word shuffles preserve the unselected half of each 128-bit lane;
+byte alignment concatenates each lane's two sources, shifts by the full
+unsigned imm8 and inserts zeros above that concatenation. Every immediate
+of 32 or more produces zero, including 255. Legacy upper lanes, VEX
+clearing, aliases, flags and MXCSR retain their architectural behavior.
+
+JIT emission uses constant byte-shuffle masks, with a zero source for
+alignments of 16 through 31 and constant zero for larger alignments. The
+decoded executor independently selects source words/bytes. Preserve the
+previous PSHUFD implementation. The 16-byte decoded slot and shared
+multi-ISA core are unchanged.
+
+Differentials cover all 256 immediates, lane widths, both guest modes,
+operand aliases, extended registers and ignored W bits with randomized
+full-state canaries and cold/warm executions. The physical audit appends
+word-shuffle controls and missing byte-alignment boundaries without
+renumbering old forms: 3,175 forms and 76,200 operand cases per guest mode.
+Normal and atomics builds pass 210 physical comparisons each. Their 79-unit JIT runs pass with and without host SIMD, including the
+complete alias/immediate cross-product and availability regressions.
+The combined kernel matrix passes 79/79, and all five programs pass the
+UP/SMP stack guards with JIT on/off. The preceding vector revision also passes 20,000-seed A64 fuzz runs in
+each normal/atomics and host SIMD configuration; the availability update
+passes the regular full A64 suites. Final extended audit and application
+acceptance remain outstanding.
+
+After word shuffles and the availability correction, six correct
+statistics-only Python mixed-workload samples record no host warnings or
+JIT failures. The representative generic count falls from 58,263,020 to
+11,915,168 among 6,955,978,736 retired instructions; 6,790,301,189 execute
+compiled. Only 340 executions remain unclassified. LEAVE, implicit MUL/DIV
+and memory VPCMPEQB are the largest remaining families. These exact counts
+are collected alongside correctness tests and provide no timing comparison.
+
+A separate CoreMark statistics diagnostic now records 648,312 generic
+operations among 1,098,207,108 retired instructions; 1,083,027,090 run in
+compiled code. PMULUDQ and PMADDWD account for most of the remaining
+generic calls. Exact counters identify this distribution but do not show
+where compiled execution spends its time. All four diagnostic samples
+reject timing acceptance. An isolated measurement and profile must guide
+further CoreMark changes.
+
+## Isolated move and SIMD measurements
+
+2026-12-01, the same Core Ultra 7 270K Plus and Node 24.21.0 toolchain,
+with the measurement process pinned to CPUs 0-7. No builds, audits or
+other benchmark jobs overlap. Five rotated measured rounds follow a
+retained warmup round; all 528 CPU samples and 24 CoreMark samples are
+valid and timing-eligible. The four installations retain their binary
+hashes. Each entry below is decoded / JIT median wall milliseconds.
+
+| Workload | Outlined shifts | Integer MOV | Interleave/MOVQ | Word shuffle/align |
+| --- | ---: | ---: | ---: | ---: |
+| x64 mem 2 | 66.47 / 13.65 | 65.84 / 13.41 | 66.03 / 13.57 | 66.10 / 13.94 |
+| x64 fib 34 | 831.84 / 126.63 | 829.16 / 126.74 | 830.85 / 126.60 | 830.62 / 125.92 |
+| x64 sha 1 | 261.26 / 26.88 | 260.43 / 26.80 | 260.74 / 26.80 | 260.27 / 27.22 |
+| x64 interp 5 | 459.14 / 110.43 | 460.13 / 111.34 | 465.16 / 111.99 | 470.68 / 111.64 |
+| x64 fp 1 | 42.74 / 19.02 | 43.11 / 19.09 | 43.46 / 18.96 | 43.26 / 19.22 |
+| x64 fp 8 | 314.64 / 82.09 | 315.92 / 81.93 | 317.81 / 81.81 | 316.72 / 81.45 |
+| i386 mem 2 | 373.42 / 235.58 | 317.43 / 183.73 | 318.92 / 185.05 | 316.18 / 183.27 |
+| i386 fib 34 | 933.90 / 225.11 | 932.61 / 225.40 | 934.36 / 225.08 | 934.33 / 224.74 |
+| i386 sha 1 | 368.67 / 132.38 | 350.70 / 121.29 | 350.54 / 121.38 | 350.23 / 121.93 |
+| i386 interp 5 | 525.64 / 188.40 | 533.11 / 190.70 | 530.29 / 180.78 | 537.45 / 186.22 |
+| i386 fp 1 | 299.31 / 291.71 | 292.81 / 290.00 | 302.20 / 292.58 | 299.60 / 294.59 |
+
+CoreMark 3000 JIT medians in the same comparison are 1576.35, 1550.39,
+1381.77 and 1382.69 ms respectively. Word shuffles target the separately
+identified Python generic work; this CoreMark result does not establish
+a benefit from them. The table retains decoded interpreter and several
+small JIT regressions instead of claiming uniform improvements. All
+inputs use normal enabled vector state; these installations precede the
+execution-window availability check. Its timing effect needs a separate
+comparison. Complete application comparisons
+with the fastest valid Box64 configurations remain outstanding.
+
+## XCR0 and cached AVX availability
+
+The reference checks XCR0 XMM/YMM enable bits before SIMD VEX execution.
+Decoded/JIT blocks were specialized only by hardware ISA features, so a
+warm AVX block could run after the caller disabled YMM state. A directed
+control reproduces two retired instructions and INT3 where the reference
+raises #UD before retirement. This affects the existing VEX specialization
+as well as the added vector paths.
+
+Track AVX-state availability at the x86 execution-window boundary. When
+it changes, release cached specializations using the same shared cache
+reset used for an ISA change. Mask AVX only for decoded specialization;
+keep raw hardware features intact for CPUID and reference execution.
+XSETBV is privileged, so user code cannot change this availability inside
+the window. Legacy instructions and integer BMI VEX forms continue to use
+the decoded/JIT paths. A reserved private byte holds the availability flag;
+compile-time layout checks retain the existing offsets and size, with no
+change to `kw_emu.h` or the public ABI.
+
+New differentials warm and toggle availability across calls for thirteen
+VEX register/load/store families in both modes, including unmapped operands
+when unavailable. Compare state, memory, exception metadata and retirement,
+then re-enable the fast paths. CPUID, ANDN, RORX and SHLX controls keep their
+hardware behavior and compiled integer paths with AVX state disabled.
+The original control and separate copies with either cache reset or the
+specialization mask removed all reproduce the error. The corrected native
+differential passes. Normal and atomics x86 builds each pass 210 physical
+comparisons and 79 JIT units with and without host SIMD; A64 builds each
+pass 77 oracle comparisons and 140 JIT units with one expected skip per
+configuration. The combined kernel matrix also passes 79/79 and all four UP/SMP stack
+guards pass. API/userland integration and a fresh enabled-state timing
+comparison remain in progress.
+
 ## PALIGNR feature checks
 
 The reference PALIGNR case lacked a legacy SSSE3 check and a VEX.256

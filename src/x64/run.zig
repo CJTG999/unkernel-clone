@@ -44,6 +44,15 @@ comptime {
 }
 
 pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+    // XCR0 is supplied with the task state. XSETBV is privileged, so AVX
+    // availability is stable during one user execution window, but can
+    // change between calls. Cached specializations must follow that state
+    // without changing the hardware features reported by CPUID.
+    const avx_disabled = regs.xcr0 & 6 != 6;
+    if (cpu.priv.x64.avx_disabled != avx_disabled) {
+        cpu.resetCache();
+        cpu.priv.x64.avx_disabled = avx_disabled;
+    }
     return tier.run(cpu, regs);
 }
 

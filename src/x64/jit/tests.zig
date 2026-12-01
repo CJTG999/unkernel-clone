@@ -429,6 +429,150 @@ test "x64 jit: scalar vector code stores publish before the next instruction" {
     };
 }
 
+test "x64 jit: cached AVX paths follow XCR0 across calls" {
+    const cases = [_][]const u8{
+        &.{ 0xc5, 0xf1, 0x61, 0xc2 }, // VPUNPCKLWD
+        &.{ 0xc5, 0xfa, 0x7e, 0xc1 }, // VMOVQ register
+        &.{ 0xc5, 0xfa, 0x7e, 7 }, // VMOVQ load
+        &.{ 0xc5, 0xf9, 0xd6, 7 }, // VMOVQ store
+        &.{ 0xc5, 0xfb, 0x70, 0xc1, 0xe4 }, // VPSHUFLW
+        &.{ 0xc4, 0xe3, 0x71, 0x0f, 0xc2, 7 }, // VPALIGNR
+        &.{ 0xc5, 0xf0, 0x58, 0xc2 }, // VADDPS
+        &.{ 0xc5, 0xf1, 0xef, 0xc2 }, // VPXOR
+        &.{ 0xc5, 0xf4, 0x58, 0xc2 }, // VADDPS ymm
+        &.{ 0xc4, 0xe2, 0x71, 0xdc, 0xc2 }, // VAESENC
+        &.{ 0xc5, 0xfa, 0x6f, 7 }, // VMOVDQU load
+        &.{ 0xc5, 0xfa, 0x7f, 7 }, // VMOVDQU store
+        &.{ 0xc5, 0xfb, 0x10, 7 }, // VMOVSD load
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |code| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, code);
+            m.code(0x10000 + code.len, &.{0xcc});
+            @memset(m.mapPage(0x20000, PTE_R | PTE_W), 0xa5);
+        }
+        for ([_]u64{ 7, 3, 7, 5, 7, 1, 7, 2, 7, 4, 7, 0, 7, 6 }) |xcr0| {
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.regs.xcr0 = xcr0;
+                m.regs.gpr[state.RDI] = if (xcr0 & 6 == 6) 0x20020 else 0x30000;
+                m.regs.mxcsr = 0x1f80;
+                for (&m.regs.ymm, 0..) |*r, reg| r.* = .{ 0x3f80_0000_3f80_0000 ^ @as(u64, reg), 0x4000_0000_4000_0000, 0x1357_9bdf_2468_ace0, 0xff00_ff00_ff00_ff00 };
+                m.cpu.icount = 0;
+            }
+            if (xcr0 & 6 == 6) {
+                try expectMoveComplete(&ms);
+                if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles != 0);
+            } else {
+                const actual = ms[0].run(100);
+                const reference = ms[1].runRef(100);
+                try expectEqMachines(&ms[0], &ms[1], actual, reference);
+                try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), reference);
+                try t.expectEqual(ms[1].cpu.ev.insn, ms[0].cpu.ev.insn);
+                try t.expectEqual(@as(u64, 0), ms[0].cpu.icount);
+            }
+            if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    };
+}
+
+test "x64 jit: disabling AVX state preserves hardware CPUID and compiled integer VEX" {
+    const O = @import("../ops.zig");
+    const cases = [_]struct { code: []const u8, first: O.H, cpuid: bool = false }{
+        .{ .code = &.{ 0xb8, 1, 0, 0, 0, 0x0f, 0xa2, 0xcc }, .first = .mov_ri, .cpuid = true },
+        .{ .code = &.{ 0xc4, 0xe2, 0x70, 0xf2, 0xc2, 0xcc }, .first = .bit_r },
+        .{ .code = &.{ 0xc4, 0xe3, 0x7b, 0xf0, 0xc1, 13, 0xcc }, .first = .bit_r },
+        .{ .code = &.{ 0xc4, 0xe2, 0x69, 0xf7, 0xc1, 0xcc }, .first = .bit_r },
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |tc| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, tc.code);
+            moveTestRegs(&m.regs);
+            m.regs.rip = 0x10000;
+            m.regs.xcr0 = 0;
+        }
+        try expectMoveComplete(&ms);
+        const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | (@as(u64, @intFromBool(compat)) << 63));
+        try t.expectEqual(tc.first, ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)].h);
+        if (tc.cpuid) try t.expect(ms[0].regs.gpr[state.RCX] & (1 << 28) != 0);
+        if (jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    };
+}
+
+test "x64 jit: word shuffles and byte align cover every immediate and lane boundary" {
+    const O = @import("../ops.zig");
+    const aliases = [_][3]u8{ .{ 0, 0, 1 }, .{ 0, 0, 0 }, .{ 1, 0, 1 }, .{ 3, 1, 2 }, .{ 15, 14, 13 } };
+    for ([_]bool{ false, true }) |compat| for (0..3) |kind| for (0..3) |form| {
+        for (aliases) |alias| for ([_]bool{ false, true }) |w| {
+            if (compat and (alias[0] >= 8 or (kind == 2 and form != 0 and alias[1] >= 8) or alias[2] >= 8 or (form == 0 and w))) continue;
+            var code: [4096]u8 = @splat(0x90);
+            for (0..256) |imm| {
+                var n = imm * 16;
+                if (form == 0) {
+                    code[n] = if (kind == 2) 0x66 else if (kind == 0) 0xf2 else 0xf3;
+                    n += 1;
+                    if (w or alias[0] >= 8 or alias[2] >= 8) {
+                        code[n] = 0x40 | @as(u8, if (w) 8 else 0) | @as(u8, if (alias[0] >= 8) 4 else 0) | @as(u8, if (alias[2] >= 8) 1 else 0);
+                        n += 1;
+                    }
+                    code[n] = 0x0f;
+                    n += 1;
+                    if (kind == 2) {
+                        code[n] = 0x3a;
+                        n += 1;
+                    }
+                } else {
+                    code[n] = 0xc4;
+                    code[n + 1] = @as(u8, if (kind == 2) 0x43 else 0x41) | @as(u8, if (alias[0] < 8) 0x80 else 0) | @as(u8, if (alias[2] < 8) 0x20 else 0);
+                    const first = if (kind == 2) alias[1] else 0;
+                    code[n + 2] = (@as(u8, if (w) 1 else 0) << 7) | ((15 - first) << 3) | @as(u8, if (form == 2) 4 else 0) | @as(u8, if (kind == 2) 1 else if (kind == 0) 3 else 2);
+                    n += 3;
+                }
+                code[n] = if (kind == 2) 0x0f else 0x70;
+                code[n + 1] = 0xc0 | ((alias[0] & 7) << 3) | (alias[2] & 7);
+                code[n + 2] = @intCast(imm);
+                code[n + 3] = 0xcc;
+            }
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| m.code(0x10000, &code);
+            var seed: u64 = 0x3141_5926_5358_9793;
+            for (0..2) |_| for (0..256) |imm| {
+                const pc = 0x10000 + imm * 16;
+                var input: [16][4]u64 = undefined;
+                for (&input) |*r| for (r) |*lane| {
+                    seed = seed *% 6364136223846793005 +% 1;
+                    lane.* = seed;
+                };
+                for (&ms) |*m| {
+                    moveTestRegs(&m.regs);
+                    m.regs.ymm = input;
+                    m.regs.rip = pc;
+                    m.regs.mxcsr = 0xa5a5;
+                    m.cpu.icount = 0;
+                }
+                const block = try ms[0].cpu.lookupIn(tier.Blocks, pc | (@as(u64, @intFromBool(compat)) << 63));
+                const decoded = ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(block.op)];
+                try t.expectEqual(O.H.vec_op, decoded.h);
+                try t.expectEqual(@intFromEnum(if (kind == 2) O.VecKind.palignr else O.VecKind.pshufw), decoded.sz & 0x3f);
+                try expectMoveComplete(&ms);
+            };
+            if (jc.enabled) {
+                try t.expect(jitStats(&ms[0]).compiles != 0);
+                try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            }
+        };
+    };
+}
+
 test "x64 jit: packed shuffle and align feature faults precede operand access" {
     const cases = [_]struct { code: []const u8, feature: state.Feature }{
         .{ .code = &.{ 0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0 }, .feature = .ssse3 },

@@ -129,6 +129,8 @@ pub const VecKind = enum(u8) {
     fp_s = 58,
     unpack = 59,
     movq = 60,
+    pshufw = 61,
+    palignr = 62,
 };
 
 pub const Op = extern struct {
@@ -847,8 +849,10 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0x60...0x62, 0x68...0x6a, 0x6c, 0x6d => if (pp == 1 and insn.isReg()) {
                 return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, .unpack, unpackControl(insn.op), insn.len, off);
             },
-            0x70 => if (pp == 1 and insn.isReg()) {
-                return vecOpEnc(insn.regField(), 0, insn.rmField(), false, 0, .pshufd, insn.imm & 0xff, insn.len, off);
+            0x70 => if (pp != 0 and insn.isReg()) {
+                const kind: VecKind = if (pp == 1) .pshufd else .pshufw;
+                const control = (insn.imm & 0xff) | (@as(u64, @intFromBool(pp == 2)) << 8);
+                return vecOpEnc(insn.regField(), 0, insn.rmField(), false, 0, kind, control, insn.len, off);
             },
             0x71, 0x72, 0x73 => if (pp == 1 and insn.isReg()) {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
@@ -926,6 +930,10 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                 0xcd => return vecOpEnc(dst, dst, rm, false, 0, .sha256msg2, 0, insn.len, off),
                 else => {},
             }
+        }
+    } else if (!insn.is_vex and insn.map == .of3a and insn.op == 0x0f) {
+        if (insn.p_66 and !insn.p_f2 and !insn.p_f3 and insn.isReg() and hasFeat(isa, .ssse3)) {
+            return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, .palignr, insn.imm & 0xff, insn.len, off);
         }
     } else if (insn.is_vex) {
         if (insn.map == .of38 and insn.isReg()) {
@@ -1055,8 +1063,10 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     0x60...0x62, 0x68...0x6a, 0x6c, 0x6d => if (pp == 1 and insn.isReg() and allow_256_int) {
                         return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, .unpack, unpackControl(insn.op), insn.len, off);
                     },
-                    0x70 => if (pp == 1 and insn.isReg() and allow_256_int) {
-                        return vecOpEnc(insn.regField(), 0, insn.rmField(), true, insn.vex_l, .pshufd, insn.imm & 0xff, insn.len, off);
+                    0x70 => if (pp != 0 and insn.isReg() and allow_256_int) {
+                        const kind: VecKind = if (pp == 1) .pshufd else .pshufw;
+                        const control = (insn.imm & 0xff) | (@as(u64, @intFromBool(pp == 2)) << 8);
+                        return vecOpEnc(insn.regField(), 0, insn.rmField(), true, insn.vex_l, kind, control, insn.len, off);
                     },
                     0x71, 0x72, 0x73 => if (pp == 1 and insn.isReg() and allow_256_int) {
                         const sub: u3 = @truncate((insn.modrm >> 3) & 7);
@@ -1128,6 +1138,8 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     0xdf => if (hasFeat(isa, .aes) and insn.vex_l == 0) return vecOpEnc(dst, insn.vex_vvvv, rm, true, 0, .aesdeclast, 0, insn.len, off),
                     else => {},
                 }
+            } else if (insn.map == .of3a and insn.op == 0x0f and pp == 1 and insn.isReg() and allow_256_int) {
+                return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, .palignr, insn.imm & 0xff, insn.len, off);
             }
         }
     }

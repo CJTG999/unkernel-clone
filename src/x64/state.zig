@@ -66,11 +66,19 @@ pub const Priv = extern struct {
     tsc_off: u64 = 0,
     mem_segment: u8 = 0,
     debug_changed: bool = false,
-    _mem_pad: [2]u8 = @splat(0),
+    avx_disabled: bool = false,
+    _mem_pad: [1]u8 = @splat(0),
     stop_tier: u32 = 0,
     _stop_pad: u32 = 0,
     stop_block: u64 = 0,
 };
+
+comptime {
+    // Consume a reserved byte without moving the existing private fields.
+    std.debug.assert(@sizeOf(Priv) == 64);
+    std.debug.assert(@offsetOf(Priv, "stop_tier") == 44);
+    std.debug.assert(@offsetOf(Priv, "stop_block") == 56);
+}
 
 pub const St = struct {
     r: *Regs,
