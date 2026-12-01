@@ -1235,10 +1235,18 @@ pub fn Jit(comptime I: type) type {
                     return;
                 }
                 if ((rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
-                e.k64(2 * t);
-                e.set(l_next);
                 e.site = 2;
                 I.sync(e);
+                if (t > rg.cur) {
+                    // Later checked entries are still enclosed by their
+                    // dispatch blocks. Exit that block directly, preserving
+                    // the same poll, decode/generation checks and charge.
+                    e.op(W.br);
+                    e.uleb(e.nest - (rg.top + 2 * (rg.n - t)));
+                    return;
+                }
+                e.k64(2 * t);
+                e.set(l_next);
                 e.op(W.br);
                 e.uleb(e.nest - rg.top);
             }

@@ -4288,3 +4288,65 @@ test "x64 jit audit: disabled BMI features raise UD before touching an unmapped 
         try t.expectEqual(@as(u64, 0), m.cpu.icount);
     };
 }
+
+test "x64 jit: every forward member retains checked-entry guards and exact state" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Enter the compiled module directly to observe a rejected checked
+    // entry before run can validate it and resume. The first block is
+    // charged by the caller; compare its architectural effects to fresh
+    // execution, and account separately for the returned extra budget.
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &.{ 0x83, 0xc3, 1, 0xff, 0xe0 }); // ADD EBX, 1; JMP AX
+            for (1..jc.max_members) |i| {
+                m.code(0x10000 + i * 64, &.{ 0x83, 0xc2, 1, 0x83, 0xc6, 1, 0xff, 0xe5 }); // ADD; ADD; JMP BP
+            }
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        const source = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+        for (1..jc.max_members) |i| _ = try ms[0].cpu.lookupIn(tier.Blocks, (0x10000 + i * 64) | key);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, source) == .compiled);
+        const members = ms[0].cpu.priv.jit.members[jc.slotIndex(source)];
+        for (members) |member| try t.expect(member != 0);
+        try t.expectEqual(@as(u64, 2), source.ninsn);
+        for (1..jc.max_members) |i| {
+            const target = &ms[0].cpu.priv.blocks[members[i] - 1];
+            try t.expectEqual(@as(u64, 3), target.ninsn);
+            for (0..5) |guard| {
+                for (&ms) |*m| {
+                    moveTestRegs(&m.regs);
+                    m.regs.rip = 0x10000;
+                    m.regs.gpr[state.RAX] = target.pc & 0xffff_ffff;
+                    m.regs.gpr[state.RBP] = 0x10000;
+                    m.regs.gpr[state.RBX] = 0xffff_ffff;
+                    m.cpu.icount = 0;
+                }
+                const old_op = target.op;
+                const old_gen = target.tgen;
+                if (guard == 2) target.op +%= 1;
+                if (guard == 3) target.tgen = std.math.maxInt(u64);
+                var irq: u32 = @intFromBool(guard == 1);
+                ms[0].cpu.irq_pending = &irq;
+                const extra: u64 = if (guard == 0) target.ninsn - 1 else if (guard == 4) target.ninsn else 100;
+                const ret = jc.enter(ms[0].cpu, source, &ms[0].regs.gpr, extra);
+                ms[0].cpu.irq_pending = null;
+                target.op = old_op;
+                target.tgen = old_gen;
+                const retired: u64 = source.ninsn + (if (guard == 4) target.ninsn else @as(u64, 0));
+                try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), ms[1].runRef(retired));
+                try t.expectEqual(@as(u64, jc.code_done_stop), ret & 0xff);
+                try t.expectEqual(extra - (retired - source.ninsn), ret >> 8);
+                try t.expectEqual(retired, ms[1].cpu.icount);
+                // enter itself never updates icount; run accounts the
+                // charged block and the returned budget exactly once.
+                try t.expectEqual(@as(u64, 0), ms[0].cpu.icount);
+                try t.expectEqual(if (guard == 4) target else source, jc.lastBlock(ms[0].cpu));
+                try t.expectEqualSlices(u8, std.mem.asBytes(&ms[1].regs), std.mem.asBytes(&ms[0].regs));
+                try t.expectEqualSlices(u8, ms[1].mem, ms[0].mem);
+            }
+        }
+        try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}

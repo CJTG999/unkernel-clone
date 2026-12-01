@@ -81,8 +81,13 @@ appends only a custom function-name section to the instantiated module.
 Profiles then identify generated functions by that original hash. The
 manifest records original and named sizes. This is a diagnostic run:
 set the specification's `diagnostic` reason and exclude its timings.
-The preload requires the generated code's current no-function-import
-contract; it does not alter instructions or supply an execution backend.
+The preload selects modules with the emitter's sole function export `f`
+and requires their current no-function-import contract. Other synchronous
+modules, including Node's TypeScript compiler, retain their normal
+construction. `node --test test/kwemu-jit-names.test.mjs` checks actual
+TypeScript initialization, unrelated imports, original captured bytes and
+the strict generated-entry import check. The preload does not alter
+instructions or supply an execution backend.
 
 CoreMark must receive `0 0 0x66 3000`: setting `ITERATIONS` at build time
 does not prevent the argument-based port from auto-calibrating when
@@ -1307,6 +1312,207 @@ implementation comparison, not proof that byte-count reductions predict
 each workload's speed. The final fastest-valid Box64 comparison on one
 common kernel and extended AArch64 audit remain pending. The overall
 performance acceptance target is not met.
+
+Per-process differences of the retained host JIT counters help bound
+compilation costs. First CoreMark compiles for a median 7.146 ms before
+the change and 6.557 ms after it; later CoreMark compiles for 0 and
+0.163 ms respectively. These differences do not explain its much larger
+elapsed-time improvement. Node startup compilation medians are 6.141 ms
+for both kernels on first runs, and 6.995 versus 6.129 ms on later runs,
+with no new GC nudges. The observed Node startup regression therefore
+cannot be explained by increased synchronous JIT compilation time alone.
+Spawn records no new compilations or GC nudges in either implementation.
+These counters do not isolate all runtime, GC, layout or host effects.
+
+## Forward region transfers
+
+Generated-code profiles and source inspection identify a dispatcher round
+trip at every non-self region transfer: set a member index, branch to
+the region loop and dispatch through `br_table` to a checked entry.
+Later members' checked entries are already enclosed by open Wasm blocks.
+Branch directly to that existing label for forward transfers, keeping
+the same state synchronization, interrupt poll, op-index and generation
+validation, and exact instruction charge. Earlier and self transfers keep
+their existing routes. Both ISAs use the shared implementation.
+
+New x86-64/i386 and AArch64 component differentials cover every one of
+the fifteen forward target positions in a sixteen-member region. Enter
+the real compiled module directly so the caller cannot repair a rejected
+entry before it is inspected. Compare complete registers and memory to
+fresh reference execution, and check the returned budget, stop code and
+last executed member for insufficient budget, a pending interrupt,
+changed decoded ops, an invalid generation and an exactly charged
+successful target. The caller's retirement accounting remains separate
+and is checked explicitly.
+
+These tests first pass with the original dispatcher route: 98 x86 Wasm
+units and 141 AArch64 units with one expected skip per SIMD setting.
+A separate deliberately incorrect copy branches to the unchecked member
+body; the new test fails on both ISAs with and without SIMD, returning
+zero extra budget where two must remain. It compiles successfully and
+leaks no modules, distinguishing the guard failure from a rejected Wasm
+module. Production suites remain unfiltered.
+
+The correct route passes 210 physical comparisons per normal/atomics x86
+build and 98 Wasm JIT units per SIMD setting, without compile failures or
+leaks. The kernel matrix passes all 79 cases and assertions; all four
+stack guards pass their five workloads with 14,653 UP or 15,068 SMP
+assignments. Regenerating the XED inventory retains identical 194,147
+representatives from 62,914,560 probes; dispatch has zero decode, length
+or unclassified-UD errors. The physical VEX audit retains 139 forms,
+71,168 combinations, 58,152 UD cases, 1,536 unmapped multiply checks and
+6,144 unmapped saturation checks, with zero dispatcher mismatches.
+
+Both AArch64 builds pass 77 oracle comparisons each and 141 Wasm units
+with one expected skip per SIMD setting, including all four 20,000-seed
+fuzz runs. The corresponding rebuilt native image independently reports
+197 passes, nine skips and zero failures with the same extended fuzz setting.
+Retain the Zig listener's misleading native `failed command` line despite
+its zero exit; do not substitute a previous native image. All five patch
+checks and four Alpine SSH/Python configurations pass.
+
+The first isolated API invocation incorrectly supplies a bare SMP kernel
+without bundled boot metadata: ten tests pass, 120 fail and 25 skip,
+including missing data-disk-template errors. Retain it. Supplying the
+complete bundle with its SMP patch, initramfs and template passes all
+156 applicable tests with three optional skips, two guest CPUs and suite
+concurrency four. No assertion or timeout changes. No accepted timing
+starts after the incorrect invocation; the corrected suite passes first.
+
+Normal-code application profiles retain 36 correct diagnostic samples
+across CoreMark, Python mix and Node startup on both kernels, with zero
+host warnings or JIT failures. All timings are excluded because inspector,
+custom names and concurrent validation are enabled. The initial attempt
+stops before any guest sample because the preload captures Node's own
+TypeScript compiler; the scoped preload and regression above repair that
+diagnostic startup. Retain its failed log and empty manifest.
+
+Across six later Python mix profiles, generated functions account for
+47.79-53.98% of sampled weight and `kw_x64_run` for 25.25-27.47%.
+The latter includes inlined decoded execution and is not solely dispatch
+overhead. These samples identify substantial remaining costs but do not
+establish a speedup or isolate their causes. Preserve the profiles and
+8,052 original captured modules totalling 114,627,295 bytes. Further
+diagnostics must distinguish flag materialization, region transfers,
+crossing instructions and generic execution rather than assume one is
+the sole bottleneck.
+
+2026-12-02, a five-round isolated CPU comparison and three-boot application
+comparison retain 408 correct, statistics-free and timing-eligible samples,
+with zero host warnings or JIT failures. The measurement process uses
+CPUs 0-7 and overlaps no other project execution. CPU medians are decoded
+/ JIT:
+
+| Workload | Unconditional synchronization (ms) | Forward transfers (ms) |
+| --- | --- | --- |
+| x64 memory | 66.40 / 13.94 | 66.47 / 13.90 |
+| x64 fibonacci | 832.87 / 123.39 | 832.51 / 120.38 |
+| x64 SHA256 | 260.73 / 26.89 | 260.36 / 26.57 |
+| x64 interpreter | 474.23 / 106.14 | 473.35 / 104.27 |
+| x64 FP, scale 1 | 42.83 / 18.70 | 42.84 / 18.75 |
+| x64 FP, scale 8 | 314.07 / 81.15 | 313.52 / 81.12 |
+| i386 memory | 321.33 / 181.74 | 320.85 / 182.69 |
+| i386 fibonacci | 941.57 / 224.31 | 942.14 / 214.11 |
+| i386 SHA256 | 350.59 / 121.89 | 350.28 / 120.77 |
+| i386 interpreter | 538.51 / 175.75 | 538.87 / 177.67 |
+| i386 FP | 297.58 / 289.55 | 297.81 / 292.94 |
+
+CoreMark harness JIT changes from 1238.39 to 1217.13 ms. Retain the x64
+FP scale-one and i386 memory, interpreter and FP JIT regressions. The
+following application values are first / later medians:
+
+| Workload | Unconditional synchronization (ms) | Forward transfers (ms) |
+| --- | --- | --- |
+| CoreMark, 3000 | 1206.49 / 1150.00 | 1219.77 / 1123.60 |
+| gzip, 8 MiB | 783.86 / 780.61 | 763.72 / 763.90 |
+| sha256sum, 4 MiB | 39.82 / 40.01 | 40.72 / 39.87 |
+| sort, 200k | 894.94 / 895.40 | 875.94 / 894.40 |
+| Python loop | 11773.01 / 11765.77 | 11252.03 / 11257.38 |
+| Python mix | 9123.22 / 9299.44 | 9098.66 / 9307.48 |
+| Python start | 247.37 / 245.66 | 254.56 / 254.01 |
+| spawn 40 | 96.84 / 91.22 | 96.73 / 90.38 |
+| Node CPU | 3601.07 / 3106.85 | 3823.03 / 3050.65 |
+| Node crypto | 4707.88 / 4584.86 | 4657.19 / 4575.23 |
+| Node start | 360.06 / 490.04 | 372.93 / 389.81 |
+
+First CoreMark and SHA, later Python mix, both Python starts, and first
+Node CPU and startup regress. Later CoreMark retains one 2048.47 ms sample
+alongside 1122.78 and 1123.60 ms; no correct outlier is removed.
+
+A separate startup comparison rotates all three kernels over nine boots
+each, retaining another 162 correct timing-eligible samples with zero
+warnings or JIT failures. It runs only Python start, spawn and Node start
+in that order, so its cache and process history differ from the complete
+application sequence. Values are first / later medians:
+
+| Workload | Saturating arithmetic (ms) | Unconditional synchronization (ms) | Forward transfers (ms) |
+| --- | --- | --- | --- |
+| Python start | 245.94 / 245.11 | 243.43 / 242.53 | 242.72 / 242.54 |
+| spawn 40 | 90.65 / 90.60 | 97.50 / 90.55 | 98.27 / 90.52 |
+| Node start | 431.22 / 419.29 | 448.67 / 382.36 | 399.97 / 399.54 |
+
+Keep the higher first spawn medians against saturating arithmetic and
+the later Node regression against unconditional synchronization. Node
+first-run ranges are 379.30-541.71, 390.07-521.36 and 376.90-561.60 ms
+respectively. These runs do not reproduce a uniform Node startup regression
+or establish a uniform winner; the earlier complete-sequence regressions
+remain recorded. The final complete fastest-valid Box64 comparison on the
+common kernel remains pending, and the overall target is not met.
+
+A fresh isolated comparison on this common kernel focuses on CoreMark,
+gzip and Python mix, with both Box64 versions' default and CALLRET modes,
+three rotated boots and first/later runs. It retains ninety samples:
+seventy-eight correct and twelve incorrect Box64 0.3.4 Python mix outputs,
+including CALLRET. Those incorrect outputs exit zero and still invalidate
+their configurations; the driver exits one after retaining the entire run.
+All native samples pass, with zero host warnings or JIT failures in the
+whole comparison. Statistics and profiles are disabled, with CPUs 0-7 and
+no concurrent work.
+
+The best correct Box64 median is selected across the four configurations;
+the fastest individual correct Box64 sample is also retained:
+
+| Workload / phase | Native median (ms) | Best Box64 median (ms) | Fastest Box64 sample (ms) |
+| --- | --- | --- | --- |
+| CoreMark first | 1195.87 | 1259.51, 0.3.4 CALLRET | 1246.61 |
+| CoreMark later | 1159.35 | 1253.41, 0.3.4 CALLRET | 1251.22 |
+| gzip first | 757.92 | 914.95, 0.4.3 CALLRET | 909.86 |
+| gzip later | 774.61 | 917.08, 0.4.3 CALLRET | 912.76 |
+| Python mix first | 9148.39 | 11712.51, 0.4.3 CALLRET | 11228.37 |
+| Python mix later | 9344.84 | 9548.31, 0.4.3 CALLRET | 9121.21 |
+
+Native medians lead all six focused comparisons, but later Python mix
+leads by only about 2.2% against the best Box64 median and does not beat
+Box64's fastest individual valid sample. CoreMark leads by about 5.3%
+first and 8.1% later. These are not uniform substantial improvements,
+and three focused workloads do not replace the final eleven-workload
+comparison. The overall performance target remains unmet.
+
+## Flag-transfer diagnostic
+
+A separate statistics-only observer counts non-self transfers, complete
+flag materializations and transfers from a lazy producer into a target
+that overwrites every arithmetic flag before any possible fault or use.
+The target analysis conservatively excludes vector guards. It uses spare
+operation-counter entries with assertions preventing overlap with either
+ISA's existing counters. The source patch and raw report are retained
+with the diagnostic evidence; it is not an alternative executor.
+
+All eighteen CoreMark, gzip and Python mix samples pass, with zero
+warnings or JIT failures. Every timing is ineligible because instrumentation
+and concurrent validation are enabled. The observer adds generated code
+and can change region membership. Counts before the target check also
+include transfers that fail that check and still require exact flags;
+they are an opportunity bound, not a promised number of removable updates.
+
+CoreMark records 136.3-137.8 million full flag materializations and
+25.2-31.6 million qualifying transfers per run. Gzip records 88.8-88.9
+million materializations and 23.8-29.6 million qualifying transfers;
+Python mix records 464.1-466.9 million and 76.0-88.9 million respectively.
+These observations justify investigating broader deferral across member
+boundaries while keeping every guard, fault and consumer exact. They do
+not demonstrate a speedup, and no deferred execution path is accepted
+on the strength of these counts alone.
 
 ## PALIGNR feature checks
 
