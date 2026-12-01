@@ -246,12 +246,9 @@ names the member a region left from.
   region is freed when its last home member goes, when the clock evicts
   it, when it is grown (replaced), or on `resetCache`.
 - **Chaining** (caps bit 9, `Emit.chainOut`). At the single exit of every
-  function (registers stored, pc and `cpu.jit.cur` written; a one-block
-  module's side exit refunds the rest of its block first) the code
-  tail-calls the module's chaining helper (`chainHelper`, a function of its
-  own so that its code and locals stay out of the hot function) with `(jl
-  << 8) | code`. If the code is "done", the helper does `run`'s fast path
-  itself: the block-table lookup of pc against
+  function (registers stored, pc and `cpu.jit.cur` written), code that is
+  "done" (a region's side exits refunded; a one-block module refunds its
+  own) does `run`'s fast path itself: the block-table lookup of pc against
   the generations of its page's exec-TLB set, compiled, the budget covers
   it, `I.poll` says nothing stops it; then it charges the block, sets its
   clock bit, names it in `cpu.jit.cur` and tail-calls its slot
@@ -261,7 +258,7 @@ names the member a region left from.
   flat, so the host stack does not grow with the guest's call depth;
   without cheap tail calls (JavaScriptCore) there is no chaining. Growth
   along exits goes on: `State.cur_slot` names the module that runs (set by
-  `enter` and by every chained entry), the helper counts an exit from an
+  `enter` and by every chained entry), `chainOut` counts an exit from an
   open region to another module's block in that block's `hits`, and the
   exit that reaches the threshold returns to `run`, whose `noteExit`
   (with `cur_slot`) grows the region.
