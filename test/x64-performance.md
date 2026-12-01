@@ -45,6 +45,17 @@ A configuration with any invalid sample is reported as `INVALID`;
 it cannot count as a speed win. Raw stdout hashes, stderr, timing samples,
 input hashes, specifications, Node/V8 versions and hardware are retained
 in JSON. Binary output, including gzip, is compared byte for byte.
+Every sample also retains the starting and ending JIT counters and new
+host warnings. The whole boot must retain zero JIT failures for a timing
+to be accepted; a failure in an earlier workload can therefore invalidate
+a later correct output. Keep both counter snapshots to identify the
+originating sample. Do not silently discard host compilation warnings.
+For a separate diagnostic run, preload `test/kwemu-jit-capture.mjs` with
+`node --import ./test/kwemu-jit-capture.mjs ...`. Set
+`KWEMU_JIT_CAPTURE_DIR` to choose the output directory; its default is
+`vendor/build/jit-failures`. It saves the failed synchronous Wasm module
+and original error without replacing that error or changing successful
+module construction. Diagnostic timings do not count for acceptance.
 
 CoreMark must receive `0 0 0x66 3000`: setting `ITERATIONS` at build time
 does not prevent the argument-based port from auto-calibrating when
@@ -300,8 +311,33 @@ does not improve every path. Portable i386 FP uses x87, so scalar SSE
 compilation does not remove its main execution cost. A separate rotated
 comparison of the outlined candidate and the control-cache candidate
 gives x64 FP 1 JIT 19.51 to 19.46 ms and FP 8 JIT 84.26 to 82.09 ms;
-i386 FP JIT changes from 276.38 to 280.82 ms. Broader comparisons remain
-necessary before attributing that variation or claiming a general gain.
+i386 FP JIT changes from 276.38 to 280.82 ms. These small variations do
+not establish a general gain from control caching.
+
+A subsequent five-round comparison covers the whole portable matrix,
+including the cache. The earlier x64 interpreter JIT slowdown does not
+recur in this run; retain both observations rather than attributing the
+difference without further evidence. The longer fib regression relative
+to the earlier rotation/memory implementation remains unresolved.
+
+| Workload | Narrow decoded | Scalar decoded | Narrow JIT | Scalar JIT |
+| --- | ---: | ---: | ---: | ---: |
+| x64 mem 2 | 64.28 | 63.49 | 13.74 | 13.69 |
+| x64 fib 34 | 1083.96 | 818.72 | 127.01 | 126.88 |
+| x64 sha 1 | 281.15 | 257.62 | 33.02 | 32.38 |
+| x64 interp 5 | 734.68 | 632.67 | 250.29 | 248.82 |
+| x64 fp 1 | 237.97 | 42.97 | 219.91 | 19.31 |
+| x64 fp 8 | 1857.76 | 314.67 | 1666.04 | 81.76 |
+| i386 mem 2 | 416.58 | 370.86 | 233.13 | 233.13 |
+| i386 fib 34 | 1164.59 | 912.22 | 226.88 | 225.83 |
+| i386 sha 1 | 392.99 | 375.24 | 140.68 | 140.06 |
+| i386 interp 5 | 900.15 | 846.68 | 408.65 | 405.75 |
+| i386 fp 1 | 303.45 | 303.70 | 293.87 | 286.90 |
+
+A separate interleaved CoreMark 3000 JIT comparison gives 3422.19 ms
+with narrow ALU, 3397.09 ms with outlined scalar arithmetic, and
+3375.47 ms with the control cache. None of these measurements establishes
+the application or Box64 acceptance target.
 
 `fpscalar.c` retains its edge-value, rounding and merge matrix and adds
 393,216 randomized single-operation result/MXCSR comparisons per guest
@@ -335,16 +371,28 @@ skip per SIMD configuration. Kernel integration checks are tracked below.
   modified matrix passed 76/79 with three four-CPU placement failures.
   An original-kernel control passed 79/79; that control alone does not
   prove these intermittent failures unrelated. They remain unresolved.
-- All four UP/SMP, JIT/no-JIT shadow-stack audits and five kernel
-  patch/lowering/bundle checks pass. Disposable amd64 Alpine SSH and
-  Python comparisons pass on one/two CPUs, JIT and no JIT.
+- UP JIT/no-JIT and SMP no-JIT shadow-stack audits pass after scalar FP,
+  checking 14,643 UP or 15,058 SMP stack assignments. The SMP JIT audit
+  stops at the same wakeup-placement assertion in `kwtest-x86_64`, with
+  no stack-overflow report; its remaining four workloads are not counted
+  as passing. Earlier binaries passed all four complete audits.
+  All five rebuilt kernel patch/lowering/bundle checks pass. Disposable
+  amd64 Alpine SSH and 12 Python comparisons per configuration pass on
+  one/two CPUs, JIT and no JIT, after the scalar change.
 - API suite: 156 pass, three optional skips with two guest CPUs and four
   concurrent tests. Default host-sized concurrency previously had two
   snapshot/audio timing failures, retained as a verification limitation.
 
-The four stack audits, kernel patch checks, API and Alpine checks above
-precede the scalar-FP change; their new rerun and the corrected full
-application comparison remain outstanding. i386 has CPU-harness coverage; the unified Linux
+The API rerun after scalar FP again passes 156 tests with three optional
+skips. A corrected application run encountered one host JIT failure during
+Box64 sort while its output still matched. Its cumulative counter also
+invalidated later correct outputs. That run was interrupted and retained;
+it is not an accepted application comparison. A six-boot diagnostic over
+CoreMark, gzip, SHA and sort captures warnings and failing Wasm modules;
+all 240 samples pass without reproducing the failure. Its timings are
+excluded because CPU validation ran concurrently. The rare failure still
+needs investigation, and the corrected full application comparison is
+outstanding. i386 has CPU-harness coverage; the unified Linux
 kernel still has no CONFIG_COMPAT for i386 tasks. Tests on an x86 host do
 not establish x86 memory ordering on a physical AArch64 host. Browser
 tests have not been run. No existing ISA tests are removed or relaxed.

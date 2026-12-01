@@ -58,10 +58,12 @@ let invalid = 0;
 for (let round = 0; round < rounds; round++) for (let ki = 0; ki < spec.kernels.length; ki++) {
 	const k = spec.kernels[(ki + round) % spec.kernels.length];
 	let consoleText = "";
+	const warnings = [];
 	const vm = await createKernelOn(platform, { kernel: resolve(k.file), initrd: spec.initrd ? resolve(spec.initrd) : undefined,
 		memoryMiB: spec.memoryMiB ?? 2048, cpus: spec.cpus ?? 1, jit: true,
 		mounts: Object.fromEntries(Object.entries(spec.mounts ?? {}).map(([guest, host]) => [guest, nodeFs(resolve(host))])),
-		onOutput: (b) => { consoleText += Buffer.from(b).toString("utf8"); }, log: () => {} });
+		onOutput: (b) => { consoleText += Buffer.from(b).toString("utf8"); },
+		log: (message) => { warnings.push(String(message)); } });
 	try {
 		for (const command of spec.setup ?? []) {
 			const r = await vm.exec(command[0], command.slice(1), { timeout: 120000 });
@@ -73,6 +75,8 @@ for (let round = 0; round < rounds; round++) for (let ki = 0; ki < spec.kernels.
 				const argv = [...(w.root ? ["chroot", w.root] : []),
 					...(w.root && w.cwd ? ["/usr/bin/kw-arm-sh", "-c", 'cd "$1" && shift && exec "$@"', "kwbench", w.cwd] : []),
 					...(engine.prefix ?? []), ...w.argv];
+				const jitBefore = { ...vm.stats().jit };
+				const warningStart = warnings.length;
 				const t0 = performance.now();
 				let result;
 				try { result = await vm.exec(argv[0], argv.slice(1), { encoding: "buffer", timeout: w.timeout ?? 120000,
@@ -85,7 +89,8 @@ for (let round = 0; round < rounds; round++) for (let ki = 0; ki < spec.kernels.
 					!/(?:Kernel panic|BUG:|Bad page map)/.test(consoleText);
 				if (!valid) invalid++;
 				report.samples.push({ round, kernel: k.name, engine: engine.name, workload: w.name, phase, ms, valid,
-					status: result.exitCode, signal: result.signal, error: result.error, jit, stdoutSha256: hash(result.stdout), comparedSha256: hash(checked),
+					status: result.exitCode, signal: result.signal, error: result.error, jitBefore, jit,
+					warnings: warnings.slice(warningStart), stdoutSha256: hash(result.stdout), comparedSha256: hash(checked),
 					stdout: result.stdout.length < 16384 ? Buffer.from(result.stdout).toString("utf8") : undefined,
 					stderr: Buffer.from(result.stderr).toString("utf8") });
 				await save();
@@ -94,7 +99,7 @@ for (let round = 0; round < rounds; round++) for (let ki = 0; ki < spec.kernels.
 		}
 	} finally {
 		await vm.stop();
-		report.consoles.push({ kernel: k.name, round, text: consoleText });
+		report.consoles.push({ kernel: k.name, round, text: consoleText, warnings });
 		await save();
 	}
 }
