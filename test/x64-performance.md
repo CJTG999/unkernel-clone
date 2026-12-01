@@ -913,10 +913,100 @@ Normal process profiles spend substantial time in `kw_x64_run`. Inspecting
 the same unlowered and lowered kernel shows its disassembly growing from
 about 1,400 to 57,000 lines during lowering and `-O2`, with decoder and
 memory helpers inlined into the driver. [Binaryen 133's inlining policy](https://github.com/WebAssembly/binaryen/blob/version_133/src/passes/Inlining.cpp)
-permits unlimited inlining for functions with one caller by default. Independent function-size-limit
-controls are under measurement; no build-policy improvement is established
-yet. A final Box64 comparison must use the eventual common kernel and
+permits unlimited inlining for functions with one caller by default. An
+isolated control lowers the identical unlowered kernel with the normal
+options and with `--one-caller-inline-max-function-size=0`, `100` or `1000`
+added to `wasm-opt` before `-O2`. The corresponding driver disassemblies
+shrink to about 1,565, 1,700 and 4,284 lines. Three rotated boots per
+variant retain 120 correct application samples with zero warnings or JIT
+failures, statistics and profiling disabled, default guest ASLR and no
+overlapping validation (2026-12-02).
+
+| Workload | Default first / later (ms) | Limit 0 | Limit 100 | Limit 1000 |
+| --- | --- | --- | --- | --- |
+| CoreMark 3000 | 1288.39 / 1193.58 | 1326.10 / 1279.38 | 1323.16 / 1277.20 | 1313.70 / 1219.12 |
+| gzip -6, 8 MiB | 867.01 / 939.21 | 935.71 / 826.52 | 932.02 / 933.20 | 957.04 / 956.29 |
+| Python loop | 11017.46 / 11237.35 | 12280.00 / 11887.97 | 11407.40 / 10833.26 | 12314.67 / 11104.32 |
+| Python startup | 246.12 / 250.09 | 249.00 / 249.56 | 251.23 / 248.46 | 244.63 / 247.12 |
+| Node 24 startup | 482.72 / 423.19 | 438.87 / 390.57 | 458.01 / 368.58 | 443.50 / 400.89 |
+
+Smaller driver code does not establish an overall speed improvement: every
+limit regresses CoreMark, and Python loop results are mixed. Keep the
+existing lowering policy. A final Box64 comparison must use the eventual common kernel and
 cannot infer wins by mixing these separate runs' medians.
+
+## Packed widening multiply
+
+The CoreMark statistics diagnostic above identifies register PMULUDQ and
+PMADDWD as the largest remaining generic families: 423,772 and 211,894
+calls from compiled code, plus 8,222 and 4,106 decoded executions. Add a
+shared decoded vector kind for these two operations, selected by its
+auxiliary field, retaining the 16-byte op and existing CPU/ABI layout.
+Legacy XMM, VEX.128 and AVX2 VEX.256 register forms specialize; MMX and
+memory operands retain the reference path and its access checks.
+
+The decoded executor computes unsigned dword-to-qword products or signed
+word products with wrapping dword pair sums. Wasm SIMD emits an even-dword
+shuffle followed by unsigned widening multiplication, or the signed-word
+dot product. Each YMM half is independent. Read both source operands
+before writing a destination half, retain legacy upper halves and clear
+the VEX.128 upper half. Preserve flags and MXCSR. The
+[Wasm SIMD specification](https://github.com/WebAssembly/simd/blob/main/proposals/simd/SIMD.md)
+defines the corresponding widening and wrapping operations. Hosts without
+SIMD retain the decoded helper path.
+
+New differential groups exercise both modes, widths, ignored W bits,
+source/destination aliases and high registers, cold/warm runs, randomized
+full-register canaries and a cross-product of integer edge values.
+Independent assertions cover the signed minimum-word overflow and the
+maximum unsigned-dword product. Feature-disabled and memory-fault cases
+retain exact event metadata and retirement; warm XCR0 changes include both
+new families. A separate scalar FP loop regression verifies #XM at a
+repeated loop head preserves the preceding iteration's flags. The
+suspected flag-liveness defect does not reproduce: the existing unmasked
+MXCSR guard hands back before compiled arithmetic, so no FP semantics
+change is needed.
+
+The new illegal-prefix test exposes an existing reference error: invalid
+VEX `pp` values for these two opcodes can read an operand before rejecting
+the encoding, or execute it. Add their `pp == 1` condition to the shared
+encoding validator, before either executor accesses memory. Retain fresh
+reference decoding and its arithmetic implementation. The expanded
+physical oracle covers 107 forms, 54,784 combinations and 45,864 #UD
+results; 1,536 additional invalid-prefix accesses to an unmapped operand
+all raise #UD. Both modes cover every vvvv, L, W and B value. Append the
+native masks without renumbering existing forms. With the shared check
+omitted, both the directed differential and native-mask test fail; with
+it restored, the encoding dispatcher has zero mismatches. These counts
+are encoding checks, not exhaustive semantic coverage.
+
+On 2026-12-02, normal and atomics builds each pass 210 physical x86 guest
+comparisons and 92 Wasm JIT units with and without host SIMD, without
+compilation failures or module leaks. Both AArch64 configurations pass 77
+oracle comparisons, 140 Wasm units with one expected skip per SIMD setting
+and the 300-seed block fuzz. The identical cached native test executable
+also passes independently: 197 passed, eight skipped and zero failures.
+The extended 20,000-seed run remains part of final acceptance. XED's
+194,147 representatives retain zero decode, length or unclassified-UD
+mismatches. The kernel matrix passes 79/79. All four stack guards pass
+their five programs, checking 14,653 UP or 15,068 SMP assignments.
+
+The first API attempt incorrectly uses Node's file-concurrency option
+instead of `UNKERNEL_TEST_CONCURRENCY`: it runs with host-sized suite
+concurrency, lacks the existing Alpine image path, records four
+camera/recording failures and skips ten tests. Retain it. With the image
+available, `UNKERNEL_TEST_CPUS=2 UNKERNEL_TEST_CONCURRENCY=4` passes the full
+suite: 156 passed, three optional skips and zero failures. No assertions
+or timeouts change.
+
+Eighteen correct statistics-only CoreMark, gzip and Python mix samples
+retain zero warnings or JIT failures. All timings are ineligible because
+instrumentation is enabled and correctness jobs overlap. A representative
+CoreMark run retires 1,098,267,161 instructions with 1,125 generic
+operations; six runs range from 1,011 to 1,126 generic operations. The
+previous diagnostic's 648,312 generic operations mostly disappear. Formal
+isolated timing and the final common-kernel Box64 comparison are pending;
+the counter reduction alone is not a speedup claim.
 
 ## PALIGNR feature checks
 

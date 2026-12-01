@@ -85,6 +85,27 @@ fn storeDst(e: *Emit, dst: u8, is_vex: bool, is_256: bool) void {
     }
 }
 
+fn emitWidenMul(e: *Emit, dst: u32, a: u32, b: u32, add_pairs: bool) void {
+    // PMULUDQ selects dwords 0 and 2 in each 128-bit lane. Move those
+    // to the low half before unsigned widening multiplication. PMADDWD
+    // directly matches the wrapping signed-word dot product.
+    const even = [16]u8{ 0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15 };
+    e.get(a);
+    if (!add_pairs) {
+        e.get(a);
+        e.vop(cm.S.i8x16_shuffle);
+        e.ops(&even);
+    }
+    e.get(b);
+    if (!add_pairs) {
+        e.get(b);
+        e.vop(cm.S.i8x16_shuffle);
+        e.ops(&even);
+    }
+    e.vop(if (add_pairs) cm.S.i32x4_dot_i16x8_s else cm.S.i64x2_extmul_low_i32x4_u);
+    e.set(dst);
+}
+
 fn emitSimpleBin(e: *Emit, dst: u8, s1: u8, s2: u8, is_vex: bool, is_256: bool, comptime wop: u32, comptime swap: bool) void {
     if (swap) {
         e.get(cm.vloLoc(s2));
@@ -797,6 +818,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .pminsd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_min_s, false),
         .pmaxsd => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_max_s, false),
         .pmulld => emitSimpleBin(e, dst, s1, s2, is_vex, is_256, cm.S.i32x4_mul, false),
+        .pmul_wide => {
+            emitWidenMul(e, cm.vloLoc(dst), cm.vloLoc(s1), cm.vloLoc(s2), o.aux != 0);
+            if (is_256) {
+                emitWidenMul(e, cm.vhiLoc(dst), cm.vhiLoc(s1), cm.vhiLoc(s2), o.aux != 0);
+            } else storeDst(e, dst, is_vex, false);
+        },
         .pmovmskb => {
             e.get(cm.vloLoc(s2));
             e.vop(cm.S.i8x16_bitmask);

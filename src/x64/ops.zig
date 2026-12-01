@@ -131,6 +131,8 @@ pub const VecKind = enum(u8) {
     movq = 60,
     pshufw = 61,
     palignr = 62,
+    /// aux 0: PMULUDQ; aux 1: PMADDWD. Both widen integer products.
+    pmul_wide = 63,
 };
 
 pub const Op = extern struct {
@@ -146,6 +148,7 @@ pub const Op = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(Op) == 16);
+    for (@typeInfo(VecKind).@"enum".fields) |f| std.debug.assert(f.value < 64);
 }
 
 pub const Dec = struct {
@@ -849,6 +852,9 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0x60...0x62, 0x68...0x6a, 0x6c, 0x6d => if (pp == 1 and insn.isReg()) {
                 return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, .unpack, unpackControl(insn.op), insn.len, off);
             },
+            0xf4, 0xf5 => if (pp == 1 and insn.isReg()) {
+                return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, .pmul_wide, insn.op & 1, insn.len, off);
+            },
             0x70 => if (pp != 0 and insn.isReg()) {
                 const kind: VecKind = if (pp == 1) .pshufd else .pshufw;
                 const control = (insn.imm & 0xff) | (@as(u64, @intFromBool(pp == 2)) << 8);
@@ -1062,6 +1068,9 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     },
                     0x60...0x62, 0x68...0x6a, 0x6c, 0x6d => if (pp == 1 and insn.isReg() and allow_256_int) {
                         return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, .unpack, unpackControl(insn.op), insn.len, off);
+                    },
+                    0xf4, 0xf5 => if (pp == 1 and insn.isReg() and allow_256_int) {
+                        return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, .pmul_wide, insn.op & 1, insn.len, off);
                     },
                     0x70 => if (pp != 0 and insn.isReg() and allow_256_int) {
                         const kind: VecKind = if (pp == 1) .pshufd else .pshufw;

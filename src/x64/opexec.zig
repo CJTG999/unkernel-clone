@@ -816,6 +816,20 @@ pub noinline fn execVecOp(r: *Regs, op: Op) void {
             for (0..nlanes32) |i| setL32(&out, i, getL32(a, i) *% getL32(b, i));
             writeVecOut(r, dst, is_vex, is_256, out);
         },
+        .pmul_wide => {
+            if (op.aux == 0) {
+                for (0..nlanes64) |i| out[i] = @as(u64, getL32(a, i * 2)) * @as(u64, getL32(b, i * 2));
+            } else {
+                for (0..nlanes32) |i| {
+                    const a0: i32 = @as(i16, @bitCast(getL16(a, i * 2)));
+                    const a1: i32 = @as(i16, @bitCast(getL16(a, i * 2 + 1)));
+                    const b0: i32 = @as(i16, @bitCast(getL16(b, i * 2)));
+                    const b1: i32 = @as(i16, @bitCast(getL16(b, i * 2 + 1)));
+                    setL32(&out, i, @bitCast(a0 * b0 +% a1 * b1));
+                }
+            }
+            writeVecOut(r, dst, is_vex, is_256, out);
+        },
     }
 }
 

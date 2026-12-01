@@ -236,10 +236,12 @@ pub const S = struct {
     pub const i32x4_min_u = 0xb7;
     pub const i32x4_max_s = 0xb8;
     pub const i32x4_max_u = 0xb9;
+    pub const i32x4_dot_i16x8_s = 0xba;
     pub const i64x2_shl = 0xcb;
     pub const i64x2_shr_u = 0xcd;
     pub const i64x2_add = 0xce;
     pub const i64x2_sub = 0xd1;
     pub const i64x2_eq = 0xd6;
     pub const i64x2_gt_s = 0xd9;
+    pub const i64x2_extmul_low_i32x4_u = 0xde;
 };
