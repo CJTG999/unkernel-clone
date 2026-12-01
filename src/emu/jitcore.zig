@@ -1037,6 +1037,8 @@ pub fn Jit(comptime I: type) type {
             tail: bool = false,
             /// cap_chain usable (State.chain): `chainOut` at every exit.
             chain: bool = false,
+            /// The function index of the module's chaining helper.
+            chain_fn: u32 = 0,
 
             pub fn op(e: *Emit, b: u8) void {
                 if (e.pos < buf_size) {
@@ -1435,11 +1437,73 @@ pub fn Jit(comptime I: type) type {
                     e.set(I.l_code);
                     e.close();
                 }
+                // (jl << 8) | code to the module's chaining helper (`chainHelper`)
+                e.get(l_x);
+                e.get(l_cpu);
+                e.get(l_irq);
+                e.get(l_jl);
+                e.k64(8);
+                e.op(W.i64_shl);
+                e.get(I.l_code);
+                e.op(W.i64_or);
+                e.op(W.return_call);
+                e.uleb(e.chain_fn);
+            }
+
+            /// Call function `f` of this module with cpu = 0 (it returns at
+            /// once), so that a lazy engine compiles it now (`emitModule`).
+            fn warmCall(e: *Emit, f: u32) void {
+                for (0..4) |_| e.k64(0);
+                e.call(f);
+                e.op(W.drop);
+            }
+
+            /// The locals `chainBody` works in.
+            const ChainLocals = struct { jl: u32, npc: u32, code: u32, va: u32, ent: u32, lt: u32, own: u32, h: u32 };
+
+            /// A module's chaining helper, function `e.chain_fn` (type 0: x,
+            /// cpu, irqp, r = (jl << 8) | code, as a module returns it, with pc
+            /// in x[32] and cpu.jit.cur named): `chainBody`, else return r.
+            /// Kept out of the module's own functions, so that its locals and
+            /// code do not weigh on how the engine compiles their hot paths.
+            fn chainHelper(e: *Emit) void {
+                const L: ChainLocals = .{ .jl = 4, .npc = 5, .code = 6, .va = 7, .ent = 8, .lt = 9, .own = 10, .h = 11 };
+                e.top = 0;
+                const body = e.reserve();
+                e.ops(&.{ 0x01, 0x08, W.i64_t }); // 8 i64 locals
+                // cpu == 0: the compile-window call (`emitModule`)
+                e.get(l_cpu);
+                e.op(W.i64_eqz);
+                e.open(W.@"if", W.void_t);
+                e.k64(0);
+                e.op(W.@"return");
+                e.close();
+                e.get(l_jl);
+                e.k64(0xff);
+                e.op(W.i64_and);
+                e.set(L.code);
+                e.get(l_jl);
+                e.k64(8);
+                e.op(W.i64_shr_u);
+                e.set(L.jl);
+                e.get(l_x);
+                e.addr();
+                e.mem(W.i64_load, 3, 32 * 8);
+                e.set(L.npc);
+                e.chainBody(L);
+                e.get(l_jl);
+                e.op(W.end);
+                e.patch(body);
+            }
+
+            /// `run`'s fast path for the block at L.npc (see `chainOut`):
+            /// tail-calls its module, or falls through.
+            fn chainBody(e: *Emit, L: ChainLocals) void {
                 const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / 2;
                 const gen_off = tlb_x_off + @offsetOf(XTlb, "gen");
                 const bs = @sizeOf(Block);
-                const lt = l_tg; // a region local of the core, free at the exit
-                e.get(I.l_code);
+                const lt = L.lt;
+                e.get(L.code);
                 e.k64(code_done);
                 e.op(W.i64_sub);
                 e.k64(code_side - code_done);
@@ -1449,7 +1513,7 @@ pub fn Jit(comptime I: type) type {
                 e.open(W.block, W.void_t); // hit: l_e + blocks_off is the block
                 // l_va = cpu + exec-TLB set offset, l_e = cpu + block set offset
                 e.get(l_cpu);
-                e.get(I.l_npc);
+                e.get(L.npc);
                 e.k64(12);
                 e.op(W.i64_shr_u);
                 e.k64(xtlb_sets - 1);
@@ -1457,12 +1521,12 @@ pub fn Jit(comptime I: type) type {
                 e.k64(2 * @sizeOf(XTlb));
                 e.op(W.i64_mul);
                 e.op(W.i64_add);
-                e.set(I.l_va);
+                e.set(L.va);
                 e.get(l_cpu);
-                e.get(I.l_npc);
+                e.get(L.npc);
                 e.k64(1);
                 e.op(W.i64_shr_u);
-                e.get(I.l_npc);
+                e.get(L.npc);
                 e.k64(15);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_xor);
@@ -1471,29 +1535,29 @@ pub fn Jit(comptime I: type) type {
                 e.k64(2 * bs);
                 e.op(W.i64_mul);
                 e.op(W.i64_add);
-                e.set(I.l_e);
+                e.set(L.ent);
                 for (0..2) |way| {
                     if (way == 1) {
-                        e.get(I.l_e);
+                        e.get(L.ent);
                         e.k64(bs);
                         e.op(W.i64_add);
-                        e.set(I.l_e);
+                        e.set(L.ent);
                     }
-                    e.get(I.l_e);
+                    e.get(L.ent);
                     e.addr();
                     e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "pc"));
-                    e.get(I.l_npc);
+                    e.get(L.npc);
                     e.op(W.i64_eq);
-                    e.get(I.l_e);
+                    e.get(L.ent);
                     e.addr();
                     e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "tgen"));
                     e.tee(lt);
-                    e.get(I.l_va);
+                    e.get(L.va);
                     e.addr();
                     e.mem(W.i64_load, 3, gen_off);
                     e.op(W.i64_eq);
                     e.get(lt);
-                    e.get(I.l_va);
+                    e.get(L.va);
                     e.addr();
                     e.mem(W.i64_load, 3, gen_off + @sizeOf(XTlb));
                     e.op(W.i64_eq);
@@ -1506,7 +1570,7 @@ pub fn Jit(comptime I: type) type {
                 e.uleb(1); // leave
                 e.close(); // hit
                 // compiled?
-                e.get(I.l_e);
+                e.get(L.ent);
                 e.addr();
                 e.mem(W.i64_load32_u, 2, blocks_off + jst_off);
                 e.tee(lt);
@@ -1520,8 +1584,8 @@ pub fn Jit(comptime I: type) type {
                 // another module counts towards that block's `hits`; the
                 // exit that would reach the region's threshold goes to `run`,
                 // whose noteExit counts it and grows the region.
-                const own = l_next;
-                const h = l_cur;
+                const own = L.own;
+                const h = L.h;
                 const hits_off = blocks_off + @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
                 e.get(l_cpu);
                 e.addr();
@@ -1544,7 +1608,7 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_and);
                 e.op(W.i64_eqz);
                 e.open(W.@"if", W.void_t);
-                e.get(I.l_e);
+                e.get(L.ent);
                 e.addr();
                 e.mem(W.i64_load32_u, 2, hits_off);
                 e.k64(1);
@@ -1564,10 +1628,10 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
                 e.k64(10);
                 e.op(W.i64_shr_u);
-                e.set(I.l_va);
+                e.set(L.va);
                 e.k64(1);
-                e.get(I.l_va);
-                e.get(I.l_va);
+                e.get(L.va);
+                e.get(L.va);
                 e.op(W.i64_eqz);
                 e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
                 e.op(W.i64_mul);
@@ -1578,15 +1642,15 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_ge_u);
                 e.op(W.br_if);
                 e.uleb(2); // leave
-                e.get(I.l_e);
+                e.get(L.ent);
                 e.addr();
                 e.get(h);
                 e.mem(W.i64_store32, 2, hits_off);
                 e.close();
                 e.close();
                 // the budget covers it, nothing stops it
-                e.get(l_jl);
-                e.get(I.l_e);
+                e.get(L.jl);
+                e.get(L.ent);
                 e.addr();
                 e.mem(W.i64_load16_u, 1, blocks_off + @offsetOf(Block, "ninsn"));
                 e.op(W.i64_lt_u);
@@ -1596,13 +1660,13 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.br_if);
                 e.uleb(0);
                 // charge, referenced, cur
-                e.get(l_jl);
-                e.get(I.l_e);
+                e.get(L.jl);
+                e.get(L.ent);
                 e.addr();
                 e.mem(W.i64_load16_u, 1, blocks_off + @offsetOf(Block, "ninsn"));
                 e.op(W.i64_sub);
-                e.set(l_jl);
-                e.get(I.l_e);
+                e.set(L.jl);
+                e.get(L.ent);
                 e.addr();
                 e.get(lt);
                 e.k64(ref_bit);
@@ -1610,7 +1674,7 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i64_store32, 2, blocks_off + jst_off);
                 e.get(l_cpu);
                 e.addr();
-                e.get(I.l_e);
+                e.get(L.ent);
                 e.k64(blocks_off);
                 e.op(W.i64_add);
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
@@ -1624,7 +1688,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(l_x);
                 e.get(l_cpu);
                 e.get(l_irq);
-                e.get(l_jl);
+                e.get(L.jl);
                 // table index: slot_base + slot_off[st & slot_mask]
                 e.get(l_cpu);
                 e.addr();
@@ -2001,16 +2065,20 @@ pub fn Jit(comptime I: type) type {
                 e.ops(&.{ 0x03, 'e', 'n', 'v', 0x05, 't', 'a', 'b', 'l', 'e', 0x01, 0x70 });
                 e.ops(&.{ if (e.mem32) 0x00 else 0x04, 0x00 });
             }
-            // functions: f (type 0), then the helpers (type 1)
-            e.ops(&.{ 0x03, @intCast(1 + nfn), @intCast(nfn), 0x00 });
+            // functions: f (type 0), then the helpers (type 1), then with
+            // chaining its helper (type 0, `chainHelper`)
+            const nf: u32 = nfn + @intFromBool(e.chain);
+            e.chain_fn = nfn;
+            e.ops(&.{ 0x03, @intCast(1 + nf), @intCast(nf), 0x00 });
             for (1..nfn) |_| e.op(0x01);
+            if (e.chain) e.op(0x00);
             // the helpers' status word: global 0, mutable i32 (not exported)
             if (nfn > 1) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
             // export "f"
             e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });
             e.op(0x0a);
             const code_sec = e.reserve();
-            e.uleb(nfn);
+            e.uleb(nf);
             const body = e.reserve();
             I.locals(&e, rg != null);
 
@@ -2021,6 +2089,7 @@ pub fn Jit(comptime I: type) type {
             e.get(l_cpu);
             e.op(W.i64_eqz);
             e.open(W.@"if", W.void_t);
+            if (e.chain) e.warmCall(e.chain_fn);
             e.k64(0);
             e.op(W.@"return");
             e.close();
@@ -2056,6 +2125,7 @@ pub fn Jit(comptime I: type) type {
             e.op(W.end);
             e.patch(body);
             I.emitHelpers(&e);
+            if (e.chain) e.chainHelper();
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
             return e.pos;
@@ -2145,17 +2215,20 @@ pub fn Jit(comptime I: type) type {
                 e.ops(&.{ if (e.mem32) 0x00 else 0x04, 0x00 });
             }
             // functions: f and the clusters, all type 0
+            // (with chaining its helper last, `chainHelper`)
+            const nf: u64 = 1 + @as(u64, nc) + @intFromBool(e.chain);
+            e.chain_fn = 1 + @as(u32, nc);
             e.op(0x03);
             const fsec = e.reserve();
-            e.uleb(1 + @as(u64, nc));
-            for (0..1 + @as(usize, nc)) |_| e.op(0x00);
+            e.uleb(nf);
+            for (0..nf) |_| e.op(0x00);
             e.patch(fsec);
             // without tail calls: global 0, the nesting depth of cluster calls
             if (!e.tail) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
             e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });
             e.op(0x0a);
             const code_sec = e.reserve();
-            e.uleb(1 + @as(u64, nc));
+            e.uleb(nf);
 
             // f: the cpu == 0 call (kw_host_jit_compile) calls every cluster
             // the same way, so a lazy engine compiles all of them there.
@@ -2165,11 +2238,8 @@ pub fn Jit(comptime I: type) type {
                 e.get(l_cpu);
                 e.op(W.i64_eqz);
                 e.open(W.@"if", W.void_t);
-                for (0..nc) |c| {
-                    for (0..4) |_| e.k64(0);
-                    e.call(@intCast(1 + c));
-                    e.op(W.drop);
-                }
+                for (0..nc) |c| e.warmCall(@intCast(1 + c));
+                if (e.chain) e.warmCall(e.chain_fn);
                 e.k64(0);
                 e.op(W.@"return");
                 e.close();
@@ -2290,6 +2360,7 @@ pub fn Jit(comptime I: type) type {
                 I.emitHelpers(&e); // patches this function's local counts
                 e.patch(body);
             }
+            if (e.chain) e.chainHelper();
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
             return e.pos;
