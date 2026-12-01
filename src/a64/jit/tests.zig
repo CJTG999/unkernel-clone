@@ -325,3 +325,64 @@ test "a64 jit: modules entered by compiled code (chaining): budgets, interrupts"
     bell.* = 0;
     T.cpu.irq_pending = null;
 }
+
+test "a64 jit: a million nested guest calls between modules keep the host stack flat" {
+    // A (0x10000): subs x0, x0, #1; b.eq D; bl B. B (0x20000): bl A. D:
+    // svc. Two million calls that never return, each into another module:
+    // with chaining every one is a tail call (no wasm frame stays behind),
+    // without it each returns to `run`. Either way the result is exact.
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x10000, &.{ 0xf100_0400, 0x5400_0040, 0x9400_0000 | @as(u32, (0x20000 - 0x10008) >> 2), svc }); // b.eq +8
+        m.code(0x20000, &.{0x9400_0000 | (@as(u32, @truncate((0x10000 -% @as(u64, 0x20000)) >> 2)) & 0x3ff_ffff)});
+        m.regs.x[0] = 1_000_000;
+        m.regs.pc = 0x10000;
+        if (jc.enabled) {
+            m.cpu.priv.jit.region_max = 1;
+            m.cpu.priv.jit.grow_threshold = std.math.maxInt(u32);
+        }
+    }
+    const et = ms[0].run(1 << 40);
+    const er = ms[1].runRef(1 << 40);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), er);
+    try t.expectEqual(er, et);
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    if (jc.enabled and ms[0].cpu.priv.jit.chain) try t.expect(ms[0].cpu.priv.jit.entries < 100);
+}
+
+test "a64 jit: code a module stores into the next module's page runs at once (chaining)" {
+    // A (0x10000): str w5, [x6]; b B. B (0x20000, writable): movz x0, #1;
+    // svc. A's store into B's page goes to the interpreter (the write TLB
+    // marks code pages) and retires B's generation, so the transfer to B
+    // runs the new instruction, compiled or not.
+    const movz_x0_2: u32 = 0xd280_0040;
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        const pb = m.frame();
+        @memcpy(m.bytes(pb)[0..8], std.mem.sliceAsBytes(&[_]u32{ movz_x0_1, svc }));
+        m.map(0x20000, pb, 2 | 4 | 8); // R W X
+        m.code(0x10000, &.{ 0xb900_00c5, b(0x10004, 0x20000) }); // str w5, [x6]
+        m.regs.x[6] = 0x20000;
+        if (jc.enabled) {
+            m.cpu.priv.jit.region_max = 1;
+            m.cpu.priv.jit.grow_threshold = std.math.maxInt(u32);
+        }
+    }
+    for (0..40) |i| {
+        for (&ms) |*m| {
+            m.regs.x[5] = if (i < 30) movz_x0_1 else if (i % 2 == 0) movz_x0_2 else movz_x0_7;
+            m.regs.x[0] = 0;
+            m.regs.pc = 0x10000;
+            m.cpu.icount = 0;
+        }
+        const et = ms[0].run(1000);
+        const er = ms[1].runRef(1000);
+        try t.expectEqual(er, et);
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        try t.expectEqual(@as(u64, if (i < 30) 1 else if (i % 2 == 0) 2 else 7), ms[0].regs.x[0]);
+    }
+}
