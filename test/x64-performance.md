@@ -1004,9 +1004,56 @@ retain zero warnings or JIT failures. All timings are ineligible because
 instrumentation is enabled and correctness jobs overlap. A representative
 CoreMark run retires 1,098,267,161 instructions with 1,125 generic
 operations; six runs range from 1,011 to 1,126 generic operations. The
-previous diagnostic's 648,312 generic operations mostly disappear. Formal
-isolated timing and the final common-kernel Box64 comparison are pending;
-the counter reduction alone is not a speedup claim.
+previous diagnostic's 648,312 generic operations mostly disappear. The
+rebuilt kernel also passes all five patch/bundle checks and four disposable
+Alpine SSH configurations, with twelve native Python comparisons each.
+
+An isolated, statistics-free five-round comparison retains 264 correct
+CPU harness samples and twelve correct CoreMark samples, rotating the
+installations after the recorded warmup. No build, test, profile or other
+workload overlaps; the measurement process runs on host CPUs 0-7. Values
+are decoded / JIT medians:
+
+| Workload | Crossing cache (ms) | With widening multiply (ms) |
+| --- | --- | --- |
+| x64 memory | 66.36 / 13.75 | 66.21 / 13.88 |
+| x64 fibonacci | 830.17 / 126.84 | 832.77 / 125.58 |
+| x64 SHA256 | 259.58 / 27.15 | 259.97 / 26.97 |
+| x64 interpreter | 460.03 / 110.39 | 473.43 / 109.91 |
+| x64 FP, scale 1 | 43.24 / 18.82 | 43.07 / 18.89 |
+| x64 FP, scale 8 | 317.82 / 81.67 | 315.08 / 81.09 |
+| i386 memory | 317.40 / 184.79 | 320.70 / 183.29 |
+| i386 fibonacci | 935.88 / 224.86 | 942.42 / 225.36 |
+| i386 SHA256 | 349.93 / 121.99 | 349.90 / 122.78 |
+| i386 interpreter | 520.53 / 179.05 | 531.60 / 184.46 |
+| i386 FP | 301.87 / 288.57 | 298.74 / 292.96 |
+
+CoreMark JIT changes from 1289.03 to 1254.41 ms. This modest improvement
+also demonstrates why generic counts alone cannot establish a large
+speedup. Retain the interpreter, i386 FP and other regressions.
+
+A separate isolated application comparison retains 132 correct samples
+over three rotated boots per kernel, without instrumentation, warnings or
+JIT failures. Both kernels use default guest ASLR and the same inputs:
+
+| Workload | Crossing cache first / later (ms) | With widening multiply first / later (ms) |
+| --- | --- | --- |
+| CoreMark 3000 | 1327.19 / 1256.60 | 1345.56 / 1233.95 |
+| gzip -6, 8 MiB | 937.82 / 936.71 | 951.38 / 940.46 |
+| SHA256, 4 MiB | 41.37 / 40.19 | 40.21 / 40.48 |
+| numeric sort, 200k | 919.06 / 910.39 | 918.96 / 918.17 |
+| Python loop | 11821.32 / 12468.39 | 11947.99 / 12150.21 |
+| Python mix | 9157.65 / 9448.41 | 9498.92 / 9406.92 |
+| Python startup | 251.65 / 256.79 | 254.76 / 252.64 |
+| dash spawning 40 true | 96.29 / 91.11 | 95.63 / 92.21 |
+| Node 24 CPU | 3759.78 / 3231.06 | 3576.26 / 3314.18 |
+| Node 24 crypto | 5304.68 / 5213.77 | 4683.29 / 4594.19 |
+| Node 24 startup | 371.48 / 371.29 | 393.86 / 382.19 |
+
+The cold CoreMark, gzip, sort, Python mix and Node startup regressions
+remain visible. No uniform improvement or final Box64 acceptance is
+established. The final comparison must run Box64 on the eventual common
+kernel rather than reuse medians from earlier installations.
 
 ## PALIGNR feature checks
 
