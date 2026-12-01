@@ -187,7 +187,8 @@ entry, which falls through into the member, and the member itself (only
 for the member `run` entered). A member that leaves towards a member
 (terminator, side exit, or an indirect branch whose target matches a
 member's pc) sets the index and branches to the loop; other exits return
-to `run`. `cpu.jit.cur` names the member a region left from.
+to `run`, or enter the next module themselves (Chaining). `cpu.jit.cur`
+names the member a region left from.
 
 - **Home and guest members.** A block's state word names one region, its
   home (`compiled | member << 16 | pool entry`), and `run` enters it only
@@ -244,6 +245,27 @@ to `run`. `cpu.jit.cur` names the member a region left from.
   (`dropMember`); its copies elsewhere fail the op check from then on. A
   region is freed when its last home member goes, when the clock evicts
   it, when it is grown (replaced), or on `resetCache`.
+- **Chaining** (caps bit 9, `Emit.chainOut`). At the single exit of every
+  function (registers stored, pc and `cpu.jit.cur` written), code that is
+  "done" (a region's side exits refunded; a one-block module refunds its
+  own) does `run`'s fast path itself: the block-table lookup of pc against
+  the generations of its page's exec-TLB set, compiled, the budget covers
+  it, `I.poll` says nothing stops it; then it charges the block, sets its
+  clock bit, names it in `cpu.jit.cur` and tail-calls its slot
+  (`return_call_indirect`; the pool's table indices are
+  `State.slot_base + slot_off[i]`, the linker places the stubs in no
+  order). Anything else returns to `run`. Tail calls keep the wasm stack
+  flat, so the host stack does not grow with the guest's call depth;
+  without cheap tail calls (JavaScriptCore) there is no chaining. Growth
+  along exits counts only exits that reach `run`, so chained regions grow
+  by their page only.
+- **Module format v2** (caps bit 8, `emitRegionV2`, off by default). A
+  region's members are split into clusters, the strongly connected
+  components of their branches (`I.clusterEdges`), and each cluster is a
+  v1 region body in a function of its own; `f` calls the entered member's
+  cluster, and a branch to a member of another cluster stores the
+  cluster's registers and tail-calls that cluster (jl carries the
+  member's position). A region of one cluster stays v1.
 
 ### Invariants (what the tests check)
 
@@ -325,7 +347,8 @@ its own thread, on one shared memory. The JIT is per CPU:
   lives in the CPU's `Hart` (cleared at every entry to user mode), never
   in a module.
 - **Task switches.** Compiled code writes registers back at its single
-  exit and returns to `run` before the kernel can run, so a task's state
+  exit (chained modules each at theirs) and returns to `run` before the
+  kernel can run, so a task's state
   is in `kw_regs` whenever it can be switched out or moved.
 - **Host.** Each CPU's thread has its own `JitHost` (js.md, CPU threads),
   whose counters CPU 0's host reads; it yields to its event loop every
@@ -339,7 +362,7 @@ These imports exist only with `-Dkwemu-jit`. The kernel host is
 
 | Import | |
 | --- | --- |
-| `kw_host_jit_caps() -> u32` | Called once from `kw_cpu_init`, by each CPU on its own host. Bit 0 = JIT available (0: never compile). Bit 1 = 32-bit memory (lowered kernel: the code imports a 32-bit `env.memory` and wraps addresses). Bit 2 = eager. Bit 3 = shared memory (the code declares `env.memory` shared, with a maximum of 65536 pages for memory32 and 262144 for memory64, and reads `*irqp` atomically; set when the kernel's memory is a SharedArrayBuffer). Bit 4 = the host passes the kernel's function table as `env.table` (A64 calls its interpreter through it; `jit.ts` always sets it). Bit 5 = the engine compiles fixed-width SIMD (`jit.ts` sets it when `WebAssembly.validate` accepts a small SIMD module; the test host unless `KWEMU_JIT_SIMD=0`). |
+| `kw_host_jit_caps() -> u32` | Called once from `kw_cpu_init`, by each CPU on its own host. Bit 0 = JIT available (0: never compile). Bit 1 = 32-bit memory (lowered kernel: the code imports a 32-bit `env.memory` and wraps addresses). Bit 2 = eager. Bit 3 = shared memory (the code declares `env.memory` shared, with a maximum of 65536 pages for memory32 and 262144 for memory64, and reads `*irqp` atomically; set when the kernel's memory is a SharedArrayBuffer). Bit 4 = the host passes the kernel's function table as `env.table` (A64 calls its interpreter through it; `jit.ts` always sets it). Bit 5 = the engine compiles fixed-width SIMD (`jit.ts` sets it when `WebAssembly.validate` accepts a small SIMD module; the test host unless `KWEMU_JIT_SIMD=0`). Bit 7 = the engine's tail calls are cheap (`jit.ts`: they validate and the engine is not JavaScriptCore; the test host unless `KWEMU_JIT_TAIL=0`). Bit 8 = regions in module format v2 (`jit.ts` with `KW_JIT_V2=1`, the test host with `KWEMU_JIT_V2=1`). Bit 9 = chaining, with bits 4 and 7 (`jit.ts` unless `KW_JIT_CHAIN=0`, the test host with `KWEMU_JIT_CHAIN=1`). |
 | `kw_host_jit_compile(ptr, len, slot, flags) -> i32` | Compile the module at `ptr` (imports `env.memory`, maybe `env.table`, exports `f`) synchronously with `new WebAssembly.Module` and `table.set` its `f` into `slot` (a BigInt for table64). 0 = installed, < 0 = failed (slot untouched, that block is never compiled). `flags` bit 0: `f(0, 0, 0, 0)` returns at once, and the host calls it once so V8 compiles it inside the compile window. |
 | `kw_host_jit_free(slot)` | Put back the stub that was there before the first compile, and drop the module. |
 
