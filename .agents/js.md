@@ -2117,12 +2117,19 @@ parts that are easy to get wrong.
   (or `.ext4`), never a download; otherwise `distros.json` (guest/README.md)
   and `NAME.erofs` from the GitHub release `v<package.json version>`
   (`UNKERNEL_RELEASE_URL`: another release directory), into
-  `$UNKERNEL_CACHE_DIR`, else `$XDG_CACHE_HOME/unkernel`, else
-  `~/.cache/unkernel`, else `<tmpdir>/unkernel-cache`, under `v<version>/`
+  `$UNKERNEL_CACHE_DIR`, else `$XDG_CACHE_HOME/unkernel` or
+  `~/.cache/unkernel` when it can be created and written, else
+  `<tmpdir>/unkernel-cache-<uid>` (only if it is ours), under `v<version>/`
   (`url-<hash>/` for an overridden URL). The download goes to a part file,
   hashed on the way, and is renamed once size and SHA-256 match the index;
-  a cached file is used after the same check, and the index from the cache
-  when the network fails. Errors are `DistroFetchError` (`offline` when the
+  `<image>.verified` then records its size, mtime and SHA-256, and a cached
+  file is trusted while its size and mtime match that record and the
+  record's hash is the index entry's (else hashed in full once, and
+  recorded). A versioned release never changes: with its index and the
+  image cached, nothing goes to the network. An overridden URL can change:
+  its index is read on each call, the cached copy used when the network
+  fails. Everything written goes to a unique name first and is renamed into
+  place. Errors are `DistroFetchError` (`offline` when the
   network failed and nothing usable was cached). The package root and
   version come from the entry's `new URL("..", import.meta.url)`. The web
   entry has no downloader: GitHub release assets send no CORS headers, so a
