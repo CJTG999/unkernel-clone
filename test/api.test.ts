@@ -2390,8 +2390,12 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		const ev2: string[] = [];
 		const vm2 = await boot(t, { ...opts(ev2), restore: snap });
 		const b = screen(vm2);
-		assert.deepEqual(ev2, ["open", "prepare", "start"], "replayed to the new source");
-		assert.equal(vm2.soundIn?.capturing, true);
+		// The replay comes first, in boot(). The restored guest has what was left of its 3 s recording (a restore hides
+		// the stop from its clock): where the snapshot landed late in it (a busy host), its own stop and close can
+		// follow before boot() returns.
+		assert.deepEqual(ev2.slice(0, 3), ["open", "prepare", "start"], "replayed to the new source");
+		assert.deepEqual(ev2.slice(3), ["stop", "close"].slice(0, ev2.length - 3), ev2.join(","));
+		assert.equal(vm2.soundIn?.capturing, ev2.length === 3);
 		await b.waitFor(/kwrec: 24000 frames, \d+ overrun\(s\)[\s\S]*recorded/);
 		assert.equal(ev2.at(-1), "close", ev2.join(","));
 		vm2.write("poweroff\n");
