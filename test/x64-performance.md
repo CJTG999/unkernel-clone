@@ -578,6 +578,24 @@ families are PSHUFLW (41,834,219) and PALIGNR (4,533,574). This batch runs
 beside correctness fuzzing to collect exact counters; all its timings are
 ineligible. These are operation counts, not measured application speedups.
 
+## PALIGNR feature checks
+
+The reference PALIGNR case lacked a legacy SSSE3 check and a VEX.256
+AVX2 check. [Intel's instruction reference](https://cdrdv2-public.intel.com/835757/325383-sdm-vol-2abcd.pdf#page=959)
+and the retained XED templates assign SSSE3, AVX and AVX2 to the legacy,
+VEX.128 and VEX.256 forms respectively. Check the required feature before
+reading an operand, including an immediate that would otherwise zero the
+result. Preserve the reference implementation as the execution oracle.
+
+A new fourteen-case feature-disabled differential covers both modes,
+register/unmapped-memory operands and immediate boundaries, together with
+packed-shuffle controls. The original implementation reaches INT3 instead
+of raising #UD with SSSE3 absent; fixing that check alone exposes the same
+error with AVX2 absent. Both checks pass the native differential. Retain
+those actual red/green controls separately from an earlier invalid fixture
+that had not set the start PC. Full combined-path validation remains
+pending.
+
 ## Shared region ISA identity
 
 A longer application diagnostic captures malformed A64 JIT modules while

@@ -429,6 +429,37 @@ test "x64 jit: scalar vector code stores publish before the next instruction" {
     };
 }
 
+test "x64 jit: packed shuffle and align feature faults precede operand access" {
+    const cases = [_]struct { code: []const u8, feature: state.Feature }{
+        .{ .code = &.{ 0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0 }, .feature = .ssse3 },
+        .{ .code = &.{ 0x66, 0x0f, 0x3a, 0x0f, 7, 255 }, .feature = .ssse3 },
+        .{ .code = &.{ 0xc4, 0xe3, 0x7d, 0x0f, 0xc1, 0 }, .feature = .avx2 },
+        .{ .code = &.{ 0xc4, 0xe3, 0x7d, 0x0f, 7, 255 }, .feature = .avx2 },
+        .{ .code = &.{ 0xc5, 0xff, 0x70, 0xc1, 0 }, .feature = .avx2 },
+        .{ .code = &.{ 0xc5, 0xfe, 0x70, 7, 255 }, .feature = .avx2 },
+        .{ .code = &.{ 0xc5, 0xfb, 0x70, 7, 255 }, .feature = .avx },
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |tc| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, tc.code);
+            m.code(0x10000 + tc.code.len, &.{0xcc});
+            m.cpu.priv.x64.isa &= ~state.featureBit(tc.feature);
+            moveTestRegs(&m.regs);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 0x30000;
+            m.regs.mxcsr = 0xa5a5;
+        }
+        const actual = ms[0].run(100);
+        const reference = ms[1].runRef(100);
+        try expectEqMachines(&ms[0], &ms[1], actual, reference);
+        if (reference != kw.KW_EV_ILLEGAL) std.debug.print("missing feature fault: compat={} feature={s} code={any} event={}\n", .{ compat, @tagName(tc.feature), tc.code, reference });
+        try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), reference);
+        try t.expectEqual(@as(u64, 0), ms[1].cpu.icount);
+    };
+}
+
 test "x64 jit: unpack keeps 128-bit lane boundaries and aliased sources" {
     const O = @import("../ops.zig");
     const aliases = [_][3]u8{ .{ 0, 0, 1 }, .{ 1, 0, 1 }, .{ 0, 0, 0 }, .{ 3, 1, 2 }, .{ 15, 14, 13 } };
