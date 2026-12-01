@@ -26,6 +26,8 @@ import type { AddressInfo } from "node:net";
 import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { Worker } from "node:worker_threads";
 
 const spec = process.env.UNKERNEL_DIST ? "unkernel" : "../js/node.ts";
@@ -236,6 +238,26 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		assert.equal(first(k, "\x1b[36m~ \x1b[35m⇒", "\x1b[0m "), "shell prompt", "a prompt split across writes");
 		assert.equal(first(k, "Welcome\r\n", "\x1b[36m~ \x1b[35m⇒\x1b[0m "), "first output: Welcome", "a whole line comes first");
 		assert.equal(first(k, "loading ⇒ done"), "", "not at the end: no prompt");
+	});
+
+	// V8 keeps a suspended JSPI stack as a garbage-collection root: a stopped kernel must unwind them all.
+	test("a stopped inline kernel and its memory are garbage collected", async () => {
+		setFlagsFromString("--expose-gc");
+		const gc = runInNewContext("gc") as () => void;
+		const memory = await (async () => {
+			const vm = await createKernel({ kernel: testKernel, cpus: testCpus, log: () => {}, onProgress: () => {} });
+			try {
+				await screen(vm).waitFor(PROMPT);
+				return new WeakRef(vm.kernel.memory);
+			} finally {
+				await vm.stop({ reason: "test over" });
+			}
+		})();
+		for (let i = 0; i < 50 && memory.deref(); i++) {
+			await new Promise((r) => setTimeout(r, 20));
+			gc();
+		}
+		assert.equal(memory.deref(), undefined, "the stopped kernel's memory is still reachable");
 	});
 
 	test("worker mode: exit codes (restart, panic)", async (t) => {

@@ -136,7 +136,8 @@ parts that are easy to get wrong.
   stays at its consistent point (every task parked, on SMP every other CPU
   held) while the host waits for the disks to become durable and then for
   `commit(snapshot, signal)`. Resolved: the kernel stops there (the
-  import's promise never settles; exit "stopped after a snapshot") and
+  import throws `STACK_DROPPED`, which unwinds its stack without running
+  kernel code; exit "stopped after a snapshot") and
   snapshot() resolves. Rejected, thrown, past `commitTimeoutMs` (default
   30 s of awake time, `awakeTimeout()` in snapshot.ts: steps of 1 s, each
   counting at most 2 s however late it fired, so a frozen page or worker
