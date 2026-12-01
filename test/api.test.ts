@@ -25,7 +25,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 
 const spec = process.env.UNKERNEL_DIST ? "unkernel" : "../js/node.ts";
@@ -291,6 +291,26 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 				(e: Error) => e.name === "BootError" && (e as InstanceType<typeof sdk.BootError>).stage === "download" && /nonexistent/.test(e.message)),
 		]);
 		assert.equal(bytes.byteLength, readFileSync(file).byteLength, "the caller's bytes are not detached");
+	});
+
+	test("loadKernelModule() and loadBytes() read file: URLs and paths from disk; one Module boots several kernels, inline and in a worker, the SMP one on 2 CPUs", async (t) => {
+		const url = testKernel ? pathToFileURL(testKernel) : bundledKernelUrl;
+		const up = await sdk.loadKernelModule(url);
+		assert.ok(up instanceof WebAssembly.Module);
+		assert.ok(await sdk.loadKernelModule(String(url)) instanceof WebAssembly.Module, "a file: URL string");
+		assert.equal(Buffer.compare(await sdk.loadBytes(url), kernelBytes), 0);
+		assert.equal(Buffer.compare(await sdk.loadBytes(path.relative(process.cwd(), kernelFile)), kernelBytes), 0, "a relative path");
+		await assert.rejects(sdk.loadKernelModule("/nonexistent/kernel.wasm"),
+			(e: Error) => e instanceof sdk.BootError && e.stage === "download" && /cannot read \/nonexistent/.test(e.message));
+		const smp = hasSmpPatch ? await sdk.loadKernelModule(url, { smp: true }) : undefined;
+		const runs = [{ kernel: up, cpus: 1, worker: false }, { kernel: up, cpus: 1, worker: false }, { kernel: up, cpus: 1, worker: true },
+			...(smp ? [{ kernel: smp, cpus: 2, worker: false }] : [])];
+		await Promise.all(runs.map(async (o) => {
+			const vm = await boot(t, { ...o, log: () => {} });
+			const { stdout, exitCode } = await vm.exec("nproc");
+			assert.equal(exitCode, 0);
+			assert.equal(stdout.trim(), String(o.cpus), `${o.cpus} CPU(s)${o.worker ? " in a worker" : ""}`);
+		}));
 	});
 
 	test("worker mode rejects device objects (naming the spec instead)", async (t) => {
