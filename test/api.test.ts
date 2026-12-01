@@ -693,13 +693,19 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 	type Made = Map<string, { n: number; key: boolean; bytes: number }>;
 	const kwcapChunks = (out: string) => [...out.matchAll(/^frame (\d+) seq (\d+) bytes (\d+) fnv ([0-9a-f]{8}) ms ([\d.]+) key ([01])$/gm)]
 		.map((m) => ({ seq: Number(m[2]), bytes: Number(m[3]), fnv: m[4]!, ms: Number(m[5]), key: m[6] === "1" }));
-	const h264Source = (made: Made, streams: string[], start = 0): import("../js/node.ts").CameraSource => {
-		const src = sdk.patternSource(undefined, { h264: true, start, onChunk: (n, c, key) => made.set(fnv1a(c), { n, key, bytes: c.length }) });
+	/** `asked`: for each key frame asked of the source, the number of the chunk it makes next (that key frame). */
+	const h264Source = (made: Made, streams: string[], start = 0, asked: number[] = []): import("../js/node.ts").CameraSource => {
+		let next = start;
+		const src = sdk.patternSource(undefined, { h264: true, start, onChunk: (n, c, key) => { next = n + 1; made.set(fnv1a(c), { n, key, bytes: c.length }); } });
 		return {
 			...src,
 			onStream: (f, sink) => {
 				streams.push(f ? `${f.pixelFormat} ${f.width}x${f.height} ${f.fps}${f.bitrate ? ` ${f.bitrate} ${f.keyInterval}` : ""}` : "stop");
 				src.onStream!(f, sink);
+			},
+			keyFrame: () => {
+				asked.push(next);
+				src.keyFrame!();
 			},
 		};
 	};
@@ -734,8 +740,8 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		return { ns, gaps, keys: cs.flatMap((c, i) => (c.key ? [i] : [])), cs };
 	};
 	for (const { worker, shared, name } of TRANSPORTS) test(`camera: H.264 the source encodes reaches the guest chunk for chunk, in order and once, key frames where the controls say; a guest that stops taking it loses chunks only up to a key frame (${name})`, { skip: noCaptureTools }, async (t) => {
-		const made: Made = new Map(), streams: string[] = [];
-		const vm = await boot(t, { log: () => {}, disks: [], worker, shared, camera: h264Source(made, streams) });
+		const made: Made = new Map(), streams: string[] = [], asked: number[] = [];
+		const vm = await boot(t, { log: () => {}, disks: [], worker, shared, camera: h264Source(made, streams, 0, asked) });
 		const run = async (cmd: string) => {
 			const r = await vm.exec("sh", ["-c", cmd], { timeout: 120000 });
 			assert.equal(r.exitCode, 0, r.stdout + r.stderr);
@@ -747,12 +753,20 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		assert.deepEqual(a.keys, [0, 30], "a key frame first and every second (the GOP size follows the rate)");
 		assert.match(await run("tail -1 /tmp/a.txt"), /format H264 320x240, 30 fps asked, expbuf ok, compressed, sizeimage 115200, frameioc refused/);
 		assert.ok(a.cs.at(-1)!.ms >= 39 * 1000 / 30 * 0.8, `${a.cs.at(-1)!.ms} ms for 40 chunks at 30 fps`);
-		// the controls: a GOP of 12, a bitrate, a key frame forced after the 16th
-		const b = assertChunks(await run("kwcap h264 640 480 30 40 '' mmap '' gop=12 bitrate=300000 force=15"), made, 40);
+		// the controls: a GOP of 12, a bitrate, a key frame forced after the 16th. The source makes the forced key frame
+		// next, but the chunks it made before (the host's queue, the guest's filled buffers) come first: as many as
+		// the guest lags behind the source's clock, so the stream is long enough for the queue's 32 and 4 buffers.
+		const askedBefore = asked.length;
+		const b = assertChunks(await run("kwcap h264 640 480 30 60 '' mmap '' gop=12 bitrate=300000 force=15"), made, 60);
 		assert.equal(b.gaps, 0);
 		assert.deepEqual(b.keys.slice(0, 2), [0, 12]);
-		assert.ok(b.keys[2]! >= 16 && b.keys[2]! <= 22, `the forced key frame soon after the 16th chunk: ${b.keys}`);
-		if (b.keys[2]! + 12 < 40) assert.equal(b.keys[3], b.keys[2]! + 12, `the GOP counts from it: ${b.keys}`);
+		const forced = asked.slice(askedBefore).find((n) => n > b.ns[0]!);
+		assert.ok(forced !== undefined && forced > b.ns[15]!, `a key frame asked for after the guest took the 16th chunk (${b.ns[15]}): ${asked.slice(askedBefore)}`);
+		const fi = b.ns.indexOf(forced);
+		assert.ok(fi > 15 && b.keys.includes(fi), `the guest got the forced key frame (the source's ${forced}) as one: chunk ${fi}, keys ${b.keys}`);
+		assert.deepEqual(b.keys.filter((i) => i < fi), [0, 12, 24, 36, 48].filter((i) => i < fi), `only the GOP's key frames before it: ${b.keys}`);
+		if (fi + 12 < 60) assert.equal(b.keys[b.keys.indexOf(fi) + 1], fi + 12, `the GOP counts from it: ${b.keys}`);
+		t.diagnostic(`the forced key frame came as chunk ${fi} of 60`);
 		// read(): one chunk a read
 		const r = await run("kwcap h264 320 240 15 6 '' read");
 		const rf = [...r.matchAll(/^frame \d+ seq - bytes (\d+) fnv ([0-9a-f]{8})/gm)];
