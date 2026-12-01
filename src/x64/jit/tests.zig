@@ -1968,6 +1968,197 @@ test "x64 jit: a hand-back resumes at op k with flags and regs preserved" {
     }
 }
 
+test "x64 jit: unconditional branch synchronization retains exact flags in regions and exits" {
+    const O = @import("../ops.zig");
+    const producers = [_]struct { code: []const u8, only64: bool = false, insns: usize = 1 }{
+        .{ .code = &.{ 0x80, 0xc3, 1 } }, // ADD BL, 1
+        .{ .code = &.{ 0x66, 0x83, 0xc3, 1 } }, // ADD BX, 1
+        .{ .code = &.{ 0x83, 0xc3, 1 } }, // ADD EBX, 1
+        .{ .code = &.{ 0x48, 0x83, 0xc3, 1 }, .only64 = true },
+        .{ .code = &.{ 0x83, 0xeb, 1 } }, // SUB EBX, 1
+        .{ .code = &.{ 0x80, 0xeb, 1 } }, // SUB BL, 1
+        .{ .code = &.{ 0x66, 0x83, 0xeb, 1 } }, // SUB BX, 1
+        .{ .code = &.{ 0x48, 0x83, 0xeb, 1 }, .only64 = true },
+        .{ .code = &.{ 0x85, 0xdb } }, // TEST EBX, EBX
+        .{ .code = &.{ 0x84, 0xdb } }, // TEST BL, BL
+        .{ .code = &.{ 0x66, 0x85, 0xdb } }, // TEST BX, BX
+        .{ .code = &.{ 0x48, 0x85, 0xdb }, .only64 = true },
+        .{ .code = &.{ 0xff, 0xc3 } }, // INC EBX keeps CF
+        .{ .code = &.{ 0xd1, 0xe3 } }, // SHL EBX, 1
+        .{ .code = &.{ 0xd0, 0xe3 } }, // SHL BL, 1
+        .{ .code = &.{ 0x66, 0xd1, 0xe3 } }, // SHL BX, 1
+        .{ .code = &.{ 0x48, 0xd1, 0xe3 }, .only64 = true },
+        // A warmed load skips its conditional hand-back arm. That arm's
+        // synchronization must not erase lazy flags on the hit path.
+        .{ .code = &.{ 0x83, 0xc3, 1, 0x8b, 0x57, 8 }, .insns = 2 },
+    };
+    const branches = [_]O.H{ .ret_op, .jmp_r, .jmp_m, .call_r, .call_m, .jmp_f, .call_f, .jcc_exit, .goto };
+    const values = [_]u64{ 0, 0xf, 0x7f, 0xff, 0x7fff, 0xffff, 0x7fff_ffff, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff };
+    for ([_]bool{ false, true }) |compat| for (producers) |producer| for (branches) |branch| {
+        if (compat and producer.only64) continue;
+        const direct = branch == .jmp_f or branch == .call_f or branch == .jcc_exit;
+        for (0..(if (branch == .jcc_exit) @as(usize, 16) else 1)) |cc| {
+            var target: u64 = if (direct) 0x20000 else 0x10800;
+            var code: [tier.max_block + 32]u8 = @splat(0x90);
+            @memcpy(code[0..producer.code.len], producer.code);
+            var n = producer.code.len;
+            if (branch == .jcc_exit) n += tier.max_block - 1 - producer.insns;
+            if (branch == .goto) n += tier.max_block - producer.insns;
+            switch (branch) {
+                .goto => target = 0x10000 + n,
+                .ret_op => {
+                    code[n] = 0xc3;
+                    n += 1;
+                },
+                .jmp_r, .jmp_m, .call_r, .call_m => {
+                    code[n] = 0xff;
+                    code[n + 1] = switch (branch) {
+                        .jmp_r => 0xe0,
+                        .jmp_m => 0x27,
+                        .call_r => 0xd0,
+                        else => 0x17,
+                    };
+                    n += 2;
+                },
+                else => {
+                    if (branch == .jcc_exit) {
+                        code[n] = 0x0f;
+                        code[n + 1] = 0x80 + @as(u8, @intCast(cc));
+                        n += 2;
+                    } else {
+                        code[n] = if (branch == .call_f) 0xe8 else 0xe9;
+                        n += 1;
+                    }
+                    std.mem.writeInt(u32, code[n..][0..4], @intCast(target - (0x10000 + n + 4)), .little);
+                    n += 4;
+                },
+            }
+            code[n] = 0xcc;
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(0x10000, code[0 .. n + 1]);
+                m.code(target, &.{ 0x9c, 0x5d, 0xcc }); // Save every flag, then stop.
+                _ = m.mapPage(0x30000, PTE_R | PTE_W);
+                _ = m.mapPage(0x40000, PTE_R | PTE_W);
+            }
+            const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+            const source = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+            const destination = try ms[0].cpu.lookupIn(tier.Blocks, target | key);
+            _ = try ms[0].cpu.lookupIn(tier.Blocks, (0x10000 + n) | key);
+            const ops_ = ms[0].cpu.opArena(O.Op)[ms[0].cpu.opIndex(source.op)..][0..source.n];
+            try t.expectEqual(branch, ops_[ops_.len - 1].h);
+            // The first pass compiles a region; later passes hit it with
+            // every flag producer, incoming CF and budget boundary below.
+            const budgets = [_]u64{ tier.max_block + 16, 1, 2, 3, 4, tier.max_block - 1, tier.max_block, tier.max_block + 1, tier.max_block + 2, tier.max_block + 3 };
+            for (values) |value| for ([_]u64{ 0, 1 }) |cf| for (budgets) |budget| {
+                for (&ms) |*m| {
+                    moveTestRegs(&m.regs);
+                    m.regs.rip = 0x10000;
+                    m.regs.rflags = (m.regs.rflags & ~@as(u64, 1)) | cf;
+                    m.regs.gpr[state.RBX] = value;
+                    m.regs.gpr[state.RAX] = target;
+                    m.regs.gpr[state.RDI] = 0x30000;
+                    m.regs.gpr[state.RSP] = 0x40800;
+                    std.mem.writeInt(u64, m.mapPage(0x30000, PTE_R | PTE_W)[0..8], target, .little);
+                    std.mem.writeInt(u64, m.mapPage(0x40000, PTE_R | PTE_W)[0x800..0x808], target, .little);
+                    m.cpu.icount = 0;
+                }
+                const actual = ms[0].run(budget);
+                try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+            };
+            if (jc.enabled) {
+                try t.expect(jitStats(&ms[0]).compiles != 0);
+                try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+                const source_idx: u16 = @intCast((@intFromPtr(source) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                const target_idx: u16 = @intCast((@intFromPtr(destination) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                var shared = false;
+                for (ms[0].cpu.priv.jit.members) |members| {
+                    var has_source = false;
+                    var has_target = false;
+                    for (members) |member| {
+                        has_source = has_source or member == source_idx;
+                        has_target = has_target or member == target_idx;
+                    }
+                    if (has_source and has_target) shared = true;
+                }
+                try t.expect(shared);
+            }
+        }
+    };
+}
+
+test "x64 jit: branch faults preserve flags after a skipped load hand-back" {
+    const O = @import("../ops.zig");
+    const producers = [_][]const u8{
+        &.{ 0x83, 0xc3, 1, 0x8b, 0x0e }, // ADD EBX, 1; MOV ECX, [RSI]
+        &.{ 0xff, 0xc3, 0x8b, 0x0e }, // INC EBX; MOV ECX, [RSI]
+        &.{ 0x66, 0xd1, 0xe3, 0x8b, 0x0e }, // SHL BX, 1; MOV ECX, [RSI]
+    };
+    const branches = [_]O.H{ .ret_op, .jmp_r, .jmp_m, .call_r, .call_m };
+    for ([_]bool{ false, true }) |compat| for (producers) |producer| for (branches) |branch| {
+        var code: [16]u8 = undefined;
+        @memcpy(code[0..producer.len], producer);
+        var n = producer.len;
+        if (branch == .ret_op) {
+            code[n] = 0xc3;
+            n += 1;
+        } else {
+            code[n] = 0xff;
+            code[n + 1] = switch (branch) {
+                .jmp_r => 0xe0,
+                .jmp_m => 0x27,
+                .call_r => 0xd0,
+                else => 0x17,
+            };
+            n += 2;
+        }
+        code[n] = 0xcc;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, code[0 .. n + 1]);
+            m.code(0x10800, &.{0xcc});
+            _ = m.mapPage(0x30000, PTE_R | PTE_W);
+            _ = m.mapPage(0x32000, PTE_R | PTE_W);
+            _ = m.mapPage(0x40000, PTE_R | PTE_W);
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        _ = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+        _ = try ms[0].cpu.lookupIn(tier.Blocks, 0x10800 | key);
+        // Start each series with a valid pass to warm both data TLBs and
+        // compiled control flow, then change only live architectural state.
+        for ([_]u64{ 0, 0x7fff_ffff, 0xffff_ffff }) |value| for ([_]u64{ 0, 1 }) |cf| for (0..5) |fault| {
+            const call_or_ret = branch == .ret_op or branch == .call_r or branch == .call_m;
+            const memory = branch == .jmp_m or branch == .call_m;
+            if ((fault == 1 and !call_or_ret) or (fault == 2 and !memory) or (fault == 3 and compat)) continue;
+            const target: u64 = if (fault == 3) 0x0000_8000_0000_0000 else if (fault == 4) 0x60000 else 0x10800;
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.regs.rflags = (m.regs.rflags & ~@as(u64, 1)) | cf;
+                m.regs.gpr[state.RBX] = value;
+                m.regs.gpr[state.RAX] = target;
+                m.regs.gpr[state.RDI] = if (fault == 2) 0x70000 else 0x30000;
+                m.regs.gpr[state.RSI] = 0x32000;
+                m.regs.gpr[state.RSP] = if (fault == 1) 0x70000 else 0x40800;
+                std.mem.writeInt(u64, m.mapPage(0x30000, PTE_R | PTE_W)[0..8], target, .little);
+                std.mem.writeInt(u64, m.mapPage(0x40000, PTE_R | PTE_W)[0x800..0x808], target, .little);
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(100);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(100));
+            const event: u32 = if (fault == 0) kw.KW_EV_BREAKPOINT else if (fault == 3) kw.KW_EV_GPF else kw.KW_EV_FAULT;
+            try t.expectEqual(event, actual);
+            try t.expectEqual(@as(u64, if (fault == 0) 4 else if (fault == 4) 3 else 2), ms[0].cpu.icount);
+        };
+        if (jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    };
+}
+
 test "x64 jit: self-loop retires exact budget in 64-bit and 32-bit modes" {
     for ([_]bool{ false, true }) |compat| {
         for ([_]u64{ 1, 2, 3, 999, 1000, 1001 }) |budget| {

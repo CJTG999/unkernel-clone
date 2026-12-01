@@ -1202,6 +1202,112 @@ and first Node startup still regress. This is not a uniform improvement.
 The final common-kernel fastest-valid Box64 comparison remains pending;
 the overall acceptance target is not met.
 
+## Unconditional branch state synchronization
+
+Normal-code profiling after saturating arithmetic still identifies
+generated code and the execution driver as substantial costs. Source
+inspection finds repeated full flag materialization: several branch
+terminators synchronize unconditionally, but retain the old symbolic flag
+kind. Their subsequent region-target checks synchronize that same state
+again. Conditional fault and side-exit arms need to retain symbolic state
+when their arm is not taken; changing every synchronization to mark exact
+would therefore be incorrect.
+
+Add a separate `syncExact` emitter operation for unconditional paths. It
+materializes the same complete state, then retains that knowledge for the
+remaining emitted branch code. Use it at the existing unconditional
+conditional-terminator, return and indirect-branch synchronization points,
+and immediately before non-self direct exits. Keep conditional arms and
+self-loop handling unchanged. No flags are discarded, and the shared
+region guards, instruction charges, reference executor and CPU layout are
+unchanged.
+
+Two new differential groups cover all lazy flag widths and kinds, incoming
+carry, partial flag writes, all sixteen conditions, direct and indirect
+transfers, return, synthetic fallthrough, cold/warm execution and exact
+budget boundaries. Require actual shared-region membership. A warm load
+between the producer and branch skips its conditional hand-back arm,
+exercising the distinction between unconditional and conditional state
+knowledge. Subsequent stack, operand, noncanonical-target and target-fetch
+faults compare complete state, metadata and retirement to fresh reference
+execution.
+
+Separate deliberately incorrect copies run only the directed fault test;
+production suites remain unfiltered. Marking conditional synchronization
+exact, or omitting the actual flag computation, both fail with cached
+flags `0xad6` against reference `0x202`, with and without host SIMD. The
+correct implementation passes 97 Wasm JIT units in each normal/atomics and
+SIMD setting, with zero compilation failures or module leaks, plus 210
+physical comparisons per build. AArch64 configurations retain 77 oracle
+comparisons, 140 Wasm units with one expected skip per SIMD setting and
+300-seed fuzz. The rebuilt kernel matrix passes 79/79 and all four stack
+guards pass their complete workloads. The rebuilt native AArch64 image
+independently reports 197 passed, eight skips and zero failures. The
+isolated API suite passes 156 tests with three optional skips; all five
+kernel patch checks and all four Alpine SSH/Python configurations pass.
+Earlier intermittent snapshot failures remain recorded above; this pass
+does not establish their cause or claim to fix them.
+
+Five correct diagnostic CoreMark samples capture 43 modules with the same
+ordered checked-entry PC sets as before. Their combined original size
+changes from 417,419 to 388,851 bytes. One matching sixteen-member module
+changes from 22,453 to 17,249 bytes and from 157 to 91 writes to the flag
+local. The capture adds only function-name metadata and retains the
+original bytes. These runs overlap validation and explicitly exclude all
+timings. Smaller emitted code establishes no speedup by itself.
+
+2026-12-02, isolated statistics-free measurements on the same physical
+host, pinned to CPUs 0-7 with no concurrent builds, validation or profiles,
+retain 264 correct CPU samples, twelve correct CoreMark samples and 132
+correct application samples. All reports and samples are timing-eligible,
+with zero host warnings or JIT failures. CPU values are decoded / JIT
+medians over five rotated rounds after warmup:
+
+| Workload | Before (ms) | With unconditional synchronization (ms) |
+| --- | --- | --- |
+| x64 memory | 66.19 / 13.88 | 66.06 / 13.81 |
+| x64 fibonacci | 833.74 / 126.14 | 834.35 / 122.90 |
+| x64 SHA256 | 260.20 / 26.83 | 260.61 / 26.53 |
+| x64 interpreter | 462.23 / 110.88 | 463.87 / 104.66 |
+| x64 FP, scale 1 | 43.19 / 18.79 | 42.91 / 18.79 |
+| x64 FP, scale 8 | 315.23 / 81.32 | 315.48 / 81.28 |
+| i386 memory | 321.96 / 181.73 | 321.81 / 182.84 |
+| i386 fibonacci | 943.17 / 224.69 | 944.36 / 224.25 |
+| i386 SHA256 | 350.54 / 122.37 | 350.70 / 121.48 |
+| i386 interpreter | 517.00 / 185.30 | 517.75 / 177.06 |
+| i386 FP | 299.56 / 291.94 | 299.56 / 289.43 |
+
+CoreMark harness JIT changes from 1255.83 to 1242.05 ms. The i386 memory
+JIT median regresses, and small decoded-tier differences remain in the
+table although this change modifies only JIT emission.
+
+The application comparison uses three boots per kernel with rotated
+kernel order and default guest ASLR. Values are first / later medians:
+
+| Workload | Before (ms) | With unconditional synchronization (ms) |
+| --- | --- | --- |
+| CoreMark, 3000 | 1308.33 / 1225.53 | 1221.83 / 1146.70 |
+| gzip, 8 MiB | 794.47 / 794.78 | 783.92 / 782.00 |
+| sha256sum, 4 MiB | 42.83 / 40.35 | 40.31 / 40.04 |
+| sort, 200k | 913.10 / 912.18 | 891.65 / 897.05 |
+| Python loop | 12517.23 / 11812.87 | 11689.37 / 10598.11 |
+| Python mix | 9407.51 / 9656.55 | 9266.34 / 9086.78 |
+| Python start | 256.16 / 260.72 | 253.88 / 249.03 |
+| spawn 40 | 98.56 / 91.81 | 96.17 / 94.10 |
+| Node CPU | 3693.21 / 3440.40 | 3453.93 / 3165.54 |
+| Node crypto | 4781.88 / 4673.73 | 4993.12 / 4530.19 |
+| Node start | 354.22 / 370.19 | 398.47 / 409.05 |
+
+Retain the later spawn, first Node crypto and both Node startup
+regressions. First CoreMark ranges from 1300.56 to 2125.52 ms before the
+change and 1221.60 to 1246.55 ms after it; the Python loop also varies
+substantially between boots. Raw ranges and all samples remain retained;
+three boots do not explain every layout or startup effect. This is a net
+implementation comparison, not proof that byte-count reductions predict
+each workload's speed. The final fastest-valid Box64 comparison on one
+common kernel and extended AArch64 audit remain pending. The overall
+performance acceptance target is not met.
+
 ## PALIGNR feature checks
 
 The reference PALIGNR case lacked a legacy SSSE3 check and a VEX.256

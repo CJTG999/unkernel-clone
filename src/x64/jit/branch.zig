@@ -129,7 +129,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.close();
                 e.exit(fall_key, jc.code_done);
             } else {
-                jit.sync(e);
+                jit.syncExact(e);
                 e.k64(tgt_key);
                 e.k64(fall_key);
                 alu.cond(e, @truncate(o.d));
@@ -142,7 +142,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .jmp_f, .goto => {
             if (o.h == .jmp_f) checkFixedTarget(e, at, o.imm);
             const tgt_key = keyOf(at.b, o.imm);
-            if (at.self_loop) e.backEdge(at.b) else e.exit(tgt_key, jc.code_done);
+            if (at.self_loop) {
+                e.backEdge(at.b);
+            } else {
+                jit.syncExact(e);
+                e.exit(tgt_key, jc.code_done);
+            }
         },
         .call_f => {
             checkFixedTarget(e, at, o.imm);
@@ -157,11 +162,16 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             mem.advanceStack(e, -@as(i64, @intCast(step)));
 
             const tgt_key = keyOf(at.b, o.imm);
-            if (at.self_loop) e.backEdge(at.b) else e.exit(tgt_key, jc.code_done);
+            if (at.self_loop) {
+                e.backEdge(at.b);
+            } else {
+                jit.syncExact(e);
+                e.exit(tgt_key, jc.code_done);
+            }
         },
         .ret_op => {
             const step: u64 = o.sz >> 3;
-            jit.sync(e);
+            jit.syncExact(e);
             mem.emitStackVa(e, 0);
             mem.segmentCheck(e, at, 3, step, false);
             mem.alignmentCheck(e, at, step);
@@ -178,7 +188,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.set(cm.l_code);
         },
         .jmp_r, .jmp_m => {
-            jit.sync(e);
+            jit.syncExact(e);
             if (o.h == .jmp_m) mem.loadScalar(e, o, at, o.sz >> 3) else e.get(cm.localGpr(o.d));
             if (isCompatBlock(at.b)) {
                 e.k64(0xffff_ffff);
@@ -213,7 +223,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
 
             mem.advanceStack(e, -@as(i64, @intCast(step)));
 
-            jit.sync(e);
+            jit.syncExact(e);
             e.get(cm.l_t);
             e.set(cm.l_npc);
             checkTarget(e, at, cm.l_npc);

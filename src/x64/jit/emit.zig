@@ -299,6 +299,20 @@ pub fn sync(e: *Emit) void {
     vec.sync(e);
 }
 
+/// Materialize state on an unconditional path and retain that knowledge.
+/// Conditional fault/exit arms must keep using sync: their fallthrough
+/// still needs the preceding lazy state when the arm is not taken.
+pub fn syncExact(e: *Emit) void {
+    if (e.x.stale) {
+        reload(e);
+        e.x.stale = false;
+    }
+    alu.exactNow(e);
+    mem.sync(e);
+    branch.sync(e);
+    vec.sync(e);
+}
+
 pub fn syncHead(e: *Emit) void {
     if (e.x.stale) reload(e);
     alu.syncHead(e);
