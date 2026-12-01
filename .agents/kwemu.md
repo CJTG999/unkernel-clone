@@ -192,7 +192,7 @@ each time. A module that overflowed is never handed to the host.
 
 ### Regions
 
-A module holds up to 16 decoded blocks (members), on any pages. The body
+A module holds up to 16 decoded blocks (members) of one ISA, on any pages. The body
 is a `loop` over a `br_table` with two entries per member: its checked
 entry, which falls through into the member, and the member itself (only
 for the member `run` entered). A member that leaves towards a member
@@ -207,7 +207,7 @@ to `run`. `cpu.jit.cur` names the member a region left from.
   exact while the block holds the same decode. `State.members` lists
   both, `member_op` the low 16 bits of each member's op index.
 - **Membership.** When a block gets hot, `compile` takes it, the members
-  of an open region of the same virtual page that has room (that region
+  of an open region of the same ISA and virtual page that has room (that region
   is replaced), the blocks of that page that could be members and have
   counted at least a quarter of the threshold (`pageWarm`, which probes
   every pc of the page; without it most of them got hot later, one at a
@@ -221,6 +221,12 @@ to `run`. `cpu.jit.cur` names the member a region left from.
   guest (growth along exits), where its back edge branches to its own
   member's `loop` (`backEdge`). A region cut to fit the buffer is closed,
   and so is a full one.
+- **ISA identity.** `State.page` records the region's ISA beside its virtual
+  page number. Page joins and exit growth require that identity. A guest's
+  block-table slot may be reused by the other front end without freeing
+  the region containing its copy: rebuilding must check the slot's ISA
+  through `blockSetFor` before interpreting its ops. The generated member's
+  existing op-index check still rejects an obsolete copy at execution time.
 - **Growth along exits** (`noteExit`/`noteHot`). After compiled code
   leaves an open region (not a hand-back), `run` checks the block it
   looks up next. If it is compiled in another region (on any page, the
@@ -231,7 +237,7 @@ to `run`. `cpu.jit.cur` names the member a region left from.
   closed). Calls into libc and PLT stubs, functions spanning pages,
   blocks of the page compiled into other modules and self-loops entered
   from the region then stay in one module. `noteExit` tests the closed
-  bit inline: most exits leave closed regions. A grow recompiles the
+  bit and ISA inline: most exits leave closed regions. A grow recompiles the
   whole region (a few hundred µs), so the threshold is high and per KiB
   makes big regions wait longer; a round trip through `run` costs about
   30 ns (A64, 7-Zip's LZMA, 2026-11-23).

@@ -400,6 +400,37 @@ These counts guide the next investigation; the run's timings are excluded
 because application diagnostics ran concurrently. An isolated timing
 comparison for memory arithmetic remains outstanding.
 
+## Shared region ISA identity
+
+A longer application diagnostic captures malformed A64 JIT modules while
+running Box64 and native x86 tasks in the same kernel. Errors include
+`local count too large` and integer instructions receiving SIMD locals.
+The block hash distinguishes A64 and x86 at the same PC, but either ISA
+can occupy any set at different PCs. Region lookup previously matched
+only the virtual page, and region rebuilding treated a reused guest slot
+as if it still contained the compiling front end's ops. For example,
+A64 `maddl` and x86 `vec_op` have the same handler number but incompatible
+operand fields. Interpreting those fields as A64 register slots corrupts
+the emitted local indexes and counts.
+
+Record the ISA in unused high bits of the existing region page metadata.
+Page joins and exit growth require that identity. Before reusing a guest
+entry during rebuilding, verify its block hash belongs to this front end
+before reading its decoded ops. This preserves the shared core, cache
+sizes, ABI and existing execution-time op-index checks.
+
+New differentials alternate A64 and x86 within one page in both orders,
+and force an A64 region guest's block slot to be replaced by x86 code
+before rebuilding. The first fails before region tagging. With tags kept
+but the reused-slot check removed, the second fails in both SIMD modes,
+reporting a mixed region with A64 owner PC `0x20040` and x86 member PC
+`0x44014`. Restoring both checks passes 140 A64 Wasm units with one
+expected skip in each SIMD mode, zero host compile failures and no
+installed-module leaks. Both normal and atomics builds pass those units,
+77 A64 guest comparisons and 210 x86 physical comparisons each. The
+rebuilt kernel matrix passes 79/79. Application timing acceptance still
+requires a fresh run on the repaired kernel.
+
 ## Correctness evidence and remaining limits
 
 2026-12-01, the same physical host and Node 24.21.0:
@@ -441,9 +472,12 @@ invalidated later correct outputs. That run was interrupted and retained;
 it is not an accepted application comparison. A six-boot diagnostic over
 CoreMark, gzip, SHA and sort captures warnings and failing Wasm modules;
 all 240 samples pass without reproducing the failure. Its timings are
-excluded because CPU validation ran concurrently. The rare failure still
-needs investigation, and the corrected full application comparison is
-outstanding. i386 has CPU-harness coverage; the unified Linux
+excluded because CPU validation ran concurrently. The longer diagnostic
+finishes 660 samples across six boots, with eight host compile warnings
+across five boots, and captures the cross-ISA region failure described
+above; its timings are also excluded. The corrected full application
+comparison after that repair is outstanding. i386 has CPU-harness coverage;
+the unified Linux
 kernel still has no CONFIG_COMPAT for i386 tasks. Tests on an x86 host do
 not establish x86 memory ordering on a physical AArch64 host. Browser
 tests have not been run. No existing ISA tests are removed or relaxed.

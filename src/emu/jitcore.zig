@@ -837,6 +837,9 @@ pub const Region = struct {
 /// State.page flag: the region takes no further members (it did not fit,
 /// or it is a self-loop's module of its own).
 const page_closed: u64 = 1 << 63;
+// A virtual page number uses at most 52 bits. Keep a region's front end
+// separate from its page: A64 and x86 code may occupy the same virtual page.
+const page_x86: u64 = 1 << 62;
 
 /// `st` of member m of the region in pool entry i (without ref_bit).
 inline fn memberSt(i: usize, m: usize) u32 {
@@ -845,10 +848,11 @@ inline fn memberSt(i: usize, m: usize) u32 {
 
 /// Pool entry of an open region of b's page with room for another member
 /// whose live (home) members on that page are on b's host page.
-fn findRegion(cpu: *Cpu, b: *const Block, limit: usize) ?usize {
+fn findRegion(comptime x86: bool, cpu: *Cpu, b: *const Block, limit: usize) ?usize {
     const st = &cpu.priv.jit;
+    const page = (b.pc >> 12) | (if (x86) page_x86 else 0);
     for (0..npool) |i| {
-        if (st.owner[i] == 0 or st.page[i] != b.pc >> 12) continue;
+        if (st.owner[i] == 0 or st.page[i] != page) continue;
         var n: usize = 0;
         var live: usize = 0;
         var same = true;
@@ -928,6 +932,8 @@ pub fn Jit(comptime I: type) type {
     return struct {
         const Op = I.Op;
         const Use = I.Use;
+        const x86_blocks = @hasDecl(I, "x86_blocks") and I.x86_blocks;
+        const isa_page: u64 = if (x86_blocks) page_x86 else 0;
 
         pub const Emit = struct {
             buf: *[buf_size]u8,
@@ -1396,7 +1402,7 @@ pub fn Jit(comptime I: type) type {
             // loop: 457 MIPS as a member, 540 on its own).
             if (rg.n == 1 and selfLoop(cpu, b)) closed = true;
             if (rg.n >= @min(st.region_max, max_members)) closed = true;
-            st.page[i] = page | (if (closed) page_closed else 0);
+            st.page[i] = page | isa_page | (if (closed) page_closed else 0);
             for (0..max_members) |m| {
                 st.members[i][m] = if (m < rg.n) @intCast(rg.idx[m] + 1) else 0;
                 if (m >= rg.n) continue;
@@ -1415,7 +1421,7 @@ pub fn Jit(comptime I: type) type {
         pub inline fn noteExit(cpu: *Cpu, s: u32, b: *Block) bool {
             if (b.jx.st < compiled or b.jx.st & slot_mask == s) return false;
             // noteHot's first test, inline: most such exits leave closed regions.
-            if (cpu.priv.jit.page[s] & page_closed != 0) return false;
+            if (cpu.priv.jit.page[s] & (page_closed | page_x86) != isa_page) return false;
             return noteHot(cpu, s, b);
         }
 
@@ -1432,7 +1438,7 @@ pub fn Jit(comptime I: type) type {
         noinline fn noteHot(cpu: *Cpu, s: u32, b: *Block) bool {
             const st = &cpu.priv.jit;
             // Called on every such exit: only the cheap tests before counting.
-            if (st.page[s] & page_closed != 0) return false;
+            if (st.page[s] & (page_closed | page_x86) != isa_page) return false;
             b.jx.hits += 1;
             // A grow recompiles the whole region: the bigger it is, the more exits
             // it takes (grow_threshold per KiB of module).
@@ -1463,7 +1469,11 @@ pub fn Jit(comptime I: type) type {
         /// A decoded block that may be a region member: a self-loop only as a
         /// guest (compiled in its own module).
         fn usable(cpu: *Cpu, b: *const Block) bool {
-            return b.pc != std.math.maxInt(u64) and b.op != kwemu.op_gone and I.supported(I.ops(cpu, b)[0]) and
+            // A guest's block-table entry may have been evicted and reused by
+            // the other front end. Check identity before interpreting its ops.
+            return b.pc != std.math.maxInt(u64) and b.op != kwemu.op_gone and
+                kwemu.blockSetFor(x86_blocks, b.pc) == (@as(usize, blockIndex(cpu, b)) & ~@as(usize, 1)) and
+                I.supported(I.ops(cpu, b)[0]) and
                 (b.jx.st >= compiled or !selfLoop(cpu, b));
         }
 
@@ -1661,7 +1671,7 @@ pub fn Jit(comptime I: type) type {
         /// the current fill of its page (on b's page: also on b's host page), not
         /// compiled, compilable, no self-loop.
         fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
-            const set = kwemu.blockSetFor(@hasDecl(I, "x86_blocks") and I.x86_blocks, t);
+            const set = kwemu.blockSetFor(x86_blocks, t);
             for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if ((t ^ b.pc) >> 12 == 0) {
@@ -1689,7 +1699,7 @@ pub fn Jit(comptime I: type) type {
             rg.idx[0] = blockIndex(cpu, b);
             rg.n = 1;
             if (limit <= 1 or selfLoop(cpu, b)) return;
-            if (findRegion(cpu, b, limit)) |i| {
+            if (findRegion(x86_blocks, cpu, b, limit)) |i| {
                 for (st.members[i]) |m| {
                     if (m != 0 and usable(cpu, &cpu.priv.blocks[m - 1])) addMember(rg, m - 1);
                 }

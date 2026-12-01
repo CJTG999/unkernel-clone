@@ -259,9 +259,14 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
     unit_a64_wasm_nosimd.has_side_effects = true;
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
-    test_step.dependOn(&b.addRunArtifact(unit_a64).step);
+    const test_a64_units = b.step("test-a64-unit", "Run the native and Wasm A64 unit tests, with and without host SIMD");
+    const unit_a64_run = b.addRunArtifact(unit_a64);
+    test_step.dependOn(&unit_a64_run.step);
     test_step.dependOn(&unit_a64_wasm_run.step);
     test_step.dependOn(&unit_a64_wasm_nosimd.step);
+    test_a64_units.dependOn(&unit_a64_run.step);
+    test_a64_units.dependOn(&unit_a64_wasm_run.step);
+    test_a64_units.dependOn(&unit_a64_wasm_nosimd.step);
     test_step.dependOn(&a64_e2e.step);
     // x86-64 and i386: unit tests, and the guests under kwemu against this
     // machine's CPU (an x86 host).
