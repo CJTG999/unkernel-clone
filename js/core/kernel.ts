@@ -32,7 +32,7 @@
 // (console-ring.ts), read by the owner in worker mode with the shared
 // transport (KernelConfig.consoleRing) and by this host otherwise.
 
-import { BlockHost, type BlockDevice, type DiskSnapshotState } from "./block.ts";
+import { BlockHost, DIRECT_COUNTER_WORDS, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
 import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
@@ -652,6 +652,7 @@ export class Kernel {
 		if (!spawn || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
 		const flag = this.exports?.__wasm_init_memory_flag;
 		const jitMirror = new Float64Array(new SharedArrayBuffer(JIT_MIRROR_WORDS * 8));
+		const blockCounters = new Float64Array(new SharedArrayBuffer(DIRECT_COUNTER_WORDS * 8));
 		let ep: CpuEndpoint;
 		try {
 			ep = spawn({
@@ -663,6 +664,7 @@ export class Kernel {
 				resume: !!this.opts.restore,
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
+				blocks: this.block.directDisks(), blockCounters,
 			});
 		} catch (e) {
 			this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);
@@ -670,6 +672,7 @@ export class Kernel {
 		}
 		this.secondaries.push(ep);
 		this.jitMirrors.push(jitMirror);
+		this.block.directCounters.push(blockCounters);
 		ep.listen({
 			message: (m) => this.onCpuMessage(m),
 			error: (e) => this.fatal(`CPU ${cpu}: ${errorText(e)}`),

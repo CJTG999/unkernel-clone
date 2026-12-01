@@ -3518,6 +3518,51 @@ test("SMP: the kernel's memory is allocated once, shared, at a boot and at a res
 	}
 });
 
+describe("SMP: a read-only file disk is read by the reading CPU's host (F_ANY_CPU)", { skip: !hasSmpPatch && "the kernel under test carries no SMP kernel" }, () => {
+	for (const { worker, name } of MODES) test(`${name}: reads on every CPU are right and counted as direct; a writable disk still goes through CPU 0`, async (t) => {
+		const kernel = await sdk.loadKernelModule(readFileSync(kernelFile), { smp: true });
+		const dir = mkdtempSync(path.join(tmpdir(), "kw-anycpu-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const MiB = 2 ** 20, JOBS = 4, PART = 2 * MiB;
+		const data = Buffer.alloc(JOBS * PART);
+		for (let i = 0; i < data.length; i += 32) createHash("sha256").update(`${i}`).digest().copy(data, i);
+		const ro = path.join(dir, "ro.img"), rw = path.join(dir, "rw.img");
+		writeFileSync(ro, data);
+		writeFileSync(rw, Buffer.alloc(data.length));
+		const md5 = (b: Buffer) => createHash("md5").update(b).digest("hex");
+		const disks = worker
+			? [{ kind: "file" as const, path: ro, readOnly: true }, { kind: "file" as const, path: rw }]
+			: [new FileDisk(ro, { readOnly: true }), new FileDisk(rw)];
+		const vm = await boot(t, { kernel, cpus: 2, worker, disks, log: () => {} });
+		const sh = async (cmd: string) => {
+			const r = await vm.exec("sh", ["-c", cmd], { timeout: 120000 });
+			assert.equal(r.exitCode, 0, `${cmd}: ${r.stderr}`);
+			return r.stdout;
+		};
+		assert.equal((await sh("nproc")).trim(), "2");
+		// A worker's stats are at most 500 ms old.
+		const blockStats = async () => { if (worker) await new Promise((r) => setTimeout(r, 600)); return vm.stats().block; };
+		// Each job reads its own part (no page cache shared between them), in parallel:
+		// fork places them on both CPUs. Retry until one ran on CPU 1.
+		const blocks = PART / 65536;
+		const want = Array.from({ length: JOBS }, (_, j) => md5(data.subarray(j * PART, (j + 1) * PART))).join("\n");
+		for (let round = 0; round < 10 && (await blockStats()).direct === 0; round++) {
+			const out = await sh(`echo 3 > /proc/sys/vm/drop_caches; for j in $(seq 0 ${JOBS - 1}); do (dd if=/dev/wda bs=64k skip=$((j*${blocks})) count=${blocks} 2>/dev/null | md5sum > /tmp/r$j) & done; wait; for j in $(seq 0 ${JOBS - 1}); do cut -d' ' -f1 /tmp/r$j; done`);
+			assert.equal(out.trim(), want);
+		}
+		const s = await blockStats();
+		assert.ok(s.direct > 0, `no read was served off CPU 0: ${JSON.stringify(s)}`);
+		assert.ok(s.direct <= s.reads, JSON.stringify(s));
+		// Writes (and the writable disk's reads) still go through CPU 0; copy in parallel, read back.
+		await sh(`for j in $(seq 0 ${JOBS - 1}); do (dd if=/dev/wda of=/dev/wdb bs=64k skip=$((j*${blocks})) seek=$((j*${blocks})) count=${blocks} conv=notrunc 2>/dev/null) & done; wait; sync`);
+		assert.equal((await sh("echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/wdb bs=64k 2>/dev/null | md5sum")).split(" ")[0], md5(data));
+		assert.ok((await blockStats()).writes > 0);
+		await vm.stop();
+		if (!worker) for (const d of disks as InstanceType<typeof FileDisk>[]) d.close();
+		assert.equal(md5(readFileSync(rw)), md5(data));
+	});
+});
+
 // Not with the others: it changes globalThis.crossOriginIsolated, which every worker-mode boot reads.
 test("worker mode: messages where SharedArrayBuffer cannot be used (a page that is not cross-origin isolated); shared: true then rejects", async (t) => {
 	const g = globalThis as { crossOriginIsolated?: boolean };

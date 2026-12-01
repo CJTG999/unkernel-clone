@@ -313,8 +313,9 @@ either way (`vendor/smp-deferred/load/README.md`).
 
 ## Devices
 
-Device imports answer only on CPU 0; another CPU's host ends the session
-if one is called there (js.md). So:
+Device imports answer only on CPU 0, except kwblk's submit for the reads
+below; another CPU's host ends the session if one is called there (js.md).
+So:
 
 - **hvc_wasm**: CPU 0's console interrupt pulls input into a FIFO and
   records the window size; khvcd reads those on any CPU. Output works on
@@ -329,10 +330,18 @@ if one is called there (js.md). So:
 - **kwblk**: blk-mq calls `->queue_rq()` on the submitting CPU in atomic
   context. A request started on another CPU waits in `kwblk_pending` and
   raises IRQ 3 on CPU 0, whose handler submits the waiting ones in order
-  before it reaps; CPU 0 submits its own directly behind them. Every
-  request is submitted and ended on CPU 0 (`blk_mq_end_request()` there
-  wakes the submitter where it sleeps), so disk I/O is serialised on CPU
-  0, as it is on the host's thread anyway.
+  before it reaps; CPU 0 submits its own directly behind them. Those
+  requests are submitted and ended on CPU 0 (`blk_mq_end_request()` there
+  wakes the submitter where it sleeps), so their I/O is serialised on CPU
+  0, as it is on the host's thread anyway. The exception is a read of a
+  disk the host marks `KWBLK_F_ANY_CPU` (content that cannot change and
+  that every CPU's host can read: a read-only image file under Node;
+  js.md, Disks): the submitting CPU calls `wasm_driver_block_submit`
+  itself, and its host reads at once and the request ends there, or
+  answers `KWBLK_SUBMIT_DEFER` (2) and the request goes to CPU 0 as
+  above. A synchronous 4 KiB O_DIRECT read from CPU 1 took 48-65 µs
+  that way and 13-22 µs this way, as from CPU 0 (aarch64 guest, 2 and 4
+  CPUs, Node 24.22, 8-vCPU VM, 2026-12-01).
 - The other devices' imports are called from process context through
   `kw_host_call(fn, arg)` (smp.c): at once on CPU 0, else
   `work_on_cpu(0, ...)` while the caller sleeps (a task in the kernel stays
