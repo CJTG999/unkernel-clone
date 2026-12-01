@@ -18,7 +18,10 @@
 //                                    compile the module at ptr (it imports
 //                                    env.memory and maybe env.table, exports
 //                                    "f") and install "f"
-//                                    in table slot `slot`; 0 ok, -1 failed;
+//                                    in table slot `slot`; 0 ok, -1 failed,
+//                                    1 ok and compiles cost what they
+//                                    should, 2 ok and they are slow (kwemu
+//                                    doubles its compile threshold);
 //                                    flags bit 0: f(cpu = 0) returns at once
 //   kw_host_jit_free(slot)           put the slot's original function back
 //
@@ -214,6 +217,20 @@ const MAX_LOGGED = 5;
 /** Words in kwemu.Stats with -Dkwemu-stats (src/emu/kwemu.zig), and the offset of icount in struct kw_cpu. */
 const KWEMU_STATS_WORDS = 11 + 192 + 2 + 192 + 40 + 64 + 3 * 256;
 const KW_CPU_ICOUNT = 32;
+/**
+ * Compile cost (compile, instantiation and first call, in us per KiB of
+ * module over all compiles so far) from which kwemu is told that compiles
+ * are slow (kw_host_jit_compile returns 2: it doubles its compile threshold,
+ * src/emu/jitcore.zig costShift), and below which it is told they are not
+ * (1) once they were. An i7-10700K in Node 24 compiles kwemu's modules at
+ * 40-50 us/KiB; there 2^17 and 2^18 tie, and with compiles 4x as slow 2^18
+ * was 7% faster (test/app-bench.mjs, 2026-12-01). Liftoff alone costs about
+ * 53 us/KiB on a Galaxy S21, a desktop's engine about half the i7's.
+ */
+const COST_SLOW_US_PER_KIB = 68;
+const COST_NORMAL_US_PER_KIB = 54;
+/** Compiles before the cost is judged (the first ones carry the engine's warm-up). */
+const COST_MIN_COMPILES = 64;
 /** Uncollected freed modules from which every compile and free prompts a collection. */
 const RETAINED_NUDGE = 256;
 /** Uncollected freed modules at which compiles are refused until the engine catches up. */
@@ -258,6 +275,8 @@ export class JitHost {
 	/** Its relaxed multiply-adds are fused (asked like #simd). */
 	#fma: boolean | undefined;
 	#buf: number | undefined;
+	/** The compiles were judged slow (COST_SLOW_US_PER_KIB). */
+	#slow = false;
 
 	constructor(opts: JitHostOptions) {
 		this.#opts = opts;
@@ -379,7 +398,7 @@ export class JitHost {
 			else this.#saved.set(slot, prev);
 			st.compiled++;
 			st.bytes += n;
-			return 0;
+			return this.#cost();
 		} catch (e) {
 			st.failed++;
 			this.#warn(`compile into slot ${slot} failed: ${(e as Error)?.message ?? e}`);
@@ -392,6 +411,19 @@ export class JitHost {
 			if (st.live > st.maxLive) st.maxLive = st.live;
 			this.#publish();
 		}
+	}
+
+	/**
+	 * kw_host_jit_compile's result for a compile that worked: 0 (no opinion)
+	 * for the first COST_MIN_COMPILES, then 2 while compiles are slow, else 1
+	 * (with hysteresis, so the threshold does not flip on noise).
+	 */
+	#cost(): number {
+		const st = this.stats;
+		if (st.compiled < COST_MIN_COMPILES || st.bytes <= 0) return 0;
+		const us = (st.compileMs * 1000) / (st.bytes / 1024);
+		this.#slow = us >= (this.#slow ? COST_NORMAL_US_PER_KIB : COST_SLOW_US_PER_KIB);
+		return this.#slow ? 2 : 1;
 	}
 
 	free(slot: number): void {
