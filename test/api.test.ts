@@ -238,7 +238,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		assert.equal(first(k, "loading ⇒ done"), "", "not at the end: no prompt");
 	});
 
-	test("worker mode: exit codes (restart, panic), an AbortSignal stops it", async (t) => {
+	test("worker mode: exit codes (restart, panic)", async (t) => {
 		await Promise.all([
 			(async () => {
 				const vm = await boot(t, { worker: true, log: () => {} });
@@ -252,14 +252,30 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 				assert.equal(vm.cmdline, "console=hvc0 rdinit=/bin/true");
 				assert.deepEqual(await vm.exited.then((r) => [r.code, r.kind]), [253, "panic"]);
 			})(),
-			(async () => {
-				const ac = new AbortController();
-				const vm = await boot(t, { worker: true, log: () => {}, signal: ac.signal });
-				await screen(vm).waitFor(PROMPT);
-				ac.abort();
-				assert.deepEqual(await vm.exited.then((r) => [r.code, r.reason]), [130, "aborted"]);
-			})(),
 		]);
+	});
+
+	test("signal: aborted during the boot, createKernel() rejects; aborted after it resolved, the kernel runs on", async (t) => {
+		await Promise.all(MODES.map(async ({ worker, name }) => {
+			// Aborted as the kernel is set up, before it has started: rejected.
+			const ac = new AbortController();
+			const err = await createKernel({
+				kernel: testKernel, cpus: testCpus, worker, log: () => {}, signal: ac.signal,
+				onProgress: (p) => { if (p.stage === "instantiate" || p.stage === "start") ac.abort(); },
+			}).then((vm) => { t.after(() => vm.stop({ reason: "test cleanup" })); }, (e: unknown) => e);
+			assert.equal((err as Error)?.name, "BootError", `${name}: rejected with a BootError, got ${String(err)}`);
+			assert.equal((err as Error).message, "aborted", name);
+			// Aborted after the boot: no effect (to stop the kernel then, the caller calls stop() itself).
+			const ac2 = new AbortController();
+			const vm = await boot(t, { worker, log: () => {}, signal: ac2.signal });
+			const { s, waitFor } = screen(vm);
+			await waitFor(PROMPT);
+			ac2.abort();
+			const at = s.text.length;
+			vm.write("echo after-abort-$((6*7))\n");
+			await waitFor(/after-abort-42/, at);
+			assert.equal(await Promise.race([vm.exited.then(() => "exited"), new Promise((r) => setTimeout(r, 200, "running"))]), "running", name);
+		}));
 	});
 
 	test("worker mode: the kernel from a relative path, bytes or a Module; an initrd from bytes", async (t) => {
