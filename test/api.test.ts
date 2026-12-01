@@ -1227,8 +1227,14 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 				const views = (big as import("../js/node.ts").InlineShmFile).views(100, BIG - 200);
 				assert.ok(views.length >= 1 && views.every((v) => v.buffer === (vm as import("../js/node.ts").KernelInstance).kernel.memory.buffer), "views of the kernel's memory");
 				assert.equal(sha(Buffer.concat(views)), sha(content.subarray(100, BIG - 100)), "the views cover the range in order");
+			} else if ((testCpus ?? 1) > 1) {
+				// An SMP kernel (UNKERNEL_TEST_CPUS): the worker shares its memory with this thread, which reads in place.
+				assert.equal(big.inPlace, true, "in place in worker mode with an SMP kernel");
+				const views = big.views(100, BIG - 200);
+				assert.ok(views.length >= 1 && views.every((v) => v.buffer instanceof SharedArrayBuffer), "views of the shared memory");
+				assert.equal(sha(Buffer.concat(views)), sha(content.subarray(100, BIG - 100)), "the views cover the range in order");
 			} else {
-				assert.throws(() => (big as unknown as { views(): unknown }).views(), (e: Error & { code?: string }) => e.code === "EOPNOTSUPP", "no views in worker mode");
+				assert.throws(() => big.views(), (e: Error & { code?: string }) => e.code === "EOPNOTSUPP", "no views in worker mode with the UP kernel");
 			}
 
 			// 2. The host writes into it (unaligned, across many pages); the guest sees the bytes.
