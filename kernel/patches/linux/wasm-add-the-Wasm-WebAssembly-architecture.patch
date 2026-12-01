@@ -268,8 +268,9 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
+ include/linux/irq-entry-common.h         |    8 +-
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10441 insertions(+)
+ 107 files changed, 10447 insertions(+), 2 deletions(-)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -11347,6 +11348,25 @@ new file mode 100644
 +	return 0;
 +}
 +console_initcall(hvc_wasm_console_init);
+diff --git a/include/linux/irq-entry-common.h b/include/linux/irq-entry-common.h
+--- a/include/linux/irq-entry-common.h
++++ b/include/linux/irq-entry-common.h
+@@ -142,9 +142,13 @@ static inline void arch_exit_to_user_mode_work(struct pt_regs *regs,
+  *
+  * Defaults to schedule().
+  */
+-static __always_inline void arch_exit_to_user_mode_schedule(void);
+-
++/*
++ * The prototype is for the fallback below: an architecture that defines the
++ * macro provides its own declaration, and a static prototype of its function
++ * here (it is not a schedule() wrapper) would be a second, conflicting one.
++ */
+ #ifndef arch_exit_to_user_mode_schedule
++static __always_inline void arch_exit_to_user_mode_schedule(void);
+ static __always_inline void arch_exit_to_user_mode_schedule(void)
+ {
+ 	schedule();
 diff --git a/scripts/Makefile.clang b/scripts/Makefile.clang
 --- a/scripts/Makefile.clang
 +++ b/scripts/Makefile.clang
