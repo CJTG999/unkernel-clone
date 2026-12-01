@@ -78,6 +78,21 @@ export interface AppDownload extends FileSpec {
 	unless?: string;
 }
 
+/**
+ * Many files the page fetches together and pushes into one directory of the
+ * guest before the app runs (download.ts getFiles()). As with a download, a
+ * failure is not fatal: the app's script checks them and fetches the missing
+ * ones itself.
+ */
+export interface AppBundle {
+	/** The directory they go to, by the names their URLs end in: relative to the app's dir, or absolute. */
+	path: string;
+	/** The files, with their sizes (loaded when they are needed). */
+	files: () => Promise<(FileSpec & { size: number })[]>;
+	/** A shell test run in dir: when it succeeds nothing is fetched. */
+	unless: string;
+}
+
 /** The distro images an app can name packages for. */
 export type Distro = "alpine" | "debian";
 
@@ -96,8 +111,8 @@ interface AppBase {
 	icon?: string | AppIcon;
 	/** The tile's gradient, top left to bottom right (CSS colours). */
 	colors?: [string, string];
-	/** wayland: the Wayland desktop (wayland.ts: a kernel with vsock and kwshm). */
-	needs?: { display?: boolean; net?: boolean; sound?: boolean; wayland?: boolean };
+	/** wayland: the Wayland desktop (wayland.ts: a kernel with vsock and kwshm); vk: guest Vulkan (the Vulkan option); serial: Web Serial, for the guest's serial ports (serial.ts); bluetooth: Web Bluetooth, for the guest's adapter (bluetooth.ts); camera: the guest's /dev/video0 (kwcam, ?cam); cpus: at least this many CPUs (the SMP kernel, the CPUs option). */
+	needs?: { display?: boolean; net?: boolean; sound?: boolean; wayland?: boolean; vk?: boolean; serial?: boolean; bluetooth?: boolean; camera?: boolean; cpus?: number };
 }
 
 /** An app run in a new terminal tab named after it (launcher.ts). */
@@ -121,6 +136,8 @@ export interface TerminalApp extends AppBase {
 	files?: AppFiles | (() => Promise<AppFiles>);
 	/** Files fetched by the page and pushed into the guest before run.sh starts. */
 	downloads?: AppDownload[];
+	/** Many files fetched and pushed together, after the downloads. */
+	bundle?: AppBundle;
 	/**
 	 * Packages to install first (those not installed yet), per distro. With
 	 * it, the app runs only on the distros it names (an empty list: nothing

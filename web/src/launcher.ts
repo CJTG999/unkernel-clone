@@ -31,7 +31,8 @@
 //    - the downloads (download.ts: plain http over Wisp, checked against
 //      their SHA-256, kept in the browser's cache), each pushed into the
 //      guest; a failure is logged, not fatal: the app's script must check
-//      the file and fetch it itself when missing;
+//      the file and fetch it itself when missing; then the app's bundle
+//      (many files, several at once, pushed in batches), the same way;
 //    - install.sh, run on pipes (vm.spawn(), no terminal) in a login shell,
 //      its output the installer's log and progress (installer.ts
 //      packageParser(); KW_STATUS=1 adds apt's status lines): unless the
@@ -71,22 +72,24 @@
 // main; an app with `community` enables community first (lazy in the image,
 // .agents/kernel/guest.md), once per guest.
 // An app whose `needs` the page cannot meet (?display=0, ?net=0, ?sound=0, a
-// kernel without the Wayland desktop) is listed
+// kernel without the Wayland desktop, a browser without Web Serial, fewer
+// CPUs than it needs) is listed
 // but disabled, with why; so is one whose `packages` leave out this boot's
 // distro (?distro=).
 import { createElement } from "react";
 import { isPageApp, type AppDef, type AppDownload, type AppFiles, type Distro, type TerminalApp } from "./apps/types.ts";
 import { Installer } from "./components/Installer.tsx";
-import { getFile, pushFile } from "./download.ts";
+import { getFile, getFiles, pushFile, pushFiles, type FileSpec } from "./download.ts";
 import { fmtMiB } from "./format.ts";
-import { cleanLine, InstallCancelled, packageParser, runInstall, showInstaller, type InstallCtl } from "./installer.ts";
+import { cancelInstall, cleanLine, InstallCancelled, packageParser, runInstall, showInstaller, type InstallCtl } from "./installer.ts";
 import { keyFor, PREFIX } from "./keys.ts";
 import { KW } from "./kw.ts";
 import { isHeld, isRunning, ui$ } from "./store.ts";
 import { selectTerminal } from "./terminals.ts";
-import type { KernelHandle } from "./sdk.ts";
+import { webBluetoothBlocker, webSerialBlocker, type KernelHandle } from "./sdk.ts";
 import { SUDO_SH } from "./sudo.ts";
 import { termWindow } from "./termtabs.ts";
+import { startTransfer } from "./transfers.ts";
 import { wm } from "./wm.ts";
 
 const DISTROS: Distro[] = ["alpine", "debian"];
@@ -141,7 +144,14 @@ export function unavailable(d: AppDef): string | null {
 	if (d.needs?.display && !KW.config.display) return "needs the display (off with ?display=0)";
 	if (d.needs?.net && !KW.config.net) return "needs the network (off with ?net=0)";
 	if (d.needs?.sound && !KW.config.sound) return "needs sound (off with ?sound=0)";
+	if (d.needs?.camera && !KW.config.cam) return "needs the camera (off with ?cam=0)";
+	if (d.needs?.cpus && KW.config.cpus < d.needs.cpus) return `needs ${d.needs.cpus} or more CPUs (Settings, Machine, CPUs; this boot has ${KW.config.cpus})`;
+	if (d.needs?.vk && !KW.config.vk) return `needs guest Vulkan (${KW.config.vkWhy ?? "off in Settings, Display and sound"})`;
 	if (d.needs?.wayland && KW.vm && !ui$().get().wayland.available) return "needs the Wayland desktop: this boot has no kwshm (?shm=0, or a session resumed from before the desktop)";
+	const noSerial = d.needs?.serial ? webSerialBlocker() : undefined;
+	if (noSerial) return `needs serial ports: ${noSerial}`;
+	const noBluetooth = d.needs?.bluetooth ? webBluetoothBlocker() : undefined;
+	if (noBluetooth) return `needs Bluetooth: ${noBluetooth}`;
 	const on = appDistros(d);
 	const g = KW.config.guest;
 	if (on && !(isDistro(g) && on.includes(g)))
@@ -230,7 +240,8 @@ function installedTest(d: TerminalApp): string {
  * for it: nothing (and no output) when they are all installed, else the
  * install, each step printed (dim, after a $) before it runs. With KW_STATUS
  * set (the installer, launcher.ts) apt also writes its status lines
- * (APT::Status-Fd) to stdout, which installer.ts packageParser() reads.
+ * (APT::Status-Fd) into the same output, which installer.ts packageParser()
+ * reads.
  */
 export function installScript(d: TerminalApp): string | null {
 	const test = installedTest(d);
@@ -251,9 +262,17 @@ export function installScript(d: TerminalApp): string | null {
 		// when the install still fails, again with `apt-get install -f` (which
 		// mends half-installed dependencies) before the last try. The lock
 		// timeout makes two apps installed at once take turns rather than fail.
-		// Status-Fd=1: sudo closes the descriptors from 3 up.
-		const get = `$SUDO apt-get install -y -q -o DPkg::Lock::Timeout=600 \${KW_STATUS:+-o APT::Status-Fd=1} --no-install-recommends ${pk} </dev/null`;
-		install = `[ -z "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ] || {\n` +
+		// Status-Fd=3, a copy of stdout: apt starts dpkg without the status
+		// descriptor, so with 1 the packages' scripts have no stdout and their
+		// echo fails ("I/O error"; under set -e the install too). Opened inside
+		// sudo, which closes the descriptors from 3 up.
+		const get = `get install -y -q -o DPkg::Lock::Timeout=600 --no-install-recommends ${pk} </dev/null`;
+		install = `get() {
+	if [ -n "$KW_STATUS" ]; then $SUDO sh -c 'exec apt-get -o APT::Status-Fd=3 "$@" 3>&1' sh "$@"
+	else $SUDO apt-get "$@"; fi
+}
+` +
+			`[ -z "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ] || {\n` +
 			step("$SUDO dpkg --configure -a   # finish an interrupted install", "$SUDO dpkg --configure -a </dev/null || true") +
 			`}\n` +
 			step(`$SUDO apt-get install ${pkgs.join(" ")}`, `${get} ||\n` +
@@ -287,8 +306,10 @@ interface Plan {
 	packages: boolean;
 	/** The downloads missing in the guest. */
 	downloads: AppDownload[];
+	/** Its bundle is missing in the guest. */
+	bundle: boolean;
 }
-const needsWork = (p: Plan) => p.packages || p.downloads.length > 0;
+const needsWork = (p: Plan) => p.packages || p.downloads.length > 0 || p.bundle;
 
 // need DIR PATH SIZE UNLESS: succeeds when PATH (relative to ~, or absolute)
 // is missing or not SIZE bytes long and the test UNLESS fails, run in DIR
@@ -303,12 +324,13 @@ const NEED_SH = `need() {
 async function planApp(vm: KernelHandle, d: TerminalApp, dir: string, signal?: AbortSignal): Promise<Plan> {
 	const test = installedTest(d);
 	const dls = d.downloads ?? [];
-	if (!test && !dls.length) return { packages: false, downloads: [] };
+	if (!test && !dls.length && !d.bundle) return { packages: false, downloads: [], bundle: false };
 	const home = dir.replace(/^~\/?/, "") || ".";
 	const script = [
 		test ? `${test} || echo packages` : "",
 		dls.length ? NEED_SH : "",
 		...dls.map((f, i) => `need ${q(home)} ${q(fromHome(appPath(dir, f.path)))} ${f.size ?? -1} ${q(f.unless ?? "")} && echo need ${i}`),
+		d.bundle ? `( cd ~ && cd ${q(home)} && eval ${q(d.bundle.unless)} ) >/dev/null 2>&1 || echo bundle` : "",
 		"true",
 	].filter(Boolean).join("\n");
 	const r = await vm.exec("/bin/sh", ["-c", script], { signal });
@@ -317,6 +339,7 @@ async function planApp(vm: KernelHandle, d: TerminalApp, dir: string, signal?: A
 	return {
 		packages: lines.includes("packages"),
 		downloads: dls.filter((_, i) => lines.includes(`need ${i}`)),
+		bundle: lines.includes("bundle"),
 	};
 }
 
@@ -328,7 +351,7 @@ async function appFiles(d: TerminalApp): Promise<AppFiles> {
 }
 
 /** A download's file name, for the log. */
-const fileName = (f: AppDownload) => f.url.replace(/[?#].*$/, "").split("/").pop() || f.url;
+const fileName = (f: FileSpec) => f.url.replace(/[?#].*$/, "").split("/").pop() || f.url;
 
 // Runs install.sh in DIR ($1, relative to ~, or absolute) for the installer, stderr with stdout.
 const INSTALL_SH = `cd && cd "$1" && exec ./install.sh 2>&1`;
@@ -354,6 +377,57 @@ async function eachLine(stream: ReadableStream<Uint8Array>, line: (s: string) =>
 	} catch { /* the session went: ended says how */ }
 }
 
+/** A bundle's files are pushed in batches of about this many bytes. */
+const BATCH = 16 << 20;
+
+/** An app's bundle: fetched and pushed into dir, a batch at a time; a failure is logged (the app's script fetches what is missing). */
+async function fetchBundle(vm: KernelHandle, d: TerminalApp, dir: string, files: readonly FileSpec[], size: number, ctl: InstallCtl): Promise<void> {
+	const ui = KW.ui!, signal = ctl.signal, t0 = performance.now();
+	let batch: { name: string; bytes: Uint8Array }[] = [], held = 0, cached = 0;
+	let pushing: Promise<void> = Promise.resolve();
+	const flush = () => {
+		const b = batch;
+		batch = [];
+		held = 0;
+		// One push at a time; the fetch that filled the next batch waits for it.
+		return (pushing = pushing.then(() => pushFiles(vm, dir, b, signal)));
+	};
+	ctl.stage("bundle", 0);
+	ctl.step("Downloading…");
+	ctl.log(`[installer] fetching ${files.length} files (${fmtMiB(size)}) to ${dir}`);
+	const rec = startTransfer({ kind: "download", name: `${files.length} files`, total: size, path: dir, app: d.id, cancel: () => cancelInstall(d.id) });
+	try {
+		await getFiles(files, {
+			servers: KW.config.wisp,
+			signal,
+			onProgress: (n) => {
+				rec.progress(n);
+				ctl.stage("bundle", Math.min(1, n / size));
+				ctl.step(`Downloading ${fmtMiB(n).replace(/ MiB$/, "")} of ${fmtMiB(size)}…`);
+			},
+			onFile: async (f, bytes, source) => {
+				if (source === "cache") cached++;
+				batch.push({ name: fileName(f), bytes });
+				if ((held += bytes.length) >= BATCH) await flush();
+			},
+		});
+		ctl.step("Copying into the system…");
+		if (batch.length) await flush();
+		const msg = `pushed ${files.length} files (${fmtMiB(size)}, ${cached} from the browser cache) to ${dir} in ${((performance.now() - t0) / 1000).toFixed(1)} s`;
+		ctl.log(`[installer] ${msg}`);
+		ui.log(`[app] ${d.id}: ${msg}`, "h");
+		rec.finish();
+	} catch (e) {
+		await pushing.catch(() => {});
+		if (signal.aborted) { rec.cancelled(); throw new InstallCancelled(); }
+		rec.fail(e);
+		const msg = (e as Error)?.message ?? String(e);
+		ctl.log(`[installer] ${msg}; the app fetches the rest itself`);
+		ui.log(`[app] ${d.id}: ${msg}; the guest fetches the rest instead`, "e");
+	}
+	ctl.stage("bundle", 1);
+}
+
 /** The weights of the installer's stages (installer.ts: any scale). */
 const W_FILES = 2, W_SHARE = 98;
 /** Of a download's weight: fetching it (the rest: pushing it into the guest). */
@@ -372,12 +446,15 @@ async function prepare(vm: KernelHandle, d: TerminalApp, dir: string, ctl: Insta
 	const plan = first ?? await planApp(vm, d, dir, signal);
 	const dls = plan.downloads;
 	const sizes = dls.map((f) => f.size ?? 8 << 20);
-	const sum = sizes.reduce((a, b) => a + b, 0) || 1;
-	const dlShare = dls.length ? (plan.packages ? 0.4 : 1) * W_SHARE : 0;
+	const bundle = plan.bundle ? await d.bundle!.files() : [];
+	const bundleSize = bundle.reduce((n, f) => n + f.size, 0);
+	const sum = sizes.reduce((a, b) => a + b, 0) + bundleSize || 1;
+	const dlShare = dls.length || bundle.length ? (plan.packages ? 0.4 : 1) * W_SHARE : 0;
 	const pkgShare = plan.packages ? W_SHARE - dlShare : 0;
 	ctl.plan([
 		["files", W_FILES],
 		...dls.flatMap((_, i): [string, number][] => [[`get${i}`, dlShare * (sizes[i]! / sum) * FETCH_SHARE], [`push${i}`, dlShare * (sizes[i]! / sum) * (1 - FETCH_SHARE)]]),
+		["bundle", dlShare * (bundleSize / sum)],
 		["packages", pkgShare],
 	]);
 
@@ -390,12 +467,14 @@ async function prepare(vm: KernelHandle, d: TerminalApp, dir: string, ctl: Insta
 		ctl.stage(`get${i}`, 0);
 		ctl.step("Downloading…");
 		ctl.log(`[installer] fetching ${f.url}`);
+		const rec = startTransfer({ kind: "download", name, total: f.size ?? null, path, app: d.id, cancel: () => cancelInstall(d.id) });
 		try {
 			const t0 = performance.now();
 			const got = await getFile(f, {
 				servers: KW.config.wisp,
 				signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]),
 				onProgress: (n, total) => {
+					rec.progress(n, total);
 					if (total) ctl.stage(`get${i}`, n / total);
 					ctl.step(`Downloading ${fmtMiB(n).replace(/ MiB$/, "")}${total ? ` of ${fmtMiB(total)}` : " MiB"}…`);
 				},
@@ -410,13 +489,17 @@ async function prepare(vm: KernelHandle, d: TerminalApp, dir: string, ctl: Insta
 				`${((t1 - t0) / 1000).toFixed(1)} s to get, ${((performance.now() - t1) / 1000).toFixed(1)} s to push`;
 			ctl.log(`[installer] ${msg}`);
 			ui.log(`[app] ${d.id}: ${msg}`, "h");
+			rec.finish({ done: got.bytes.length });
 		} catch (e) {
-			if (signal.aborted) throw new InstallCancelled();
+			if (signal.aborted) { rec.cancelled(); throw new InstallCancelled(); }
+			rec.fail(e);
 			const msg = (e as Error)?.message ?? String(e);
 			ctl.log(`[installer] ${name}: ${msg}; the app fetches it itself`);
 			ui.log(`[app] ${d.id}: ${name}: ${msg}; the guest fetches it instead`, "e");
 		}
 	}
+
+	if (bundle.length) await fetchBundle(vm, d, appPath(dir, d.bundle!.path), bundle, bundleSize, ctl);
 
 	if (!plan.packages) return;
 	ctl.stage("packages", null);

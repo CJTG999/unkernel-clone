@@ -27,20 +27,26 @@
 #                             by the image's apt at build time (needs the
 #                             base bundle and node; else left out)
 #   curl, wget, ca-certificates, unzip, procps, less, vim-tiny, xz-utils, zstd,
-#   iproute2, htop, tmux, sudo, libatomic1, sysv-rc installed
+#   iproute2, htop, tmux, sudo, libatomic1, sysv-rc, dbus-daemon installed
 #                             (DEBIAN_PACKAGES, below; needs the same)
 #   /usr/lib/kw-commands      "NAME PACKAGE" per command of main, for
 #                             kw-apt-install (command not found:
 #                             etc/profile.d/kw-apt.sh; tools/commands.py)
 #   /usr/local/bin/docker     the docker shim: installs docker.io, docker-cli
 #                             and crun on first use, writes daemon.json for
-#                             this kernel, starts the service, defaults to
-#                             --network host; its runtime is
+#                             this kernel, starts the service, and defaults
+#                             to IPv4 bridge networking; its runtime is
 #                             /usr/local/libexec/kw-docker-runtime (crun
 #                             without a device cgroup)
+#   /usr/local/libexec/kw-binfmt  binfmt_misc's interpreter for x86_64 and
+#                             i386 binaries (box64), which kw-init
+#                             registers; installs box64 on first use
 #   /usr/lib/kw/wlandr        wland's relay, a release binary pinned in
 #                             pins.sh, which the kw layer's bin/wland starts
 #                             (Wayland apps as windows in the page)
+#   /usr/lib/kw/xwayland-satellite  rootless Xwayland for wland (Fedora's
+#                             build, pinned in pins.sh), which the relay
+#                             starts for the first X client
 #   user                      the default user of the console and kwtty
 #                             sessions (uid 1000, bash, /home/user with
 #                             /etc/skel's files and the README), in sudo,
@@ -59,8 +65,8 @@
 # without the package lists and the cache (2026-11-19); with them the erofs
 # image is 56.9 MiB (lists 15.6, cache 16.3), the ext4 one 45.5 MiB with
 # zstd -19. Booting to the prompt reads neither (4 MiB of the erofs image
-# over HTTP, laid out in front by guest/lib/image.sh); the cache is part of
-# the warm set fetched after the boot (below). iconv to other charsets works as on Debian.
+# over HTTP, laid out in front by guest/lib/image.sh); apt reads the cache
+# lazily (below). iconv to other charsets works as on Debian.
 # DEBIAN_TARBALL=file overrides the pinned image (pins.sh);
 # KW_DEBIAN_APT_CACHE=0 leaves the cache out (no boot at build time).
 # KW_WLANDR=<file>: a local static aarch64 wlandr (e.g. a wland checkout's
@@ -72,7 +78,7 @@ set -euo pipefail
 . "$(dirname "$0")/../../lib/env.sh"   # root, build, guest, dl, base_bundle, fetch_verified
 . "$guest/lib/stage.sh"                # distro_unpack, install_tree, install_common
 . "$guest/lib/image.sh"                # distro_images, distro_out
-. "$guest/distro/debian/pins.sh"       # DEBIAN_*, WLANDR_*
+. "$guest/distro/debian/pins.sh"       # DEBIAN_*, WLANDR_*, XWS_*
 umask 022
 here="$guest/distro/debian"
 
@@ -215,6 +221,11 @@ else
 	tar -xzf "$dl/$WLANDR_TARBALL" -O wlandr > "$stage/usr/lib/kw/wlandr"
 fi
 chmod 755 "$stage/usr/lib/kw/wlandr"
+# xwayland-satellite (pins.sh), out of Fedora's RPM: X apps as windows in
+# the page, through the relay.
+fetch_verified "$XWS_URL" "$dl/$XWS_RPM" "$XWS_SHA256"
+python3 -I "$here/tools/rpmfile.py" "$dl/$XWS_RPM" ./usr/bin/xwayland-satellite > "$stage/usr/lib/kw/xwayland-satellite"
+chmod 755 "$stage/usr/lib/kw/xwayland-satellite"
 
 # --- in the image: apt's source cache, the baked packages ----------------------------
 # The packages the image comes with, on top of the tarball's (with their
@@ -222,7 +233,11 @@ chmod 755 "$stage/usr/lib/kw/wlandr"
 # libatomic1: the official Node.js build links it (the kw layer's node shim).
 # sysv-rc (with insserv and startpar): the service runner kw-init drives
 # (below, and rootfs/usr/local/sbin/kw-init).
-DEBIAN_PACKAGES="curl wget ca-certificates unzip procps less vim-tiny xz-utils zstd iproute2 htop tmux sudo libatomic1 sysv-rc"
+# dbus-daemon: session buses for desktop apps (dbus-run-session); nothing
+# starts at boot (the system bus is the package dbus).
+# libxcb-cursor0, libfontconfig1: xwayland-satellite's libraries (with
+# fontconfig's DejaVu fonts, about 7 MiB installed).
+DEBIAN_PACKAGES="curl wget ca-certificates unzip procps less vim-tiny xz-utils zstd iproute2 htop tmux sudo libatomic1 sysv-rc dbus-daemon libxcb-cursor0 libfontconfig1"
 # Both are made by the image's own programs: the tree as it is at that
 # point becomes a first image (erofs, uncompressed), which boots on the
 # distroless bundle (guest/tools/vm-run.ts); files come out over exec's
@@ -244,8 +259,9 @@ DEBIAN_PACKAGES="curl wget ca-certificates unzip procps less vim-tiny xz-utils z
 #    (maintainer scripts included: update-ca-certificates fills
 #    /etc/ssl/certs, update-alternatives /etc/alternatives). What the install
 #    created or changed in the root overlay's upper layer (ctime after a
-#    stamp; not /var/log, ldconfig's aux-cache with its inode numbers, apt's
-#    caches or the .debs) comes out as a tar and goes into the tree, and what
+#    stamp; not /var/log, ldconfig's aux-cache with its inode numbers, D-Bus's
+#    random machine id (kw-init makes one per machine), apt's caches or the
+#    .debs) comes out as a tar and goes into the tree, and what
 #    it deleted (whiteouts) is deleted there; mktree.py then gives the new
 #    files root:root, their modes and the upstream epoch, so a rebuild is
 #    identical.
@@ -313,7 +329,7 @@ else
 		cd $u
 		find . -mindepth 1 -cnewer /tmp/kw-stamp -type c | sort > /tmp/kw-gone
 		find . -mindepth 1 -cnewer /tmp/kw-stamp ! -type c ! -path './var/log/*' \\
-			! -path ./var/cache/ldconfig/aux-cache ! -path './var/cache/apt/*' ! -path './kw-debs*' | sort > /tmp/kw-list
+			! -path ./var/cache/ldconfig/aux-cache ! -path ./var/lib/dbus/machine-id ! -path './var/cache/apt/*' ! -path './kw-debs*' | sort > /tmp/kw-list
 		tar -cf /tmp/kw-pkgs.tar --no-recursion --numeric-owner -T /tmp/kw-list" ||
 		{ echo "debian: installing $DEBIAN_PACKAGES in the image failed" >&2; exit 1; }
 	rm -rf "$archives"
@@ -375,13 +391,14 @@ awk 'NR == FNR { have[$0]; next } !($1 in have)' \
 mv "$stage/usr/lib/kw-commands.new" "$stage/usr/lib/kw-commands"
 
 # The warm set (guest/lib/image.sh): what apt reads offline, fetched in the
-# background after the boot: apt's programs and libraries, dpkg's state and
-# srcpkgcache.bin (16 MiB of the image), not the package lists (another
-# 15.6 MiB, of which apt-cache show reads only up to a package's record).
-# Plus apt's http method and dpkg's unpackers, which an install runs and no
-# offline trace reaches.
+# background once the guest first reads one of its files: apt's programs and
+# libraries and dpkg's state (about 7 MiB of the image), not srcpkgcache.bin
+# (16.3 MiB, which would triple it; read lazily, with read-ahead) nor the
+# package lists (another 15.6 MiB, of which apt-cache show reads only up to
+# a package's record). Plus apt's http method and dpkg's unpackers, which an
+# install runs and no offline trace reaches.
 KW_WARM_SCRIPT='apt-cache show bash >/dev/null; apt-cache policy >/dev/null; apt show bash >/dev/null 2>&1; apt-get -s install git >/dev/null; dpkg -l >/dev/null'
-KW_WARM_EXCLUDE='var/lib/apt/lists/*'
+KW_WARM_EXCLUDE='var/lib/apt/lists/* var/cache/apt/*.bin'
 KW_WARM_FILES='usr/lib/apt/methods/http usr/bin/dpkg-deb usr/bin/dpkg-split'
 distro_images debian "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}" "${user_owner[@]}"
 # apt in each final image takes the cache as it is: a new one would have

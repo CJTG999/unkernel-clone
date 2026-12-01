@@ -15,7 +15,7 @@ overlay root are in data-disk.md.
 `vendor/build/bundle/unkernel.wasm` (command line `console=hvc0
 rdinit=/init`, the data disk template, the SMP patch) and copies that to
 `web/kernel/`. `KW_BASE_OUT=dir` puts all three in dir and copies nothing.
-1508 KiB (844 KiB gzipped), bundle 11.0 MiB with base.cpio uncompressed (2026-11-22).
+1508 KiB (844 KiB gzipped), bundle 11.0 MiB with base.cpio uncompressed (2026-11-22); 1607 KiB (885 KiB gzipped) with guest Vulkan's ICD (2026-11-24).
 
 - Alpine's static busybox (`busybox-static`, pinned in `base/pins.sh`
   with its own Alpine release), every applet linked in `/bin` (names from
@@ -44,8 +44,9 @@ rdinit=/init`, the data disk template, the SMP patch) and copies that to
 ## The kw layer (`guest/base/rootfs/`)
 
 The top lower layer of every distro's root (`/kw/layer` in the base, so
-RAM-resident: keep it small). Everything in it is `kw-*` or under
-`/usr/lib/kw/`, so it never shadows a distro's file; its scripts run the
+RAM-resident: keep it small). Everything in it is `kw-*`, `kw_*` or under
+`/usr/lib/kw/`, so it never shadows a distro's file, except the VA driver's
+`virtio_gpu_drv_video.so` link (below); its scripts run the
 base's busybox (`#!/run/kw-lower/bin/busybox sh`) and only gain features,
 with one floor: an image from before kwbox does not boot on a base with it
 (Guest tools, below).
@@ -60,6 +61,23 @@ with one floor: an image from before kwbox does not boot on a base with it
 - `kwbox vtest` (Guest tools, below): the guest GL forwarder, in
   the layer for the same reason (its link protocol belongs to the SDK's
   `gl` option).
+- `/usr/lib/kw/libvulkan_kw.so` and `/usr/share/vulkan/icd.d/kw_icd.json`:
+  guest Vulkan's ICD (`vk/icd/build.sh`, aarch64 glibc; vk.md), in the
+  layer for the same reason (its link protocol belongs to the SDK's `vk`
+  option); the manifest is in the loader's default search path, so
+  Debian's `libvulkan1` finds it with no environment variables. Alpine's
+  musl loader cannot load it. `KW_VK=0` builds the base without it.
+- `/usr/lib/aarch64-linux-gnu/dri/kw_drv_video.so` and the link
+  `virtio_gpu_drv_video.so` to it: guest VA-API's libva driver
+  (`va/build.sh`; va.md), in the layer for the same reason (its link
+  protocol belongs to the SDK's `va` option). libva names a DRM device's
+  driver after its kernel driver, `virtio_gpu`, so Debian's `libva2` loads
+  it with no environment variables (`LIBVA_DRIVER_NAME=kw` names it
+  directly). The link shadows mesa-va-drivers' file of that name, which the
+  image does not carry; installing mesa-va-drivers replaces it in the upper
+  layer, and removing it again leaves an overlay whiteout over the layer's
+  link (`LIBVA_DRIVER_NAME=kw`, or make the link again). `KW_VA=0` builds
+  the base without both.
 - `/usr/lib/kw/bin/wland`: Wayland apps as windows on the page (web.md,
   Wayland desktop) through wland's relay `/usr/lib/kw/wlandr`
   (https://github.com/pithings/wland, MPL-2.0 and MIT), which only the
@@ -77,7 +95,14 @@ with one floor: an image from before kwbox does not boot on a base with it
   closes the waiting apps at once), and where `/dev/dri/renderD128` exists
   `--dmabuf virtgpu:/dev/dri/renderD128` (GL apps by GPU resource; a
   running relay without it gets a note on how to restart it) with
-  `--no-fence-wait`. `wland --boot` (the layer's rc, as root, with
+  `--no-fence-wait`, `--external-buffers` (Vulkan apps' swapchain
+  images by id; vk.md, Presentation), and where the image has
+  `/usr/lib/kw/xwayland-satellite` and `/tmp/.X11-unix` is there (the
+  boot makes it) `--xwayland <it> --lodpi --xwayland-display 1` (feature
+  `lodpi`: the relay holds X display :1, :0 being the KMS Xorg's, and
+  starts satellite for the first X client on its scale-1 socket
+  `wayland-0-lodpi`; it writes the display to `wayland-0.x11`, which
+  `kw-wayland.sh` exports as `DISPLAY` where `/usr/bin/Xwayland` exists). `wland --boot` (the layer's rc, as root, with
   `kw.wayland=1` on the command line: the page's boot) starts it for the
   image's user (`kw.user=`, else `user`, else root, as `kwtty login`
   picks), through busybox `su`, after making `/run/user/UID` (0700, the
@@ -104,9 +129,23 @@ with one floor: an image from before kwbox does not boot on a base with it
   user's devices as udev's rules give them (no udev: `/dev/fb*`,
   `/dev/dri/card*` and `/dev/udmabuf` to video, `/dev/input/*` to input, `/dev/dsp*`,
   `/dev/snd/*` to audio, 0660, by group name; `/dev/fuse` and
-  `/dev/dri/renderD*` 0666; the drivers make them at boot, none later),
+  `/dev/dri/renderD*` 0666; the host's serial ports `/dev/ttyACM*` to
+  dialout but 0666, since the images' user is not in dialout; the drivers
+  make them at boot; kwusb's nodes, `/dev/bus/usb/*/*` and
+  `/dev/ttyUSB*`, come later, and kwhotplug, which rc starts, gives them
+  0666 and `/dev/ttyUSB*` the group dialout: `kwbox hotplug`,
+  `guest/src/kwhotplug.c`, a daemon on the kernel's uevent socket that
+  sets a node's mode on its "add" and scans `/dev` when it starts),
   udev's links `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`,
-  `drm.vblankoffdelay` 100 ms (kernel/devices.md, kwvirtio), and with
+  the camera's udev database entry (`/run/udev/data/c81:0` for kwcam's
+  `/dev/video0`: what v4l_id and 60-persistent-v4l.rules would give it,
+  `ID_V4L_PRODUCT=unkernel host camera`, `ID_V4L_CAPABILITIES=:capture:`,
+  `ID_PATH=platform-kwcam`, the uaccess tag, and its link
+  `/dev/v4l/by-path/platform-kwcam-video-index0`; libudev lists a device
+  node only once udev initialised it, so without it GStreamer's device
+  monitor (cheese), guvcview and PipeWire find no camera; only that entry:
+  no other device gets one, and `/run/udev/control`, which says udev runs,
+  stays absent, 2026-11-29), `drm.vblankoffdelay` 100 ms (kernel/devices.md, kwvirtio), and with
   `kw.wayland=1` wland's relay (`wland --boot`, above).
 - The image's user: every distro image has `user` (uid and gid 1000,
   `/home/user` mode 700, `install_user` in guest/lib/stage.sh; bash on
@@ -163,7 +202,9 @@ with one floor: an image from before kwbox does not boot on a base with it
   no display at all, such as one not started from a shell, gets wland's
   session first, where `/dev/kwshm` is; with a render node but no
   `libEGL.so.1` it says to install `libegl1 libegl-mesa0`, without which
-  Chromium renders in software; web.md, Wayland desktop). Programs the host starts without
+  Chromium renders in software; with a render node and libva's DRM
+  backend, `--hardware-video-device-path` names the node for VA-API
+  decode; web.md, Wayland desktop). Programs the host starts without
   a shell (`vm.exec()`, `vm.spawn()`) get no session: `/etc/environment`
   is static and kwtty sets none, `/etc/profile.d/kw-term.sh
   (busybox init's console is vt102, without colours: TERM becomes
@@ -188,7 +229,11 @@ The kw layer's `/usr/lib/kw/bin/fx`, `claude`, `opencode`, `node`, `npm`,
 `npx`, `bun`, `bunx`, `uv` and `uvx` link to `/usr/lib/kw/shim`, which installs the real program on
 its first call and runs it (described at its top). Every distro has them, the page and
 the CLI alike; `test/distro.test.ts` checks them on each image (no
-network).
+network). On the page it takes the glibc arm64 files the page's mirror has
+(claude, node, uv and the version lookups of opencode and uv) from
+`http://mirror.unkernel.dev` first, where that name resolves to a routed
+address (198.51.100.0/24: the page's own `fetch()`, web.md), and from the
+upstream when the mirror fails; elsewhere from the upstreams only.
 
 - PATH: `/usr/lib/kw/bin` comes last (kw-path.sh for every interactive
   shell, kwtty for programs it starts), and the install goes to `~/.local/bin`, which
@@ -356,7 +401,14 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   image only; the page's boot (`kw.wayland=1`) reads it, and the build's
   traced boots boot as the page does (`KW_TRACE_BOOT` in
   `guest/lib/image.sh`), so it is in the boot set.
-  `DEBIAN_PACKAGES` in build.sh (curl, ca-certificates, unzip) are
+  `/usr/lib/kw/xwayland-satellite` (pins.sh `XWS_*`: Fedora 43's
+  aarch64 build, newest glibc symbol 2.34, taken out of the RPM by
+  `tools/rpmfile.py`) is for the relay's X display; Xwayland is not in
+  the image (215 MiB installed with Mesa).
+  `DEBIAN_PACKAGES` in build.sh (curl, ca-certificates, unzip, dbus-daemon
+  for session buses, which starts nothing at boot: kw-init makes its
+  machine id, which the image leaves out, once per machine;
+  libxcb-cursor0 and libfontconfig1 for satellite) are
   installed at build time by the image's apt in the same build VM, from
   .debs the host fetches from snapshot.debian.org (checked against the
   baked lists); the install's changes to the overlay's upper layer are
@@ -377,6 +429,10 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   The user's `~/.bashrc` (from `/etc/skel`, whose two prompt lines the
   build makes no-ops) leaves the prompt to kw-prompt.sh; the build adds
   the group input (gid 101), which udev's package would.
+- **Foreign binaries (Debian)**: x86_64 and i386 run through box64;
+  kw-init registers both ELF types with the interpreter
+  `/usr/local/libexec/kw-binfmt`, which installs box64 and the
+  architecture's libc6, libgcc-s1 and libstdc++6 on first use (x64.md).
 - **Docker (Debian)**: `/usr/local/bin/docker` (ahead of `/usr/bin` on
   PATH, run for every call, described at its top) installs docker.io,
   docker-cli (a Recommends in trixie) and crun on first use (apt-get,
@@ -384,26 +440,41 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   (until the next login it runs the CLI through `sudo -n -E -u USER`),
   starts the service when dockerd is not running and waits for its
   socket; sysv-rc starts it at every boot after that. It writes
-  `/etc/docker/daemon.json` (when missing) for what the kernel lacks:
-  iptables, ip6tables and the default bridge off (no netfilter, no
-  bridge), cgroupns host (no CGROUP_NS), and the data root outside the
+  `/etc/docker/daemon.json` when missing. It uses Docker's IPv4 bridge
+  with Debian's `iptables-nft`, turns off ip6tables, sets cgroupns
+  host (no CGROUP_NS), and puts the data root outside the
   root's overlay, on which overlay2 cannot put its upper layers:
   `/data/distros/debian/docker` with a data disk (a `kw-overlay discard`
   keeps it), else a tmpfs on `/var/lib/docker`. The runtime is
   `/usr/local/libexec/kw-docker-runtime`: crun after two edits of the
   bundle's config.json, one rule allowing every device (the device
-  cgroup is a BPF program, there is no bpf(2), and crun goes on without
-  it when no rule denies; runc adds rules of its own and fails) and no
-  empty `blockIO` (crun then wants the io controller; cgroup2 has only
-  pids). So containers can open any device node they make, and Docker
-  drops `--memory` with a warning. The default network would be an
-  empty namespace, so the shim adds `--network host` to run, create and
-  build unless the arguments name a network; `-p` is ignored, a
-  container's ports are the guest's. `docker build` is the legacy builder
-  (no buildx); no compose. Node CLI, 1 GiB, data disk, 2026-11-19, Docker
-  26.1.5: first `docker run --rm alpine` 58 s (45 MB of packages, the
-  pull), then 1-3 s; debian:trixie-slim pulled and run 21 s; a build with
-  `apk add` 5 s; dockerd and containerd about 130 MB RSS.
+  cgroup is a BPF program, the UP kernel has no bpf(2), and crun goes on
+  without it when no rule denies; runc adds rules of its own and fails) and no
+  empty `blockIO` (crun then wants the io controller; the UP kernel's
+  cgroup2 has only pids). So containers can open any device node they
+  make, and Docker drops `--memory` with a warning. The SMP kernel (2 or
+  more CPUs) has a bpf(2) for device filters and the cpuset, cpu and memory controllers
+  (config.md); Docker has not been run on it. On the default bridge, `-p` publishes
+  a container port on the Debian guest, where the shell and the page's
+  Preview can reach it on loopback. Explicit `--network host` uses the
+  guest's network directly. The image uses the legacy `docker build`
+  and omits buildx and Compose. In host mode on the Node CLI (1 GiB,
+  data disk, Docker 26.1.5, 2026-11-19), the first
+  `docker run --rm alpine` took 58 s (45 MB of packages and the pull).
+  Later runs took 1–3 s. Pulling and running debian:trixie-slim took
+  21 s, and a build with `apk add` took 5 s. Dockerd and containerd
+  used about 130 MB RSS together.
+- **Migrating an existing Docker setup**: the shim preserves the saved
+  daemon config and uses `--network host` for implicit run, create and
+  build when the daemon's default bridge is disabled. To enable the bridge
+  on an existing guest, back up `/etc/docker/daemon.json`. Remove the
+  old `"bridge": "none"` and `"iptables": false` entries and adjust
+  their commas. Keep `"ip6tables": false`, the data root, the runtime,
+  and any other settings. Run
+  `sudo dockerd --validate --config-file=/etc/docker/daemon.json`, then
+  `sudo service docker restart` after validation passes. To move an existing
+  host-mode container onto the bridge, recreate it with its original
+  volumes and other options and use `-p` to publish its ports.
 
 ## Data disk template (`kernel/build.sh datadisk`)
 
@@ -526,7 +597,7 @@ of its own with its `main` renamed (`-Dmain=kwtty_main`, so each still
 builds alone, as `test/wasi-binfmt.ts` and `gl/bridge/build-guest.sh` do).
 136 KB against 348 KB as seven programs (vtest-bridge adds 12 KB to it, 67
 KB alone; 2026-11-22). Callers name it: `kwbox TOOL ARGS` with TOOL `tty`,
-`9p`, `vsock`, `shm`, `wasi`, `cmd` or `vtest` (the GL forwarder, which
+`9p`, `vsock`, `shm`, `wasi`, `cmd`, `hotplug` (kwhotplug, which rc starts) or `vtest` (the GL forwarder, which
 serves Mesa's vtest socket; `gl` would also name virtio-gpu's path, which
 has no forwarder), or `growfs DEV DIR` (in `kwbox.c`: grows the ext4 on
 DEV mounted at DIR to DEV's size; the base's `/init` runs it on `/data`). The tool runs with argv[0] and the process name (comm)

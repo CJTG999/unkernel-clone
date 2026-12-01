@@ -8,11 +8,14 @@
 //   isTerminalEl() narrows it (never anything of wland's);
 // - isField(): a text field or a select outside the terminals (the soft
 //   keyboard's input, the Browser's address, a Settings field);
+// - hasText(): a text field of the page's with text in it, where Ctrl-A is
+//   select all and not the shortcut prefix (keys.ts); never the display's
+//   soft keyboard input, nor wland's keyboard sink (a contenteditable);
 // - inSurface(): a part of the page with its own keyboard handling: the
 //   system apps' windows (Settings, System), the modal dialogs (confirm,
 //   paste), the launcher;
 // - inBars(): the Dock, the top bar, their menus, the Dock's group stack and
-//   the top bar's popovers (the Control Center, Resources);
+//   the top bar's popovers (the Control Center, the applets' panels);
 // - ownsKeys(): keys typed here are the page's, not the guest's: any of the
 //   above but a terminal, or a notification's button (the toast, the Resume
 //   card). boot.ts (a key that ends a pause) and display.ts (evdev routing)
@@ -26,8 +29,8 @@ const TERMINALS = '#term, .term-pty, .wterm, [data-app="terminal"]';
 const FIELDS = "input, select, textarea, [contenteditable]";
 /** The system apps (sysapps.ts .kw-app), every modal <dialog> (#confirm, #paste: Dialog.tsx), the launcher. */
 const SURFACES = ".kw-app, dialog, #launcher";
-/** The Dock (#dock), the top bar, an open menu (Menu.tsx), the Dock's group stack (DockStack.tsx) or the top bar's popovers (ControlCenter.tsx), all in portals on <body>. */
-const BARS = "#dock, #topbar, [role=menu], #dock-stack, #tb-cc, #tb-res";
+/** The Dock (#dock), the top bar, an open menu (Menu.tsx), the Dock's group stack (DockStack.tsx) or the top bar's popovers (ControlCenter.tsx BarPopover: data-tb-pop), all in portals on <body>. */
+const BARS = "#dock, #topbar, [role=menu], #dock-stack, [data-tb-pop]";
 /** The toast's button, the Resume card's. */
 const CARDS = "#toast, #resume-card";
 /**
@@ -44,6 +47,11 @@ const el = (t: Target): Element | null => (t && typeof (t as Element).closest ==
 export const inTerminal = (t: Target): boolean => !!el(t)?.closest(TERMINALS);
 /** A field outside the terminals (a terminal's hidden input is the guest's). */
 export const isField = (t: Target): boolean => !!el(t)?.closest(FIELDS) && !inTerminal(t);
+/** A text field with text in it, not the guest's (a terminal's input, the display's soft keyboard in #pad). */
+export const hasText = (t: Target): boolean => {
+	const f = el(t)?.closest<HTMLInputElement | HTMLTextAreaElement>("input:not([type=checkbox], [type=radio], [type=range], [type=file]), textarea");
+	return !!f && f.value !== "" && !inTerminal(f) && !f.closest("#pad");
+};
 /** In the system apps, a modal dialog or the launcher. */
 export const inSurface = (t: Target): boolean => !!el(t)?.closest(SURFACES);
 /** In the Dock, the top bar, a menu, the group stack or a top bar popover. */

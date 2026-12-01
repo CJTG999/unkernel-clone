@@ -14,13 +14,24 @@
 // KW_DISTROS give the base bundle and the images; else a local build
 // (vendor/build) when there is one and it may be used (not where CI or
 // VERCEL is set, unless KW_LOCAL=1; KW_LOCAL=0 never); else the newest
-// GitHub release (KW_KERNEL_RELEASE=<tag>: that one), downloaded into
-// web/kernel/release/; GITHUB_TOKEN for the API.
+// GitHub release (KW_KERNEL_RELEASE=<tag>: that one), whose files the page
+// loads from the release mirror (KW_MIRROR); GITHUB_TOKEN for the API.
+// KW_WISP=<url>[,<url>...]: the page's default Wisp servers (__KW_WISP__,
+// src/net.ts) instead of the project's, which refuses other origins; a
+// relative URL (/wisp/) is on the page's own origin.
 //
 // The guest GL renderer (virgl.mjs and virgl.wasm, scripts/kernel.ts; only
 // with the page's GL option are they fetched): the dev server answers
 // /_gl/<file> itself (serveGl()); a build emits both into
 // /assets/virgl-<sha256 prefix>/ (virgl.mjs finds virgl.wasm next to itself).
+// The guest Vulkan renderer's translator (kwvk-naga.wasm, only with the
+// page's Vulkan option, on the guest's first Vulkan instance) the same way:
+// /_vk/kwvk-naga.wasm in dev (serveGl()), /assets/kwvk-naga-<sha256
+// prefix>.wasm in a build.
+//
+// A release is loaded from the release mirror instead (scripts/kernel.ts):
+// the kernels, the GL renderer, the Vulkan translator and the images are
+// the mirror's URLs, and nothing is emitted or copied.
 //
 // The images: the dev server answers /distros/<name>.erofs itself
 // (serveDistros(), revalidated: a local image is rebuilt in place); a build
@@ -53,7 +64,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 import { nitro } from "nitro/vite";
-import { GL_FILES, baseSplit, pageSource, rescanImages, servedName, splitBase, type PageImage } from "./scripts/kernel.ts";
+import { GL_FILES, VK_FILE, baseSplit, pageSource, rescanImages, servedName, splitBase, type PageImage } from "./scripts/kernel.ts";
 import { IMMUTABLE, distroReply } from "./server/range.ts";
 
 const require = createRequire(import.meta.url);
@@ -165,7 +176,7 @@ export default defineConfig({
 		headers: { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp" },
 		// A page build's output (its index.html) and the kernel files: a change
 		// there must not reload an open dev page, which would end its VM.
-		watch: { ignored: ["**/.output/**", "**/.vercel/**", "**/kernel/release/**", "**/kernel/page/**"] },
+		watch: { ignored: ["**/.output/**", "**/.vercel/**", "**/kernel/page/**"] },
 	},
 	build: { target: "esnext" },
 	// profile.html: the defaults profiler (src/profile.ts), and smp-probe.html:
@@ -187,19 +198,21 @@ export default defineConfig({
 			// build resolves them, and __KW_BUILD__ reads the base's banner.
 			name: "unkernel:kernel",
 			async config(_, { command }) {
-				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")) } };
+				const wisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp) } };
 			},
 			configureServer(server) {
 				// /distros/<name>.erofs with Range support and as they are (erofs
 				// compresses inside): Nitro's dev handler would answer public/ files
 				// compressed and in full.
 				server.middlewares.use(serveDistros);
-				// /_gl/virgl.mjs and virgl.wasm as they are (Vite's transform would rewrite the module).
+				// /_gl/virgl.mjs and virgl.wasm as they are (Vite's transform would rewrite the module), and /_vk/kwvk-naga.wasm.
 				server.middlewares.use(serveGl);
 				// A new base bundle (kernel/build.sh base): split it again. A rebuilt
 				// image (kernel/build.sh distro): the list is read again on the next
 				// page load.
 				void pageSource(true).then((s) => {
+					if (s.remote) return; // the mirror's files: nothing to watch
 					const images = s.distros.map((d) => d.file);
 					server.watcher.add([s.base, ...images]);
 					const onFile = (file: string) => {
@@ -222,8 +235,9 @@ export default defineConfig({
 			},
 			// src/sdk.ts's kernelUrl and kernelSmpUrl (the base bundle's UP and SMP
 			// kernels: /@fs/ files in dev, hashed assets in a build; the SMP one
-			// null without an SMP patch) and glUrl (virgl.mjs, or null without the
-			// GL renderer), and src/config.ts's distros.
+			// null without an SMP patch), glUrl (virgl.mjs, or null without the
+			// GL renderer) and vkShaderUrl (kwvk-naga.wasm, or null without it),
+			// and src/config.ts's distros.
 			resolveId(id) {
 				return id === "virtual:unkernel-kernel" ? "\0virtual:unkernel-kernel" : null;
 			},
@@ -232,7 +246,11 @@ export default defineConfig({
 				const dev = this.environment.mode === "dev";
 				const s = await pageSource(dev);
 				let up: string, smp: string;
-				if (dev) {
+				const abs = (u: string) => `new URL(${JSON.stringify(u)})`;
+				if (s.remote) {
+					up = abs(s.remote.kernel);
+					smp = s.remote.kernelSmp ? abs(s.remote.kernelSmp) : "null";
+				} else if (dev) {
 					const files = await splitBase(s.base);
 					up = `new URL(${JSON.stringify(`/@fs${files.up}`)}, import.meta.url)`;
 					smp = files.smp ? `new URL(${JSON.stringify(`/@fs${files.smp}`)}, import.meta.url)` : "null";
@@ -245,7 +263,8 @@ export default defineConfig({
 				}
 				let gl = "null";
 				// Against the location, not import.meta.url, which Vite would turn into an /@fs/ path.
-				if (s.gl && dev) gl = `new URL("/_gl/${GL_FILES[0]}", globalThis.location.href)`;
+				if (!s.gl && s.remote?.gl) gl = abs(s.remote.gl);
+				else if (s.gl && dev) gl = `new URL("/_gl/${GL_FILES[0]}", globalThis.location.href)`;
 				else if (s.gl) {
 					// Fixed names in a directory named by their content: virgl.mjs loads ./virgl.wasm.
 					const dir = `assets/virgl-${s.gl.sha256.slice(0, 16)}`;
@@ -253,12 +272,20 @@ export default defineConfig({
 					this.emitFile({ type: "asset", fileName: `${dir}/${GL_FILES[1]}`, source: await readFile(s.gl.wasm) });
 					gl = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url)`;
 				}
+				let vk = "null";
+				if (!s.vk && s.remote?.vk) vk = abs(s.remote.vk);
+				else if (s.vk && dev) vk = `new URL("/_vk/${VK_FILE}", globalThis.location.href)`;
+				else if (s.vk) {
+					const ref = this.emitFile({ type: "asset", fileName: `assets/kwvk-naga-${s.vk.sha256.slice(0, 16)}.wasm`, source: await readFile(s.vk.wasm) });
+					vk = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url)`;
+				}
 				const images = dev ? await (devImages ??= rescanImages(s)) : s.distros;
 				const distros = images.map(({ name, url, size, imageId }) => ({ name, url, size, ...(imageId ? { imageId } : {}) }));
 				return [
 					`export const kernelUrl = ${up};`,
 					`export const kernelSmpUrl = ${smp};`,
 					`export const glUrl = ${gl};`,
+					`export const vkShaderUrl = ${vk};`,
 					`export const distros = ${JSON.stringify(distros)};`,
 				].join("\n");
 			},
@@ -379,6 +406,7 @@ export default defineConfig({
 					if (!output) throw new Error("[kernel] Nitro gave no output directory for the images");
 					const dir = path.join(output.publicDir, "distros");
 					await rm(dir, { recursive: true, force: true });
+					if (s.remote) return console.log(`[kernel] distro images: on the release mirror, none in the output`);
 					await mkdir(dir, { recursive: true });
 					for (const d of s.distros) {
 						const to = path.join(dir, servedName(d));
@@ -418,18 +446,21 @@ async function vercelImmutable(file: string): Promise<void> {
  * The dev server's /_gl/virgl.mjs and /_gl/virgl.wasm: the page's GL
  * renderer files (scripts/kernel.ts), as they are on disk (gl/wasm/build.sh
  * rewrites them in place, so revalidated: no-cache), with the isolation
- * headers. 404 without a GL renderer.
+ * headers. 404 without a GL renderer. Likewise /_vk/kwvk-naga.wasm, the
+ * Vulkan renderer's translator (vk/naga/build.sh).
  */
 function serveGl(req: IncomingMessage, res: ServerResponse, next: () => void): void {
 	const url = (req.url ?? "").split("?")[0]!;
-	if (!url.startsWith("/_gl/")) return next();
+	const vk = url.startsWith("/_vk/");
+	if (!vk && !url.startsWith("/_gl/")) return next();
 	const name = url.slice("/_gl/".length);
 	void pageSource(true).then(async (s) => {
-		const file = !s.gl ? null : name === GL_FILES[0] ? s.gl.mjs : name === GL_FILES[1] ? s.gl.wasm : null;
+		const file = vk ? (s.vk && name === VK_FILE ? s.vk.wasm : null)
+			: !s.gl ? null : name === GL_FILES[0] ? s.gl.mjs : name === GL_FILES[1] ? s.gl.wasm : null;
 		const isolation = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "cross-origin-resource-policy": "same-origin" };
 		if (!file) {
 			res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...isolation });
-			return void res.end(`no ${name} on this dev server (${s.glWhy})\n`);
+			return void res.end(`no ${name} on this dev server (${vk ? s.vkWhy : s.glWhy})\n`);
 		}
 		const st = await stat(file);
 		const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;

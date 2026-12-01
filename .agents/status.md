@@ -34,8 +34,8 @@ layer has kwwasi and its rc registers it; `node test/wasi-binfmt.ts
 [--worker] [--messages]` (on Alpine) installs a fresh build through a
 mount and registers it by hand if needed. It passes inline, in
 a worker and with `UNKERNEL_TEST_CPUS=2`, on the shared path and with
-`--messages` (2026-11-19, aarch64; the snapshot part with one CPU only, from
-before SMP kernels had snapshots), and the built CLI (`pnpm build`,
+`--messages`, with its file-system, clock, socket and wasi-threads checks (2026-11-27, aarch64;
+the snapshot part with one CPU only, from before SMP kernels had snapshots), and the built CLI (`pnpm build`,
 `dist/cli.mjs --wasi`, inline and `--cpus 2`) ran programs on the shared
 path (a Ctrl-C through it was tried on the message path only). Preview 0
 modules (`wasi_unstable`) run adapted (js.md): wasienv's Lua 5.4 shell
@@ -126,8 +126,31 @@ Open:
 - wasi-libc's cwd is always "/" (`getcwd()`), so relative and absolute
   paths reach kwwasi alike and it guesses by what exists (js.md, Paths and
   the cwd; `KWWASI_CWD` overrides); the preopen replaces an inherited
-  descriptor 3. poll_oneoff's fd events come from a guest poll(); no
-  sockets, no `proc_raise`, no signals to the program.
+  descriptor 3. poll_oneoff's fd events come from a guest poll(); sockets
+  are only those the program inherits or `KWWASI_TCPLISTEN` opens
+  (preview 1 has no socket or connect); no `proc_raise`, no signals to the
+  program.
+- Clocks: a program's realtime and monotonic clocks are the guest's as of
+  its START (js.md, Clocks): a later `date -s`, or a guest monotonic clock
+  slewed by an NTP daemon, is not followed. Browsers have no thread CPU
+  clock: CPU time is the time since the start there. A threaded program's
+  process CPU clock read while other threads run is a round trip to the
+  owner that samples each of their workers (js.md, Clocks): medians of
+  90-155 us with two or four threads computing, 220-235 us with one,
+  120-155 us with two sleeping (inline and in a worker, Node 24.22,
+  2026-11-27), so a thread reuses the answer for 5 ms, by which the other
+  threads' share lags; a loop of reads with two threads computing took
+  0.49-0.62 us per read against 0.44-0.46 us with no other thread. `threads.wasm cpu 3` read 98% of the
+  threads' time (twice what clock 3 showed them half way) while they
+  waited and after the joins, `cpulive 2` 1.96-2.00 x the wall time.
+- wasi-threads: the test runs only Zig's std.Thread (`test/wasi/threads.zig`;
+  zig 0.16's wasi-libc has no pthreads). Rust 1.98 `wasm32-wasip1-threads`
+  programs ran by hand (std::thread and its sync types, rayon, tokio;
+  2026-11-27); wasi-sdk builds have not been tried, nor threads in a browser. A thread's
+  fd_close of the preopen or fd_renumber of it changes only that thread's
+  view of the preopens (each worker keeps its own list). A new worker per
+  thread beyond the idle ones costs a worker's start (about 20-40 ms on
+  Node).
 
 ## Roadmap
 
@@ -138,7 +161,7 @@ Open:
    each 64K ops cost 1 MiB of guest RAM per CPU) only if long sessions
    show the same; per-CPU code caches on
    SMP; a cheaper decoder only if decode stays above about 8% of npm's
-   time; Binaryen `-O2` after the lowering, timed on a quiet machine. Apk
+   time. Apk
    and shell: bigger regions (most remaining exits leave full ones), exits
    into self-loop modules, `run`'s entry path and region prologues, NZCV
    materialisation. Not worth revisiting: the compile threshold and heat
@@ -259,14 +282,6 @@ Open:
      say, 1 ms could take a ticket; nothing measured needs it), and
      nothing switches `kw_spin_unfair=` by itself. Bare `cpu_relax()`
      loops (seqcount retries) do not take the timer.
-   - Aligned `get_user()` and `put_user()` copy through `memcpy` (wasm
-     `memory.copy`), which the wasm spec does not make single-copy
-     atomic on a shared memory, unlike plain wasm loads and stores: a
-     futex word read beside user stores on another CPU could tear.
-     None seen (2026-11-17: 7.8 million `FUTEX_WAIT` reads of a word
-     another CPU flips between 0 and ~0, 2 CPUs), and the futex paths
-     retry on an unexpected value. Scalar `__get_user_fn` and
-     `__put_user_fn` for aligned 1, 2, 4 and 8 bytes would make it so.
    - Browsers (2026-11-17; js.md, CPU threads; web.md, Several CPUs):
      `js/web/cpu.ts` starts each CPU as a Web Worker, nested in worker
      mode's kernel worker (CPU 0 must be able to block, so not on a
@@ -325,13 +340,12 @@ Open:
     Suspend and resume (web.md). A snapshot stays restorable only
     while its disks are unchanged; vsock sessions and guest TCP
     connections do not survive a restore (the guest's ends are reset), but
-    host file systems do, with their open files (inline only; worker-mode
-    snapshots refuse while anything is mounted). Next, roughly in order:
+    host file systems do, with their open files (in worker mode only with
+    `commit`: other worker-mode snapshots refuse while anything is
+    mounted). Next, roughly in order:
     - **Rewind and fork**: restore one snapshot again after the disk moved
       on, or several times. Needs the disk state frozen at the seal, e.g.
       the CowDisk overlay frozen as a read-only layer under a new one.
-    - **Mounts in worker-mode snapshots**: the owner's 9p state would have
-      to be saved at the worker's snapshot point.
     - **Fewer EBUSY refusals**: a job-control-stopped task (^Z) never
       parks, because `arch_do_signal_or_restart` keeps the restart state
       in locals (moving `retval`, `restart_addr` and `continue_addr` into
@@ -380,20 +394,25 @@ Open:
   Before the first aarch64 release it needs one smoke run (`release`
   unchecked), which shows its time on a hosted runner and whether
   kwtest's timing checks hold there with the A64 JIT.
-- **aarch64: FMA, AdvSIMD FP and system instructions are calls of the
-  interpreter in compiled code.** The A64 JIT (a64/jit.md)
+- **aarch64: the rest of AdvSIMD FP and system instructions are calls
+  of the interpreter in compiled code.** The A64 JIT (a64/jit.md)
   translates every ALU, memory and branch op, the frequent FP moves,
-  compares and AdvSIMD moves, scalar FP arithmetic and conversions (with
-  a fast path that needs FPCR's defaults and calls the interpreter off
-  it; double FMUL, FDIV and FSQRT only once FPSR.IXC is set) inline
+  compares and AdvSIMD moves, scalar FP arithmetic, min/max, FMADD and
+  conversions (with a fast path that needs FPCR's defaults and calls the
+  interpreter off it; FMADD, and double FMUL, FDIV and FSQRT without a
+  zero input, only once FPSR.IXC is set) inline
   (generic.zig), and where the host compiles SIMD the integer AdvSIMD
-  ops, LD1/ST1, LDP/STP of V registers, AES, PMULL, SHA1, SHA256 and
-  SHA512 (vec.zig); the other generic ops are calls of the reference
-  interpreter through the kernel's function table, with the module's
-  registers spilled around them (2026-11-18). Exclusives, LDAR/STLR and
-  the LSE atomics are inline too, with wasm atomics in SMP builds
-  (atomic.zig); pairs and CASP stay calls. The largest count left is
-  FMADD (a64/performance.md, Where the time goes).
+  ops, the AdvSIMD FP forms a64/jit.md lists (vector arithmetic, min/max,
+  compares, single-precision FMLA/FMLS and conversions; a fast path, and
+  off it a call that stores only the V registers read), LD1/ST1, LDP/STP
+  of V registers, AES, PMULL, SHA1, SHA256 and SHA512 (vec.zig); the
+  other generic ops (among them the scalar AdvSIMD FP forms, pairwise and
+  across-lanes FP, FMULX, FABD, FACGE/FACGT, the reciprocal estimates and
+  steps, FRINT*, the other FCVT* and the 2D FMLA/FMLS and conversions)
+  are calls of the reference interpreter through the kernel's function
+  table, with the module's registers spilled around them (2026-11-24).
+  Exclusives, LDAR/STLR and the LSE atomics are inline too, with wasm
+  atomics in SMP builds (atomic.zig); pairs and CASP stay calls.
 - **aarch64: OpenSSL's NEON and crypto paths need wasm SIMD in the
   host.** The image's libcrypto now picks its code from HWCAP and the
   kernel enables SHA512 by default, because the JIT translates those
@@ -410,13 +429,11 @@ Open:
   writing claude's 357 MB and opencode's 248 MB to the IndexedDB data disk
   has not been timed, and every app's first run there waits on Wisp
   instead of the host's network.
-- **kwfb: mmap racing a mode change.** An `mmap` of `/dev/fb0` racing a
-  mode change from another thread of the same program can map the old
-  buffer (found 2026-11-16, on UP too). Not fixed.
 - **One long syscall delays the host.** Every syscall and page fault
   costs 1000 instructions of the 200k slice, so kernel-bound
   loops end slices, but a single syscall that stays in the kernel for long
-  holds off host events, the timer and the 20 ms yield until it returns.
+  holds off the 20 ms yield until it returns, and host events and the timer
+  until it returns or calls `cond_resched()`.
 - **Safari on plain http has no JIT** (web.md). The page does not warn.
 - **JavaScriptCore and freed JIT modules**: not confirmed on a phone, and
   about 50 MiB of growth per long WebKit session is unexplained (kwemu.md,
