@@ -109,7 +109,7 @@ not establish correctness.
 
 | Corpus | Coverage |
 | --- | --- |
-| `isa-audit.c` | 2,995 named forms and 71,880 operand cases per guest mode |
+| `isa-audit.c` | 3,007 named forms and 72,168 operand cases per guest mode |
 | `fp-audit.c` | 629 forms and 120,768 operand/state cases per mode |
 | `integer-audit.c` | 2,359,296 exhaustive byte ALU cases per mode; 442,368 wider ALU and 225,792 shift cases in x64; 294,912 and 150,528 in i386 |
 | `x87-audit.c` | Aliases, tiny log1p inputs, 1,330 independent binary80 bounds across 12 precision/rounding settings (15,960 cases per mode), signed remainder/quotient flags and multi-step large-exponent reductions |

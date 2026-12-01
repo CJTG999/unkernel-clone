@@ -155,7 +155,13 @@ node test/x64-bench.mjs vendor/build/x86-perf/harness.json \
 Use a separate `-Dkwemu-stats=true` installation prefix and a `profiles`
 directory in the specification for diagnosis. Statistics builds preserve
 Wasm function names and report decoded operation and generic encoding
-families as well as compiled instruction and handback counts.
+families as well as compiled instruction and handback counts. x86 encoding
+keys combine operand-register numbers while preserving ModRM.reg for opcode
+extension groups (including integer, packed-shift, BMI and x87 groups).
+Register and memory forms remain distinct. These normalized per-family keys
+cannot be compared directly with earlier keys that retained every ModRM.reg;
+total generic counts remain comparable. The last dictionary entry counts
+unclassified overflow and must be included when reporting totals.
 
 ## Measured execution paths
 
@@ -528,6 +534,49 @@ with about 110 million generic calls in the overflow bucket; those calls
 remain unclassified. These instrumented timings are excluded from
 acceptance. Isolated application and broad CPU timing comparisons after
 these moves remain outstanding.
+
+## SIMD interleaves and scalar vector moves
+
+The mixed Python diagnostic after integer MOV still identifies about
+41.78 million register PUNPCKLWD operations, 21.56 million MOVQ stores and
+20.95 million MOVQ loads in one representative execution. Add decoded and
+JIT support for the complete register unpack family: low/high halves of
+byte, word, dword and qword elements, legacy SSE2, VEX.128 and AVX2.256.
+The Wasm shuffle is applied independently within each 128-bit lane. Read
+both aliased sources before replacing their destination lane; preserve the
+legacy upper half and zero it for VEX.128. Memory unpack forms retain the
+reference path.
+
+Add register MOVQ and scalar MOVD/MOVQ memory transfers through the existing
+four/eight-byte vector memory operations. Preserve exact access widths,
+legacy/VEX upper-lane rules, compatibility-mode VEX.W behavior, flags,
+MXCSR, precise faults and completed code-store publication. No floating
+point operation or approximate conversion implements a bitwise move.
+The reference executor is unchanged.
+
+Differentials cover all eight unpack operations, operand aliases and
+extended registers, both modes, VEX.W and lane widths, randomized full
+register canaries, feature/reserved-field faults before memory access,
+cold/warm protection and split-page faults after a lazy ADD, and stores
+into current/cached instructions. Add the twelve qword-unpack physical
+forms at the end of the existing audit table, preserving previous form
+indexes and cases. The physical audit covers 3,007 forms and 72,168 operand
+cases per guest mode. Normal and atomics builds each pass 210 physical
+comparisons and 75 JIT units in both host SIMD configurations; the combined
+kernel matrix passes 79/79. The fresh XED sweep retains 194,147
+representatives with no decode/length/unclassified-illegal errors and 86
+explicitly unprobed templates. All 50,688 physical VEX combinations match.
+The extended A64 fuzz and isolated performance comparisons remain pending.
+
+A six-sample statistics-only diagnostic remains correct, with no host
+warnings or JIT failures. One representative execution retires
+6,954,621,911 instructions and performs 58,263,020 generic operations,
+against 206,826,747 after integer MOV. Normalizing operand-register keys
+leaves 157/255 dictionary entries occupied and only 324 unclassified
+executions, rather than about 110 million. The largest remaining visible
+families are PSHUFLW (41,834,219) and PALIGNR (4,533,574). This batch runs
+beside correctness fuzzing to collect exact counters; all its timings are
+ineligible. These are operation counts, not measured application speedups.
 
 ## Shared region ISA identity
 

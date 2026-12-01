@@ -127,6 +127,8 @@ pub const VecKind = enum(u8) {
     pmulld = 57,
     /// scalar SSE float, lane 0 only. aux: bits 0-1 add/sub/mul/div, bit 2 f64, bit 3 move lane 0 instead.
     fp_s = 58,
+    unpack = 59,
+    movq = 60,
 };
 
 pub const Op = extern struct {
@@ -282,6 +284,37 @@ fn vecOpEnc(d_reg: u4, s1: u4, s2: u4, is_vex: bool, l: u1, kind: VecKind, imm: 
         },
         .ends = false,
     };
+}
+
+fn vecMoveMemEnc(insn: d.Insn, next_pc: u64, bytes: u8, store: bool, off: u16) ?Dec {
+    const me = encodeMem(insn, next_pc, false) orelse return null;
+    return .{
+        .op = .{ .h = if (store) .store_v else .load_v, .d = insn.regField(), .e = me.e, .sz = bytes | (if (insn.is_vex) @as(u8, 0x80) else 0), .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+        .ends = false,
+    };
+}
+
+fn unpackControl(op: u8) u8 {
+    return switch (op) {
+        0x60...0x62 => op - 0x60,
+        0x68...0x6a => 4 | (op - 0x68),
+        0x6c => 3,
+        else => 7,
+    };
+}
+
+/// Byte indexes for a 128-bit interleave. AVX2 applies the same permutation
+/// independently to each 128-bit lane. Bit 2 selects the high source half.
+pub fn unpackMask(control: u8) [16]u8 {
+    const log: u3 = @truncate(control & 3);
+    const bytes = @as(u8, 1) << log;
+    const first: u8 = if (control & 4 != 0) 8 else 0;
+    var mask: [16]u8 = undefined;
+    for (&mask, 0..) |*value, i| {
+        const at: u8 = @intCast(i);
+        value.* = first + ((at >> (log + 1)) << log) + (at & (bytes - 1)) + (((at >> log) & 1) << 4);
+    }
+    return mask;
 }
 
 pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
@@ -796,11 +829,23 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
             0xd7 => if (pp == 1 and insn.isReg()) {
                 return vecOpEnc(insn.regField(), 0, insn.rmField(), false, 0, .pmovmskb, 0, insn.len, off);
             },
-            0x6e => if (pp == 1 and insn.isReg()) {
-                return vecOpEnc(insn.regField(), 0, insn.rmField(), false, 0, .mov_g2x, if (insn.rexW()) 64 else 32, insn.len, off);
+            0x6e => if (pp == 1) {
+                if (insn.isReg()) return vecOpEnc(insn.regField(), 0, insn.rmField(), false, 0, .mov_g2x, if (insn.rexW()) 64 else 32, insn.len, off);
+                if (vecMoveMemEnc(insn, next_raw, if (insn.rexW()) 8 else 4, false, off)) |op| return op;
             },
-            0x7e => if (pp == 1 and insn.isReg()) {
-                return vecOpEnc(insn.rmField(), 0, insn.regField(), false, 0, .mov_x2g, if (insn.rexW()) 64 else 32, insn.len, off);
+            0x7e => if (pp == 1 or pp == 2) {
+                if (insn.isReg()) {
+                    if (pp == 2) return vecOpEnc(insn.regField(), 0, insn.rmField(), false, 0, .movq, 0, insn.len, off);
+                    return vecOpEnc(insn.rmField(), 0, insn.regField(), false, 0, .mov_x2g, if (insn.rexW()) 64 else 32, insn.len, off);
+                }
+                if (vecMoveMemEnc(insn, next_raw, if (pp == 2 or insn.rexW()) 8 else 4, pp == 1, off)) |op| return op;
+            },
+            0xd6 => if (pp == 1) {
+                if (insn.isReg()) return vecOpEnc(insn.rmField(), 0, insn.regField(), false, 0, .movq, 0, insn.len, off);
+                if (vecMoveMemEnc(insn, next_raw, 8, true, off)) |op| return op;
+            },
+            0x60...0x62, 0x68...0x6a, 0x6c, 0x6d => if (pp == 1 and insn.isReg()) {
+                return vecOpEnc(insn.regField(), insn.regField(), insn.rmField(), false, 0, .unpack, unpackControl(insn.op), insn.len, off);
             },
             0x70 => if (pp == 1 and insn.isReg()) {
                 return vecOpEnc(insn.regField(), 0, insn.rmField(), false, 0, .pshufd, insn.imm & 0xff, insn.len, off);
@@ -992,11 +1037,23 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     0xd7 => if (pp == 1 and insn.isReg() and allow_256_int) {
                         return vecOpEnc(insn.regField(), 0, insn.rmField(), true, insn.vex_l, .pmovmskb, 0, insn.len, off);
                     },
-                    0x6e => if (pp == 1 and insn.isReg() and insn.vex_l == 0) {
-                        return vecOpEnc(insn.regField(), 0, insn.rmField(), true, 0, .mov_g2x, if (insn.rexW()) 64 else 32, insn.len, off);
+                    0x6e => if (pp == 1 and insn.vex_l == 0) {
+                        if (insn.isReg()) return vecOpEnc(insn.regField(), 0, insn.rmField(), true, 0, .mov_g2x, if (insn.rexW()) 64 else 32, insn.len, off);
+                        if (vecMoveMemEnc(insn, next_raw, if (insn.rexW()) 8 else 4, false, off)) |op| return op;
                     },
-                    0x7e => if (pp == 1 and insn.isReg() and insn.vex_l == 0) {
-                        return vecOpEnc(insn.rmField(), 0, insn.regField(), true, 0, .mov_x2g, if (insn.rexW()) 64 else 32, insn.len, off);
+                    0x7e => if ((pp == 1 or pp == 2) and insn.vex_l == 0) {
+                        if (insn.isReg()) {
+                            if (pp == 2) return vecOpEnc(insn.regField(), 0, insn.rmField(), true, 0, .movq, 0, insn.len, off);
+                            return vecOpEnc(insn.rmField(), 0, insn.regField(), true, 0, .mov_x2g, if (insn.rexW()) 64 else 32, insn.len, off);
+                        }
+                        if (vecMoveMemEnc(insn, next_raw, if (pp == 2 or insn.rexW()) 8 else 4, pp == 1, off)) |op| return op;
+                    },
+                    0xd6 => if (pp == 1 and insn.vex_l == 0) {
+                        if (insn.isReg()) return vecOpEnc(insn.rmField(), 0, insn.regField(), true, 0, .movq, 0, insn.len, off);
+                        if (vecMoveMemEnc(insn, next_raw, 8, true, off)) |op| return op;
+                    },
+                    0x60...0x62, 0x68...0x6a, 0x6c, 0x6d => if (pp == 1 and insn.isReg() and allow_256_int) {
+                        return vecOpEnc(insn.regField(), insn.vex_vvvv, insn.rmField(), true, insn.vex_l, .unpack, unpackControl(insn.op), insn.len, off);
                     },
                     0x70 => if (pp == 1 and insn.isReg() and allow_256_int) {
                         return vecOpEnc(insn.regField(), 0, insn.rmField(), true, insn.vex_l, .pshufd, insn.imm & 0xff, insn.len, off);

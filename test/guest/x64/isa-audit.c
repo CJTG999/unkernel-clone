@@ -62,6 +62,8 @@ static void op##_v256_m(void) { BODY("v" #op " %2, %%ymm0, %%ymm0"); }
     F(paddsb) F(paddsw) F(pmaxsw) F(pxor) F(pmuludq) F(pmaddwd) \
     F(psadbw) F(psubb) F(psubw) F(psubd) F(psubq) F(paddb) F(paddw) F(paddd)
 INTEGER_OPS(DEFINE_SIMD)
+#define UNPACK_QUAD_OPS(F) F(punpcklqdq) F(punpckhqdq)
+UNPACK_QUAD_OPS(DEFINE_SIMD)
 SSSE3_OPS(DEFINE_SIMD)
 SSE4_OPS(DEFINE_SIMD)
 #define DEFINE_MM(op) \
@@ -230,6 +232,7 @@ static const struct form forms[] = {
     ENTRY(pinsrw_mm) ENTRY(pextrw_mm) ENTRY(movntq_mm)
     ENTRY(vmovss_store_reg) ENTRY(vmovsd_store_reg)
     STRING_OPS(STRING_ENTRIES)
+    UNPACK_QUAD_OPS(SIMD_ENTRIES)
 };
 int main(int argc, char **argv) {
     const unsigned count = sizeof(forms) / sizeof(forms[0]);

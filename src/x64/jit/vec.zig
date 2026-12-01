@@ -53,7 +53,7 @@ pub fn usage(o: Op) Use {
         .pmovmskb => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
         .mov_g2x => .{ .read = cm.xbit(s2), .vwrite = cm.vbit(o.d) },
         .mov_x2g => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
-        .vmov, .pshufd, .psllw_i, .psrlw_i, .psraw_i, .pslld_i, .psrld_i, .psrad_i, .psllq_i, .psrlq_i, .vpbroadcastb, .vpbroadcastw, .vpbroadcastd, .vpbroadcastq, .aesimc => .{
+        .vmov, .movq, .pshufd, .psllw_i, .psrlw_i, .psraw_i, .pslld_i, .psrld_i, .psrad_i, .psllq_i, .psrlq_i, .vpbroadcastb, .vpbroadcastw, .vpbroadcastd, .vpbroadcastq, .aesimc => .{
             .vread = cm.vbit(s2),
             .vwrite = cm.vbit(o.d),
         },
@@ -720,6 +720,28 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.set(cm.vloLoc(dst));
             if (is_256) {
                 e.get(cm.vhiLoc(s2));
+                e.set(cm.vhiLoc(dst));
+            } else storeDst(e, dst, is_vex, false);
+        },
+        .movq => {
+            e.get(cm.vloLoc(s2));
+            cm.k128(e, std.math.maxInt(u64), 0);
+            e.vop(cm.S.v128_and);
+            e.set(cm.vloLoc(dst));
+            storeDst(e, dst, is_vex, false);
+        },
+        .unpack => {
+            const perm = ops.unpackMask(o.aux);
+            e.get(cm.vloLoc(s1));
+            e.get(cm.vloLoc(s2));
+            e.vop(cm.S.i8x16_shuffle);
+            e.ops(&perm);
+            e.set(cm.vloLoc(dst));
+            if (is_256) {
+                e.get(cm.vhiLoc(s1));
+                e.get(cm.vhiLoc(s2));
+                e.vop(cm.S.i8x16_shuffle);
+                e.ops(&perm);
                 e.set(cm.vhiLoc(dst));
             } else storeDst(e, dst, is_vex, false);
         },

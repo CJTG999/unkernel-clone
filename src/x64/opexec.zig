@@ -13,11 +13,22 @@ const Op = ops.Op;
 const Cpu = kwemu.Cpu;
 const Regs = c.Regs;
 
-fn countGeneric(cpu: *Cpu, insn: d.Insn, from_jit: bool) void {
-    if (!kwemu.stats_on) return;
-    kwemu.count(cpu, "generic_ops", 1);
-    // Group by encoding family and register/memory form, without operand
-    // values. Unlike A64, x86 register fields have no fixed bit positions.
+/// A profiling key groups operand registers together, but keeps ModRM.reg
+/// when it selects an instruction. Otherwise a few hot SIMD families can
+/// exhaust the dictionary before the largest remaining families appear.
+pub fn genericEncoding(insn: d.Insn) u64 {
+    const group = switch (insn.map) {
+        .one => switch (insn.op) {
+            0x80...0x83, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0...0xd3, 0xd8...0xdf, 0xf6, 0xf7, 0xfe, 0xff => true,
+            else => false,
+        },
+        .of => switch (insn.op) {
+            0x00, 0x01, 0x0d, 0x18, 0x71...0x73, 0xae, 0xba, 0xc7 => true,
+            else => false,
+        },
+        .of38 => insn.op == 0xf3,
+        .of3a => false,
+    };
     const raw: u32 = @as(u32, @intFromEnum(insn.map)) << 8 | insn.op |
         @as(u32, @intFromBool(insn.is_vex)) << 10 |
         @as(u32, insn.vex_pp) << 11 |
@@ -25,8 +36,14 @@ fn countGeneric(cpu: *Cpu, insn: d.Insn, from_jit: bool) void {
         @as(u32, @intFromBool(insn.p_f2)) << 14 |
         @as(u32, @intFromBool(insn.p_f3)) << 15 |
         @as(u32, @intFromBool(insn.isReg())) << 16 |
-        @as(u32, (insn.modrm >> 3) & 7) << 17;
-    countEncoding(cpu, @as(u64, raw) | 2 << 32, from_jit);
+        @as(u32, if (group) (insn.modrm >> 3) & 7 else 0) << 17;
+    return @as(u64, raw) | 2 << 32;
+}
+
+fn countGeneric(cpu: *Cpu, insn: d.Insn, from_jit: bool) void {
+    if (!kwemu.stats_on) return;
+    kwemu.count(cpu, "generic_ops", 1);
+    countEncoding(cpu, genericEncoding(insn), from_jit);
 }
 
 fn countFp(cpu: *Cpu, r: *const Regs, kind: u8) void {
@@ -473,6 +490,26 @@ pub noinline fn execVecOp(r: *Regs, op: Op) void {
 
     switch (vk) {
         .vmov => writeVecOut(r, dst, is_vex, is_256, b),
+        .movq => writeVecOut(r, dst, is_vex, false, .{ b[0], 0, 0, 0 }),
+        .unpack => {
+            switch (@as(u3, @truncate(op.aux))) {
+                inline 0...7 => |control| {
+                    const mask: @Vector(16, i32) = comptime blk: {
+                        var m: [16]i32 = undefined;
+                        for (ops.unpackMask(control), 0..) |index, i| m[i] = if (index < 16) index else ~@as(i32, index - 16);
+                        break :blk m;
+                    };
+                    for (0..(if (is_256) @as(usize, 2) else 1)) |lane| {
+                        const av: @Vector(16, u8) = @bitCast([2]u64{ a[lane * 2], a[lane * 2 + 1] });
+                        const bv: @Vector(16, u8) = @bitCast([2]u64{ b[lane * 2], b[lane * 2 + 1] });
+                        const q: [2]u64 = @bitCast(@shuffle(u8, av, bv, mask));
+                        out[lane * 2] = q[0];
+                        out[lane * 2 + 1] = q[1];
+                    }
+                },
+            }
+            writeVecOut(r, dst, is_vex, is_256, out);
+        },
         .fp_s => {
             // lane 0 from the operation (or from b), the rest of the low 128 bits from a
             out = a;
