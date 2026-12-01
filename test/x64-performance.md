@@ -658,9 +658,8 @@ identified Python generic work; this CoreMark result does not establish
 a benefit from them. The table retains decoded interpreter and several
 small JIT regressions instead of claiming uniform improvements. All
 inputs use normal enabled vector state; these installations precede the
-execution-window availability check. Its timing effect needs a separate
-comparison. Complete application comparisons
-with the fastest valid Box64 configurations remain outstanding.
+execution-window availability check. Its timing effect and the complete
+application comparison appear below.
 
 ## XCR0 and cached AVX availability
 
@@ -692,8 +691,77 @@ differential passes. Normal and atomics x86 builds each pass 210 physical
 comparisons and 79 JIT units with and without host SIMD; A64 builds each
 pass 77 oracle comparisons and 140 JIT units with one expected skip per
 configuration. The combined kernel matrix also passes 79/79 and all four UP/SMP stack
-guards pass. API/userland integration and a fresh enabled-state timing
-comparison remain in progress.
+guards pass. The API rerun passes 156 tests with three optional skips;
+five kernel patch/bundle checks pass. Disposable amd64 Alpine SSH and
+twelve Python comparisons per configuration pass on one/two CPUs with
+and without the JIT.
+
+A separate enabled-state comparison on the same host, pinned to its eight
+performance cores, retains 264 correct CPU samples and twelve correct
+CoreMark samples. Five measured rounds rotate the two installations;
+neither has statistics enabled and no other validation runs concurrently.
+Columns show decoded/JIT median milliseconds before and after availability
+tracking. These results measure the guard's cost, not the SIMD work above.
+
+| Workload | Before XCR0 tracking | After XCR0 tracking |
+| --- | --- | --- |
+| x64 memory, 2 | 66.16 / 13.73 | 66.03 / 13.79 |
+| x64 fib, 34 | 832.29 / 126.63 | 837.18 / 126.37 |
+| x64 sha, 1 | 260.87 / 26.65 | 259.65 / 26.63 |
+| x64 interp, 5 | 472.25 / 109.68 | 465.96 / 111.20 |
+| x64 fp, 1 | 43.17 / 18.72 | 43.11 / 18.95 |
+| x64 fp, 8 | 316.93 / 81.74 | 314.17 / 81.74 |
+| i386 memory, 2 | 319.48 / 181.38 | 324.57 / 182.74 |
+| i386 fib, 34 | 939.36 / 225.36 | 944.34 / 224.92 |
+| i386 sha, 1 | 350.02 / 121.74 | 350.32 / 121.96 |
+| i386 interp, 5 | 538.50 / 186.06 | 518.88 / 184.78 |
+| i386 fp, 1 | 298.07 / 287.47 | 299.86 / 295.67 |
+
+CoreMark JIT changes from 1385.60 to 1389.78 ms. Retain regressions,
+including i386 FP and interpreter costs; these measurements do not
+establish that the guard improves performance. The full application
+comparison below still does not meet the fastest-valid Box64 target.
+
+## Full application comparison
+
+2026-12-01, the same physical host and Node 24.21.0, pinned to performance
+cores 0-7. Run the word-shuffle/XCR0 kernel without statistics or a profiler,
+with no concurrent builds, validation or other benchmarks. Three boots,
+eleven reconstructed workloads, five engines and first/later executions
+produce 330 samples. All 66 native samples pass. In total 246 samples are
+valid and 84 fail output or compatibility checks; every boot retains zero
+host warnings and zero cumulative JIT failures. The expected nonzero driver
+exit retains all samples, including invalid Box64 configurations.
+
+The comparison below selects the lowest median among four independently
+validated Box64 configurations for each workload and execution phase:
+0.3.4 and 0.4.3 with defaults and with `DYNAREC_CALLRET=1`. A configuration
+must pass all three samples in that phase. Times are median milliseconds;
+the first/later labels have the sequence meaning defined above.
+
+| Workload | Native first / later | Fastest valid Box64 first / later | Selected Box64 first / later |
+| --- | --- | --- | --- |
+| CoreMark 3000 | 1411.42 / 1386.35 | 1303.35 / 1291.93 | 0.3.4 callret / same |
+| gzip -6, 8 MiB | 939.98 / 940.04 | 923.32 / 962.39 | 0.4.3 callret / same |
+| SHA256, 4 MiB | 40.41 / 40.28 | 78.04 / 78.92 | 0.4.3 default / same |
+| numeric sort, 200k | 946.79 / 918.49 | 1188.47 / 1303.63 | 0.4.3 callret / same |
+| Python loop | 12301.19 / 11048.80 | 18934.21 / 17403.23 | 0.3.4 default / 0.3.4 callret |
+| Python mix | 9511.69 / 9729.57 | 10722.80 / 9542.72 | 0.4.3 callret / same |
+| Python startup | 257.26 / 261.89 | 815.86 / 564.61 | 0.4.3 callret / same |
+| dash spawning 40 true | 89.83 / 90.09 | 1087.14 / 1090.90 | 0.3.4 default / same |
+| Node 24 CPU | 3597.99 / 3187.11 | invalid / invalid | no valid configuration |
+| Node 24 crypto | 5528.54 / 5282.54 | invalid / invalid | no valid configuration |
+| Node 24 startup | 374.36 / 418.89 | invalid / invalid | no valid configuration |
+
+Both 0.3.4 configurations return incorrect Python mix output despite
+status zero: twelve invalid samples. Every Box64 configuration fails all
+three Node 24 workloads: 72 invalid samples. Those failures establish
+compatibility differences, not speed ratios. The native executor retains
+its process-start advantage, but CoreMark still loses to 0.3.4 callret,
+gzip is near parity, and the later Python mix median is slightly slower
+than 0.4.3 callret. The requirement to substantially exceed the fastest
+valid Box64 result on every comparable workload is not met. The original
+kernel comparison and further optimization remain in progress.
 
 ## PALIGNR feature checks
 
@@ -710,8 +778,8 @@ packed-shuffle controls. The original implementation reaches INT3 instead
 of raising #UD with SSSE3 absent; fixing that check alone exposes the same
 error with AVX2 absent. Both checks pass the native differential. Retain
 those actual red/green controls separately from an earlier invalid fixture
-that had not set the start PC. Full combined-path validation remains
-pending.
+that had not set the start PC. The combined normal/atomics x86, A64 and
+kernel validation described above includes these checks.
 
 ## Shared region ISA identity
 
@@ -741,39 +809,43 @@ reporting a mixed region with A64 owner PC `0x20040` and x86 member PC
 expected skip in each SIMD mode, zero host compile failures and no
 installed-module leaks. Both normal and atomics builds pass those units,
 77 A64 guest comparisons and 210 x86 physical comparisons each. The
-rebuilt kernel matrix passes 79/79. Application timing acceptance still
-requires a fresh run on the repaired kernel.
+rebuilt kernel matrix passes 79/79. The complete application comparison
+above uses this repair and retains zero host compilation failures.
 
 ## Correctness evidence and remaining limits
 
 2026-12-01, the same physical host and Node 24.21.0:
 
 - Normal and atomics x86 builds: 210 physical guest comparisons each;
-  61 Wasm JIT unit tests each with SIMD enabled and disabled after memory
-  arithmetic, no failures.
+  79 Wasm JIT unit tests each with SIMD enabled and disabled after the
+  word-shuffle and XCR0 changes, no failures.
 - Normal and atomics AArch64 builds: 77 guest comparisons each against
-  qemu-aarch64; 138 Wasm JIT units pass with one expected skip per SIMD
-  configuration. Native unit/fuzz and import checks also pass.
+  qemu-aarch64; 140 Wasm JIT units pass with one expected skip per SIMD
+  configuration. Both 20,000-seed normal/atomics block-fuzz runs pass,
+  including SIMD and no-SIMD JITs. Independently rerunning each cached
+  native fuzz executable reports 197 passed, eight expected skips and
+  zero failures. Native unit and import checks also pass.
 - XED inventory: 62,914,560 patterns, 194,147 representatives, 86 explicitly
   unprobed templates; zero decode, length or unclassified-UD mismatches.
   Physical VEX audit: 50,688 combinations over 99 forms, no mismatches.
   Regenerating the inventory after scalar FP changes produces identical
   representatives; dispatch and physical VEX checks still have zero errors.
-- The rebuilt memory-arithmetic kernel matrix passes 79/79, including the
-  stronger native fault comparisons. The preceding scalar-FP matrix passed
+- The rebuilt word-shuffle/XCR0 kernel matrix passes 79/79, including the
+  stronger native fault and synchronous-handoff comparisons. The preceding scalar-FP matrix passed
   77/79: two x86 repeated cases, on two/four CPUs, failed wakeup placement
   with all 60 wakeups on the busy CPU and no incorrect read results. An
   earlier modified matrix passed 76/79 with three four-CPU placement
-  failures. Retain those failures: passing the latest matrix does not
-  establish their cause or eliminate the placement limitation.
-- All four UP/SMP JIT/no-JIT shadow-stack audits pass after memory
-  arithmetic, checking 14,643 UP or 15,058 SMP stack assignments and five
+  failures. Retain those failures. The synchronous wakeup placement cause
+  and controlled kernel correction are described above; this does not
+  establish unrestricted scheduler-placement guarantees.
+- All four UP/SMP JIT/no-JIT shadow-stack audits pass after word shuffles
+  and XCR0 tracking, checking 14,649 UP or 15,064 SMP stack assignments and five
   workloads per configuration. The preceding scalar-FP SMP JIT audit
   stopped at a placement assertion, without a stack-overflow report; that
   incomplete run remains retained.
   All five rebuilt kernel patch/lowering/bundle checks pass. Disposable
   amd64 Alpine SSH and 12 Python comparisons per configuration pass on
-  one/two CPUs, JIT and no JIT, after the scalar change.
+  one/two CPUs, JIT and no JIT, after the word-shuffle/XCR0 changes.
 - API suite: 156 pass, three optional skips with two guest CPUs and four
   concurrent tests. Default host-sized concurrency previously had two
   snapshot/audio timing failures, retained as a verification limitation.
@@ -789,7 +861,8 @@ excluded because CPU validation ran concurrently. The longer diagnostic
 finishes 660 samples across six boots, with eight host compile warnings
 across five boots, and captures the cross-ISA region failure described
 above; its timings are also excluded. The corrected full application
-comparison after that repair is outstanding. i386 has CPU-harness coverage;
+comparison after that repair retains 330 samples with zero warnings or
+JIT failures, as detailed above. i386 has CPU-harness coverage;
 the unified Linux
 kernel still has no CONFIG_COMPAT for i386 tasks. Tests on an x86 host do
 not establish x86 memory ordering on a physical AArch64 host. Browser
