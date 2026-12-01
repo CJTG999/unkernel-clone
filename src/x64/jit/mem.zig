@@ -25,6 +25,7 @@ pub const kinds = [_]H{
     .load_v,
     .store_v,
     .alu_m,
+    .alu_mem,
 };
 
 pub const Ext = struct {};
@@ -33,7 +34,7 @@ const lt0 = cm.l_mem;
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .lea_m, .load_u, .load_s, .store_r, .push_r, .pop_r, .alu_m => true,
+        .lea_m, .load_u, .load_s, .store_r, .push_r, .pop_r, .alu_m, .alu_mem => true,
         .load_v, .store_v => true,
         else => false,
     };
@@ -58,7 +59,12 @@ pub fn loadScalar(e: *Emit, o: Op, at: At, size: u64) void {
     segmentCheck(e, at, memorySegment(o), size, false);
     alignmentCheck(e, at, size);
     e.tlbCheck(at.k, at.pc, jc.tlb_r_off, size);
-    e.mem(if (size == 4) W.i64_load32_u else W.i64_load, 0, 0);
+    e.mem(switch (size) {
+        1 => W.i64_load8_u,
+        2 => W.i64_load16_u,
+        4 => W.i64_load32_u,
+        else => W.i64_load,
+    }, 0, 0);
 }
 
 pub fn usage(o: Op) Use {
@@ -75,10 +81,15 @@ pub fn usage(o: Op) Use {
         }),
         .store_v => memAddrUse(o).with(.{ .vread = cm.vbit(o.d), .flags_read = (o.sz & 0x3f) == 4 or (o.sz & 0x3f) == 8 }),
         .alu_m => memAddrUse(o).with(.{
-            .read = cm.xbit(o.d & 15),
-            .write = if (o.d >> 4 == 7) 0 else cm.xbit(o.d & 15),
+            .read = cm.gprCodeBit(o.d & 31),
+            .write = if (o.d >> 5 == 7) 0 else cm.gprCodeBit(o.d & 31),
             // A fault must expose the flags preceding the load, including
             // a preceding lazy producer even when this op overwrites them.
+            .flags_read = true,
+            .flags_write = true,
+        }),
+        .alu_mem => memAddrUse(o).with(.{
+            .read = if (o.aux & 0x80 != 0) 0 else cm.gprCodeBit(o.d & 31),
             .flags_read = true,
             .flags_write = true,
         }),
@@ -315,7 +326,45 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const size: u64 = o.sz >> 3;
             loadScalar(e, o, at, size);
             e.set(lt0);
-            jit.alu.emitAluCore(e, @truncate(o.d >> 4), o.sz, o.d & 15, null, lt0);
+            jit.alu.emitAluCore(e, @truncate(o.d >> 5), o.sz, o.d & 31, null, lt0);
+        },
+        .alu_mem => {
+            const size: u64 = o.sz >> 3;
+            const kind: u3 = @truncate(o.d >> 5);
+            const test_only = o.aux & 0x40 != 0;
+            const write = !test_only and kind != 7;
+            const address = ops.aluMemAddress(o, jit.branch.stripKey(at.pc) +% o.len, e.x.is_compat);
+            const value = cm.l_u;
+            const pointer = cm.l_u + 1;
+            const rhs = cm.l_u + 2;
+            // Read faults precede write protection and #AC checks, just as
+            // in the reference executor. Keep the loaded value outside the
+            // segment check's scratch locals; do not change flags yet.
+            loadScalar(e, address, at, size);
+            e.set(value);
+            if (write) {
+                segmentCheck(e, at, memorySegment(o), size, true);
+                e.tlbCheck(at.k, at.pc, jc.tlb_w_off, size);
+                if (e.mem32) e.op(W.i64_ext_u);
+                e.set(pointer);
+            }
+            const immediate: ?u64 = if (o.aux & 0x80 != 0) ops.aluMemImmediate(o) else null;
+            if (immediate == null) {
+                cm.getGprCode(e, o.d & 31);
+                e.set(rhs);
+            }
+            jit.alu.emitAluValue(e, kind, o.sz, value, immediate, rhs);
+            if (write) {
+                e.get(pointer);
+                e.addr();
+                e.get(value);
+                e.mem(switch (size) {
+                    1 => W.i64_store8,
+                    2 => W.i64_store16,
+                    4 => W.i64_store32,
+                    else => W.i64_store,
+                }, 0, 0);
+            }
         },
         .store_r => {
             const wlog: u2 = @truncate(o.aux >> 6);

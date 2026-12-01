@@ -161,6 +161,24 @@ inline fn calcEa(s: c.St, op: Op) u64 {
     return c.segmentAddress(s, segment, addr);
 }
 
+inline fn readScalar(s: c.St, va: u64, size: u8) c.Error!u64 {
+    return switch (size) {
+        8 => try c.readMem(s, u8, va),
+        16 => try c.readMem(s, u16, va),
+        32 => try c.readMem(s, u32, va),
+        else => try c.readMem(s, u64, va),
+    };
+}
+
+inline fn writeScalar(s: c.St, va: u64, size: u8, value: u64) c.Error!void {
+    switch (size) {
+        8 => try c.writeMem(s, u8, va, @truncate(value)),
+        16 => try c.writeMem(s, u16, va, @truncate(value)),
+        32 => try c.writeMem(s, u32, va, @truncate(value)),
+        else => try c.writeMem(s, u64, va, value),
+    }
+}
+
 fn branchTarget(s: c.St, op: Op) c.Error!u64 {
     if (op.h == .jmp_r or op.h == .call_r) return c.maskVa(s.r, s.r.gpr[op.d]);
     const va = calcEa(s, op);
@@ -744,13 +762,34 @@ pub fn runOps(
             .alu_m => {
                 const op = o[0];
                 const va = calcEa(s, op);
-                const value: u64 = if (op.sz == 32)
-                    c.readMem(s, u32, va) catch |err| return accessError(s, err, o, cap)
-                else
-                    c.readMem(s, u64, va) catch |err| return accessError(s, err, o, cap);
-                const dst = op.d & 15;
-                const result = alu.aluOp(r, @truncate(op.d >> 4), r.gpr[dst], value, op.sz);
+                const value = readScalar(s, va, op.sz) catch |err| return accessError(s, err, o, cap);
+                const dst = op.d & 31;
+                const result = alu.aluOp(r, @truncate(op.d >> 5), readGprCode(r, dst), value, op.sz);
                 if (result.write) writeGprSized(r, dst, op.sz, result.val);
+            },
+            .alu_mem => {
+                const op = o[0];
+                const next_pc = c.maskVa(r, vpage + op.off + op.len);
+                const va = calcEa(s, ops.aluMemAddress(op, next_pc, is_compat));
+                const lhs = readScalar(s, va, op.sz) catch |err| {
+                    const writing = op.d >> 5 != 7 and op.aux & 0x40 == 0;
+                    return accessError(s, if (writing) c.rmwReadError(s, err) else err, o, cap);
+                };
+                const rhs = if (op.aux & 0x80 != 0) ops.aluMemImmediate(op) else readGprCode(r, op.d & 31);
+                if (op.aux & 0x40 != 0) {
+                    alu.setLogicFlags(r, lhs & rhs, op.sz);
+                } else {
+                    const old_flags = r.rflags;
+                    const result = alu.aluOp(r, @truncate(op.d >> 5), lhs, rhs, op.sz);
+                    if (result.write) writeScalar(s, va, op.sz, result.val) catch |err| {
+                        r.rflags = old_flags;
+                        return accessError(s, err, o, cap);
+                    };
+                    if (cpu.priv.smc != 0) {
+                        r.rip = next_pc;
+                        return .{ .next = .side, .op = o, .left = cap };
+                    }
+                }
             },
             .test_rr => {
                 alu.setLogicFlags(r, readGprCode(r, o[0].d) & readGprCode(r, o[0].e), o[0].sz);

@@ -350,12 +350,63 @@ comparisons and 56 JIT units in both SIMD configurations. Both AArch64
 builds each pass 77 guest comparisons and 138 JIT units with one expected
 skip per SIMD configuration. Kernel integration checks are tracked below.
 
+## Memory arithmetic
+
+Unlocked memory-destination ALU and TEST, including immediate operands,
+now use decoded operations and the shared JIT memory paths at every
+integer width. Register-destination memory-source arithmetic also accepts
+bytes and words, including AH..BH and REX byte registers. Locked operations
+retain the existing serialized reference path. The 16-byte operation
+format is retained: immediate forms pack the raw disp32 and imm32 together,
+then reconstruct RIP/EIP-relative addresses at execution or emission time.
+SIB, address-size truncation, partial registers and FS retain their existing
+address and register rules.
+
+The JIT loads the operand and completes write protection checks before
+changing flags or registers. CMP/TEST require only read access. A temporary
+value destination reuses the register ALU's exact lazy flag formulas;
+address-check scratch locals cannot overwrite that value. Code writes
+retain the shared code-store handback and completed-store invalidation.
+Differentials cover aliases, all widths, group immediates, signed
+displacements, relative addressing, partial writes, memory/segment faults,
+alignment, noncanonical warm translations and self-modifying code.
+
+The stronger fault checks found an existing reference error: an ALU
+read-modify-write fault in its read phase reported a read access. Physical
+execution reports a write fault, including when the second page is absent.
+The old kernel's fault error code was 4 instead of 6 in the added cases;
+the rebuilt kernel matches the physical CPU. The correction changes only
+that fault classification, retaining the address, flags, retirement and
+exception-validation order. CMP/TEST and register-destination reads retain
+read faults. Explicit read/write fault assertions fail before this fix and
+pass afterward in both guest modes and both SIMD configurations.
+
+The added physical fault cases also exercise simultaneous page and
+alignment faults. Intel SDM volume 3A, section 6.9, permits processors to
+order exceptions within one priority class differently. Their raw outcomes
+are retained on stderr; the physical comparison checks a permitted fault,
+the precise instruction, preserved flags and unchanged memory. Separate
+tier/JIT differentials require the reference executor's exact choice and
+metadata, including these coincident faults. The existing audit tests are
+unchanged. See
+[Intel's priority classes](https://www.intel.it/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-3a-part-1-manual.pdf#page=194).
+
+A statistics/inspector CoreMark 3000 run reduces generic executions from
+36,095,145 before memory arithmetic to 9,466,328. Crossing instructions
+still take 4,709,927 reference steps. The two largest remaining generic
+families are byte SHR with an immediate count (5,255,971) and count one
+(875,980). Profiler samples still expose generic dispatch and decoding.
+These counts guide the next investigation; the run's timings are excluded
+because application diagnostics ran concurrently. An isolated timing
+comparison for memory arithmetic remains outstanding.
+
 ## Correctness evidence and remaining limits
 
 2026-12-01, the same physical host and Node 24.21.0:
 
 - Normal and atomics x86 builds: 210 physical guest comparisons each;
-  56 Wasm JIT unit tests each with SIMD enabled and disabled, no failures.
+  61 Wasm JIT unit tests each with SIMD enabled and disabled after memory
+  arithmetic, no failures.
 - Normal and atomics AArch64 builds: 77 guest comparisons each against
   qemu-aarch64; 138 Wasm JIT units pass with one expected skip per SIMD
   configuration. Native unit/fuzz and import checks also pass.
@@ -364,18 +415,18 @@ skip per SIMD configuration. Kernel integration checks are tracked below.
   Physical VEX audit: 50,688 combinations over 99 forms, no mismatches.
   Regenerating the inventory after scalar FP changes produces identical
   representatives; dispatch and physical VEX checks still have zero errors.
-- The rebuilt scalar-FP kernel matrix passes 77/79. All code-coherence,
-  atomic, mixed-ISA and fault checks pass. Two x86 repeated cases, on two
-  and four CPUs, fail the wakeup-placement assertion: all 60 wakeups keep
-  the sleeper on the busy CPU, with no incorrect read results. The earlier
-  modified matrix passed 76/79 with three four-CPU placement failures.
-  An original-kernel control passed 79/79; that control alone does not
-  prove these intermittent failures unrelated. They remain unresolved.
-- UP JIT/no-JIT and SMP no-JIT shadow-stack audits pass after scalar FP,
-  checking 14,643 UP or 15,058 SMP stack assignments. The SMP JIT audit
-  stops at the same wakeup-placement assertion in `kwtest-x86_64`, with
-  no stack-overflow report; its remaining four workloads are not counted
-  as passing. Earlier binaries passed all four complete audits.
+- The rebuilt memory-arithmetic kernel matrix passes 79/79, including the
+  stronger native fault comparisons. The preceding scalar-FP matrix passed
+  77/79: two x86 repeated cases, on two/four CPUs, failed wakeup placement
+  with all 60 wakeups on the busy CPU and no incorrect read results. An
+  earlier modified matrix passed 76/79 with three four-CPU placement
+  failures. Retain those failures: passing the latest matrix does not
+  establish their cause or eliminate the placement limitation.
+- All four UP/SMP JIT/no-JIT shadow-stack audits pass after memory
+  arithmetic, checking 14,643 UP or 15,058 SMP stack assignments and five
+  workloads per configuration. The preceding scalar-FP SMP JIT audit
+  stopped at a placement assertion, without a stack-overflow report; that
+  incomplete run remains retained.
   All five rebuilt kernel patch/lowering/bundle checks pass. Disposable
   amd64 Alpine SSH and 12 Python comparisons per configuration pass on
   one/two CPUs, JIT and no JIT, after the scalar change.

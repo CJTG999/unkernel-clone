@@ -32,20 +32,32 @@ static struct result name##_m(uintptr_t a,uint8_t b,uintptr_t carry){ \
     __asm__ volatile(STACK_DOWN BIT_CARRY insn " %2,%b0; " SAVE_FLAGS STACK_UP \
         : "+a"(a),"=&r"(flags) : "m"(source8),"r"(carry) : "cc","memory"); \
     return (struct result){a,flags & mask}; \
+} \
+static struct result name##_d(uintptr_t a,uint8_t b,uintptr_t carry){ \
+    uintptr_t flags; source8=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " %b2,%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(source8),"=&r"(flags) : "q"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){(a & ~(uintptr_t)255) | source8,flags & mask}; \
+} \
+static struct result name##_i(uintptr_t a,uint8_t b,uintptr_t carry){ \
+    uintptr_t flags; source8=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " $-127,%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(source8),"=&r"(flags) : "q"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){(a & ~(uintptr_t)255) | source8,flags & mask}; \
 }
 BYTE(add,"addb",0x8d5) BYTE(adc,"adcb",0x8d5) BYTE(sub,"subb",0x8d5) BYTE(sbb,"sbbb",0x8d5)
 BYTE(cmp,"cmpb",0x8d5) BYTE(and,"andb",0x8c5) BYTE(or,"orb",0x8c5) BYTE(xor,"xorb",0x8c5) BYTE(test,"testb",0x8c5)
 
 static uint64_t mix(uint64_t hash,uint64_t value){return (hash ^ value)*UINT64_C(0x100000001b3);}
 static const struct {const char *name;byte_op fn;} cases[]={
-#define ENTRY(name) {#name "/r",name##_r},{#name "/m",name##_m},
+#define ENTRY(name) {#name "/r",name##_r},{#name "/m",name##_m},{#name "/d",name##_d},{#name "/i",name##_i},
     ENTRY(add) ENTRY(adc) ENTRY(sub) ENTRY(sbb) ENTRY(cmp) ENTRY(and) ENTRY(or) ENTRY(xor) ENTRY(test)
 #undef ENTRY
 };
 
 static uintptr_t wide_source;
 typedef struct result (*wide_op)(uintptr_t,uintptr_t,uintptr_t);
-#define WIDE(name,insn,mod,mask) \
+#define WIDE(name,insn,mod,imm,mask) \
 static struct result name##_r(uintptr_t a,uintptr_t b,uintptr_t carry){ \
     uintptr_t flags; \
     __asm__ volatile(STACK_DOWN BIT_CARRY insn " %" mod "2,%" mod "0; " SAVE_FLAGS STACK_UP \
@@ -57,15 +69,33 @@ static struct result name##_m(uintptr_t a,uintptr_t b,uintptr_t carry){ \
     __asm__ volatile(STACK_DOWN BIT_CARRY insn " %2,%" mod "0; " SAVE_FLAGS STACK_UP \
         : "+a"(a),"=&r"(flags) : "m"(wide_source),"r"(carry) : "cc","memory"); \
     return (struct result){a,flags & mask}; \
+} \
+static struct result name##_d(uintptr_t a,uintptr_t b,uintptr_t carry){ \
+    uintptr_t flags; wide_source=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " %" mod "2,%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(wide_source),"=&r"(flags) : "r"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){wide_source,flags & mask}; \
+} \
+static struct result name##_i(uintptr_t a,uintptr_t b,uintptr_t carry){ \
+    uintptr_t flags; wide_source=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " $" imm ",%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(wide_source),"=&r"(flags) : "r"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){wide_source,flags & mask}; \
+} \
+static struct result name##_s(uintptr_t a,uintptr_t b,uintptr_t carry){ \
+    uintptr_t flags; wide_source=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " $-127,%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(wide_source),"=&r"(flags) : "r"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){wide_source,flags & mask}; \
 }
-#define WIDTH(suf,mod) \
-WIDE(add##suf,"add" #suf,mod,0x8d5) WIDE(adc##suf,"adc" #suf,mod,0x8d5) \
-WIDE(sub##suf,"sub" #suf,mod,0x8d5) WIDE(sbb##suf,"sbb" #suf,mod,0x8d5) \
-WIDE(cmp##suf,"cmp" #suf,mod,0x8d5) WIDE(and##suf,"and" #suf,mod,0x8c5) \
-WIDE(or##suf,"or" #suf,mod,0x8c5) WIDE(xor##suf,"xor" #suf,mod,0x8c5) WIDE(test##suf,"test" #suf,mod,0x8c5)
-WIDTH(w,"w") WIDTH(l,"k")
+#define WIDTH(suf,mod,imm) \
+WIDE(add##suf,"add" #suf,mod,imm,0x8d5) WIDE(adc##suf,"adc" #suf,mod,imm,0x8d5) \
+WIDE(sub##suf,"sub" #suf,mod,imm,0x8d5) WIDE(sbb##suf,"sbb" #suf,mod,imm,0x8d5) \
+WIDE(cmp##suf,"cmp" #suf,mod,imm,0x8d5) WIDE(and##suf,"and" #suf,mod,imm,0x8c5) \
+WIDE(or##suf,"or" #suf,mod,imm,0x8c5) WIDE(xor##suf,"xor" #suf,mod,imm,0x8c5) WIDE(test##suf,"test" #suf,mod,imm,0x8c5)
+WIDTH(w,"w","0x1234") WIDTH(l,"k","0x7f001234")
 #ifdef __x86_64__
-WIDTH(q,"q")
+WIDTH(q,"q","0x7f001234")
 #define SET_FLAGS "pushq %3; popfq; "
 #else
 #define SET_FLAGS "pushl %3; popfl; "
@@ -85,7 +115,7 @@ SHIFTS(w,"w") SHIFTS(l,"k")
 SHIFTS(q,"q")
 #endif
 static const struct {const char *name;wide_op fn;unsigned bits;} wide_cases[]={
-#define ENTRY(name,bits) {#name "/r",name##_r,bits},{#name "/m",name##_m,bits},
+#define ENTRY(name,bits) {#name "/r",name##_r,bits},{#name "/m",name##_m,bits},{#name "/d",name##_d,bits},{#name "/i",name##_i,bits},{#name "/s",name##_s,bits},
 #define ENTRIES(suf,bits) ENTRY(add##suf,bits) ENTRY(adc##suf,bits) ENTRY(sub##suf,bits) ENTRY(sbb##suf,bits) ENTRY(cmp##suf,bits) ENTRY(and##suf,bits) ENTRY(or##suf,bits) ENTRY(xor##suf,bits) ENTRY(test##suf,bits)
     ENTRIES(w,16) ENTRIES(l,32)
 #ifdef __x86_64__

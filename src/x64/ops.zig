@@ -47,6 +47,7 @@ pub const H = enum(u8) {
     alu_m,
     jmp_m,
     call_m,
+    alu_mem,
 };
 
 pub const BitKind = enum(u8) {
@@ -208,6 +209,43 @@ fn encodeMem(insn: d.Insn, next_raw: u64, is_lea: bool) ?MemEnc {
     };
 }
 
+// Memory-destination ALU/TEST packs the register code and ALU kind into d.
+// aux keeps the normal index/FS fields, bit 6 selects TEST, and bit 7 an
+// immediate. Immediate forms pack raw disp32 and imm32 into the one slot;
+// resolve RIP/EIP-relative displacement only when constructing the address.
+fn aluMemEnc(insn: d.Insn, me: MemEnc, size: u8, kind: u8, reg: u8, immediate: ?u64, test_only: bool, off: u16) Dec {
+    const payload = if (immediate) |iv|
+        @as(u64, @as(u32, @truncate(@as(u64, @bitCast(insn.disp))))) | (@as(u64, @as(u32, @truncate(iv))) << 32)
+    else
+        me.disp;
+    return .{
+        .op = .{
+            .h = .alu_mem,
+            .d = reg | (kind << 5),
+            .e = me.e,
+            .sz = size,
+            .len = insn.len,
+            .aux = me.idx_seg | (if (test_only) @as(u8, 0x40) else 0) | (if (immediate != null) @as(u8, 0x80) else 0),
+            .off = off,
+            .imm = payload,
+        },
+        .ends = false,
+    };
+}
+
+pub fn aluMemAddress(o: Op, next_pc: u64, compat: bool) Op {
+    var address = o;
+    if ((o.aux & 0x80) != 0) {
+        address.imm = sextVal(@as(u32, @truncate(o.imm)), 32);
+        if (o.e & 0x1f == 17 and !compat) address.imm +%= next_pc;
+    }
+    return address;
+}
+
+pub fn aluMemImmediate(o: Op) u64 {
+    return sextVal(o.imm >> 32, 32);
+}
+
 /// add/sub/mul/div of opcode 58/5c/59/5e
 fn fpScalarKind(op: u8) u64 {
     return switch (op) {
@@ -354,12 +392,14 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = true,
                 };
             },
-            0x84, 0x85 => if (insn.isReg()) {
+            0x84, 0x85 => {
                 const size: u8 = if (insn.op == 0x84) 8 else insn.op_size;
-                return .{
+                if (insn.isReg()) return .{
                     .op = .{ .h = .test_rr, .d = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else insn.rmField(), .e = if (size == 8) gpr8Code(insn.regField(), insn.has_rex) else insn.regField(), .sz = size, .len = insn.len, .off = off },
                     .ends = false,
                 };
+                if (encodeMem(insn, next_raw, false)) |me|
+                    return aluMemEnc(insn, me, size, 4, if (size == 8) gpr8Code(insn.regField(), insn.has_rex) else insn.regField(), null, true, off);
             },
             0x88 => if (!insn.isReg()) {
                 if (encodeMem(insn, next_raw, false)) |me| {
@@ -466,15 +506,17 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     };
                 }
             },
-            0xf6, 0xf7 => if (insn.isReg()) {
+            0xf6, 0xf7 => {
                 const sub: u3 = @truncate((insn.modrm >> 3) & 7);
                 const size: u8 = if (insn.op == 0xf6) 8 else insn.op_size;
                 if (sub <= 1) {
-                    return .{
+                    if (insn.isReg()) return .{
                         .op = .{ .h = .test_ri, .d = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else insn.rmField(), .sz = size, .len = insn.len, .off = off, .imm = if (size == 64) sextVal(insn.imm, 32) else insn.imm },
                         .ends = false,
                     };
-                } else if ((sub == 2 or sub == 3) and (size == 32 or size == 64)) {
+                    if (encodeMem(insn, next_raw, false)) |me|
+                        return aluMemEnc(insn, me, size, 4, 0, insn.imm, true, off);
+                } else if (insn.isReg() and (sub == 2 or sub == 3) and (size == 32 or size == 64)) {
                     return .{
                         .op = .{ .h = .neg_not_r, .d = insn.rmField(), .sz = insn.op_size, .len = insn.len, .aux = @intFromBool(sub == 3), .off = off },
                         .ends = false,
@@ -551,9 +593,11 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                         .op = .{ .h = .alu_rr, .d = if (size == 8) gpr8Code(dst_r, insn.has_rex) else dst_r, .e = if (size == 8) gpr8Code(src_r, insn.has_rex) else src_r, .sz = size, .len = insn.len, .aux = opk, .off = off },
                         .ends = false,
                     };
-                } else if (to_reg and (size == 32 or size == 64)) {
-                    if (encodeMem(insn, next_raw, false)) |me| return .{
-                        .op = .{ .h = .alu_m, .d = @as(u8, insn.regField()) | (opk << 4), .e = me.e, .sz = insn.op_size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
+                } else if (encodeMem(insn, next_raw, false)) |me| {
+                    const reg = if (size == 8) gpr8Code(insn.regField(), insn.has_rex) else @as(u8, insn.regField());
+                    if (!to_reg) return aluMemEnc(insn, me, size, opk, reg, null, false, off);
+                    return .{
+                        .op = .{ .h = .alu_m, .d = reg | (opk << 5), .e = me.e, .sz = size, .len = insn.len, .aux = me.idx_seg, .off = off, .imm = me.disp },
                         .ends = false,
                     };
                 }
@@ -566,14 +610,16 @@ pub fn decode(insn: d.Insn, pc: u64, off: u16, raw_off: u16, isa: u64) Dec {
                     .ends = false,
                 };
             },
-            0x80, 0x81, 0x82, 0x83 => if (insn.isReg()) {
+            0x80, 0x81, 0x82, 0x83 => {
                 const size: u8 = if (insn.op == 0x80 or insn.op == 0x82) 8 else insn.op_size;
                 const opk: u8 = @truncate((insn.modrm >> 3) & 7);
                 const iv: u64 = if (insn.op == 0x83) sextVal(insn.imm, 8) else sextVal(insn.imm, 32);
-                return .{
+                if (insn.isReg()) return .{
                     .op = .{ .h = .alu_ri, .d = if (size == 8) gpr8Code(insn.rmField(), insn.has_rex) else insn.rmField(), .sz = size, .len = insn.len, .aux = opk, .off = off, .imm = iv },
                     .ends = false,
                 };
+                if (encodeMem(insn, next_raw, false)) |me|
+                    return aluMemEnc(insn, me, size, opk, 0, iv, false, off);
             },
             else => {},
         }

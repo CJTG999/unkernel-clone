@@ -1455,6 +1455,270 @@ test "x64 jit: narrow lazy ALU conditions and carry chains" {
     }
 }
 
+test "x64 jit: memory ALU and TEST preserve widths, high bytes and carry" {
+    const values = [_]u64{ 0, 1, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff, 0x8000_0000, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff };
+    const Form = enum { mem_reg, reg_mem, immediate, short_immediate, test_reg, test_immediate };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const initial = ms[0].regs;
+        for (&ms) |*m| m.mapData(0x20000, 1, PTE_R | PTE_W);
+        for ([_]u8{ 8, 16, 32, 64 }) |width| {
+            if (compat and width == 64) continue;
+            for (std.enums.values(Form)) |form| for (0..8) |operation| {
+                if ((form == .test_reg or form == .test_immediate) and operation != 0) continue;
+                if (form == .short_immediate and width == 8) continue;
+                for ([_]u64{ 0, 1, 0x81, 0xffff_ffff_ffff_ffff }) |rhs| {
+                    var code: [32]u8 = undefined;
+                    var n: usize = 0;
+                    if (width == 16) {
+                        code[n] = 0x66;
+                        n += 1;
+                    }
+                    if (width == 64) {
+                        code[n] = 0x48;
+                        n += 1;
+                    }
+                    const reg: u8 = if (width == 8) 4 else 1; // AH, or CX/ECX/RCX
+                    const op: u8 = @intCast(operation << 3);
+                    const wide: u8 = @intFromBool(width != 8);
+                    const immediate = form == .immediate or form == .short_immediate or form == .test_immediate;
+                    code[n] = switch (form) {
+                        .mem_reg => op | wide,
+                        .reg_mem => op | wide | 2,
+                        .immediate => 0x80 | wide,
+                        .short_immediate => 0x83,
+                        .test_reg => 0x84 | wide,
+                        .test_immediate => 0xf6 | wide,
+                    };
+                    code[n + 1] = 0x47 | (if (immediate) (if (form == .test_immediate) @as(u8, 0) else op) else reg << 3);
+                    code[n + 2] = 8; // [rdi+8]
+                    n += 3;
+                    if (immediate) {
+                        const bytes: usize = if (width == 8 or form == .short_immediate) 1 else if (width == 16) 2 else 4;
+                        for (0..bytes) |i| code[n + i] = @truncate(rhs >> @as(u6, @intCast(i * 8)));
+                        n += bytes;
+                    }
+                    code[n] = 0xcc;
+                    n += 1;
+                    for (&ms) |*m| m.code(0x10000, code[0..n]);
+                    const key = @as(u64, 0x10000) | (@as(u64, @intFromBool(compat)) << 63);
+                    const block = try ms[0].cpu.lookupIn(tier.Blocks, key);
+                    const decoded = ms[0].cpu.opArena(@import("../ops.zig").Op)[ms[0].cpu.opIndex(block.op)];
+                    try t.expectEqual(if (form == .reg_mem) @import("../ops.zig").H.alu_m else .alu_mem, decoded.h);
+                    for (values) |lhs| for ([_]u64{ 0x202, 0xad7 }) |flags| {
+                        for (&ms) |*m| {
+                            m.regs = initial;
+                            m.regs.rip = 0x10000;
+                            m.regs.rflags = flags;
+                            m.regs.gpr[state.RDI] = 0x20000;
+                            m.regs.gpr[state.RAX] = 0x1234_5678_abcd_00ef | ((rhs & 0xff) << 8);
+                            m.regs.gpr[state.RCX] = rhs;
+                            const data = m.bytes((m.slot(0x20000).* >> 10) << 12);
+                            @memset(data, 0xa5);
+                            std.mem.writeInt(u64, data[8..16], lhs, .little);
+                        }
+                        const a = ms[0].run(100);
+                        const b = ms[1].runRef(100);
+                        expectEqMachines(&ms[0], &ms[1], a, b) catch |err| {
+                            std.debug.print("memory ALU compat={} width={} form={s} op={} lhs={x} rhs={x} flags={x}\n", .{ compat, width, @tagName(form), operation, lhs, rhs, flags });
+                            return err;
+                        };
+                    };
+                }
+            };
+        }
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    }
+}
+
+test "x64 jit: memory ALU faults preserve preceding lazy flags and all bytes" {
+    for ([_]bool{ false, true }) |compat| for ([_]u8{ 8, 16, 32, 64 }) |width| {
+        if (compat and width == 64) continue;
+        for (0..9) |operation| for ([_]bool{ false, true }) |immediate| for (0..12) |scenario| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                const high = scenario == 10 and !compat;
+                const base: u64 = if (high) 0x0000_8000_0000_0000 else 0x20000;
+                const data = m.mapPage(base, PTE_R | PTE_W);
+                @memset(data, 0x81);
+                if (scenario == 4 or scenario == 5) {
+                    const next = m.mapPage(base + 4096, PTE_R | (if (scenario == 5) PTE_W else 0));
+                    @memset(next, 0x7f);
+                }
+                if (scenario == 1 or scenario == 7) m.slot(base).* &= ~PTE_W;
+                const stack = scenario == 8 or scenario == 11;
+                var code: [32]u8 = undefined;
+                code[0..2].* = .{ 0x01, 0xda }; // lazy ADD flags must survive any later fault
+                var n: usize = 2;
+                if (width == 16) {
+                    code[n] = 0x66;
+                    n += 1;
+                }
+                if (width == 64) {
+                    code[n] = 0x48;
+                    n += 1;
+                }
+                const wide: u8 = @intFromBool(width != 8);
+                const test_only = operation == 8;
+                code[n] = if (test_only) (if (immediate) @as(u8, 0xf6) else 0x84) | wide else if (immediate) 0x80 | wide else @as(u8, @intCast(operation << 3)) | wide;
+                code[n + 1] = (if (stack) @as(u8, 0x45) else 0x47) | (if (immediate) (if (test_only) @as(u8, 0) else @as(u8, @intCast(operation << 3))) else 8);
+                code[n + 2] = 0; // [rbp+0] selects SS; [rdi+0] selects DS
+                n += 3;
+                if (immediate) {
+                    const bytes: usize = if (width == 8) 1 else if (width == 16) 2 else 4;
+                    @memset(code[n..][0..bytes], 0xff);
+                    n += bytes;
+                }
+                code[n] = 0xcc;
+                m.code(0x10000, code[0 .. n + 1]);
+                const addr = base + switch (scenario) {
+                    2 => @as(u64, 4096),
+                    3, 4, 5 => 4095,
+                    6, 7 => 1,
+                    else => 0,
+                };
+                m.regs.rip = 0x10000;
+                m.regs.rflags = 0xad7 | (if (scenario == 6 or scenario == 7) @as(u64, 0x40000) else 0);
+                m.regs.gpr[state.RDI] = addr;
+                m.regs.gpr[state.RBP] = addr;
+                m.regs.gpr[state.RBX] = 0xffff_ffff;
+                m.regs.gpr[state.RDX] = 1;
+                m.regs.gpr[state.RCX] = 0xffff_ffff_ffff_ffff;
+                if (compat and scenario == 8) m.regs.seg_attr[2] &= ~@as(u32, 0x200);
+                if (compat and scenario == 9) m.regs.seg_limit[3] = 0x1ffff;
+                if (compat and scenario == 11) m.regs.seg_attr[2] = 0;
+                if (high) _ = try m.cpu.load(u64, base); // A64-valid, x86-noncanonical warm translation
+            }
+            const a = ms[0].run(100);
+            const b = ms[1].runRef(100);
+            expectEqMachines(&ms[0], &ms[1], a, b) catch |err| {
+                std.debug.print("memory ALU fault compat={} width={} op={} immediate={} scenario={}\n", .{ compat, width, operation, immediate, scenario });
+                return err;
+            };
+            if (a == kw.KW_EV_FAULT) {
+                const expected: u32 = if (operation < 7) kw.KW_ACCESS_WRITE else kw.KW_ACCESS_READ;
+                try t.expectEqual(expected, ms[0].cpu.ev.access);
+                try t.expectEqual(expected, ms[1].cpu.ev.access);
+            }
+            if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        };
+    };
+}
+
+test "x64 jit: ALU read-modify-write page faults report write access" {
+    const cases = [_]struct { bytes: []const u8, writing: bool }{
+        .{ .bytes = &.{ 0x01, 0x07 }, .writing = true },
+        .{ .bytes = &.{ 0x10, 0x07 }, .writing = true },
+        .{ .bytes = &.{ 0x66, 0x19, 0x07 }, .writing = true },
+        .{ .bytes = &.{ 0x83, 0x07, 1 }, .writing = true },
+        .{ .bytes = &.{ 0xf0, 0x83, 0x07, 1 }, .writing = true },
+        .{ .bytes = &.{ 0xf0, 0x11, 0x07 }, .writing = true },
+        .{ .bytes = &.{ 0x03, 0x07 }, .writing = false },
+        .{ .bytes = &.{ 0x39, 0x07 }, .writing = false },
+        .{ .bytes = &.{ 0x83, 0x3f, 1 }, .writing = false },
+        .{ .bytes = &.{ 0xf7, 0x07, 1, 0, 0, 0 }, .writing = false },
+    };
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |reference| for (cases) |tc| for ([_]bool{ false, true }) |cross_page| {
+        // A byte operand cannot cross a page; use the wholly absent case.
+        if (cross_page and tc.bytes[0] == 0x10) continue;
+        var m = try Machine.init(t.allocator, compat);
+        defer m.deinit();
+        if (cross_page) m.mapData(0x20000, 1, PTE_R | PTE_W);
+        m.code(0x10000, tc.bytes);
+        m.regs.rip = 0x10000;
+        m.regs.rflags = 0xad7;
+        m.regs.gpr[state.RDI] = if (cross_page) 0x20fff else 0x20000;
+        const before = m.regs;
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), if (reference) m.runRef(1) else m.run(1));
+        try t.expectEqual(@as(u32, if (tc.writing) kw.KW_ACCESS_WRITE else kw.KW_ACCESS_READ), m.cpu.ev.access);
+        try t.expectEqual(@as(u64, if (cross_page) 0x21000 else 0x20000), m.cpu.ev.addr);
+        try t.expectEqualDeep(before, m.regs);
+        try t.expectEqual(@as(u64, 0), m.cpu.icount);
+    };
+}
+
+test "x64 jit: memory ALU addressing preserves relative PCs, aliases and signed immediates" {
+    const Op = @import("../ops.zig").Op;
+    const H = @import("../ops.zig").H;
+    const cases = [_]struct { bytes: []const u8, pc: u64 = 0x10000, base: u64 = 0x1fff8, compat: ?bool = null, fs: u64 = 0, kind: H = .alu_mem }{
+        .{ .bytes = &.{ 0x83, 0x05, 0xf9, 0xff, 0x00, 0x00, 0x81 }, .compat = false }, // positive RIP displacement
+        .{ .bytes = &.{ 0x83, 0x05, 0xf9, 0xff, 0xfe, 0xff, 0x81 }, .pc = 0x30000, .compat = false },
+        .{ .bytes = &.{ 0x83, 0x05, 0x00, 0x00, 0x02, 0x00, 0x81 }, .compat = true }, // absolute disp32
+        .{ .bytes = &.{ 0x83, 0x05, 0x00, 0x00, 0x02, 0x00, 0x81 }, .pc = 0xffff_fff0, .compat = true },
+        .{ .bytes = &.{ 0x81, 0x84, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x80 } }, // base + index*4, imm32
+        .{ .bytes = &.{ 0x48, 0x81, 0x84, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x80 }, .compat = false }, // sign-extended imm32
+        .{ .bytes = &.{ 0x81, 0x04, 0x25, 0x00, 0x00, 0x02, 0x00, 0xff, 0xff, 0xff, 0xff } }, // no-base SIB
+        .{ .bytes = &.{ 0x67, 0x83, 0x47, 0x08, 0x81 }, .base = 0xffff_ffff_0001_fff8, .compat = false },
+        .{ .bytes = &.{ 0x67, 0x83, 0x05, 0xf8, 0xff, 0x00, 0x00, 0x81 }, .compat = false }, // EIP-relative
+        .{ .bytes = &.{ 0x64, 0x83, 0x47, 0xf8, 0x81 }, .base = 0x10008, .fs = 0x10000, .compat = false },
+        .{ .bytes = &.{ 0x00, 0x67, 0x08 } }, // AH
+        .{ .bytes = &.{ 0x40, 0x00, 0x67, 0x08 }, .compat = false }, // SPL with REX
+        .{ .bytes = &.{ 0x01, 0x7f, 0x08 } }, // source aliases address base
+        .{ .bytes = &.{ 0x03, 0x7f, 0x08 }, .kind = .alu_m }, // destination aliases address base
+        .{ .bytes = &.{ 0x66, 0x3b, 0x7f, 0x08 }, .kind = .alu_m },
+        .{ .bytes = &.{ 0xf0, 0x83, 0x47, 0x08, 0x01 }, .kind = .generic }, // LOCK retains reference serialization
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |tc| {
+        if (tc.compat != null and tc.compat.? != compat) continue;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            const data = m.mapPage(0x20000, PTE_R | PTE_W);
+            std.mem.writeInt(u64, data[0..8], 0x8000_0000_ffff_ffff, .little);
+            m.code(tc.pc, tc.bytes);
+            m.code(tc.pc + tc.bytes.len, &.{0xcc});
+            m.regs.rip = tc.pc;
+            m.regs.rflags = 0xad7;
+            m.regs.gpr[state.RAX] = 0x1234_5678_abcd_80ef;
+            m.regs.gpr[state.RDI] = tc.base;
+            m.regs.gpr[state.RCX] = 2;
+            m.regs.gpr[state.RSP] = 0x1234_80;
+            m.regs.fs_base = tc.fs;
+        }
+        const block = try ms[0].cpu.lookupIn(tier.Blocks, tc.pc | (@as(u64, @intFromBool(compat)) << 63));
+        const decoded = ms[0].cpu.opArena(Op)[ms[0].cpu.opIndex(block.op)];
+        try t.expectEqual(tc.kind, decoded.h);
+        const a = ms[0].run(100);
+        const b = ms[1].runRef(100);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    };
+}
+
+test "x64 jit: memory ALU code writes end the current block and invalidate cached targets" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |same_block| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            if (same_block) {
+                m.code(0x10000, &.{ 0x80, 0x07, 0x01, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xcc });
+                m.slot(0x10000).* |= PTE_W;
+                m.regs.gpr[state.RDI] = 0x10004;
+            } else {
+                m.code(0x18000, &.{ 0xb8, 0x01, 0x00, 0x00, 0x00, 0xcc });
+                m.slot(0x18000).* |= PTE_W;
+                m.code(0x10000, &.{ 0x80, 0x07, 0x01, 0xe9, 0xf8, 0x7f, 0x00, 0x00 });
+                m.regs.gpr[state.RDI] = 0x18001;
+            }
+            m.regs.rflags = 0xad7;
+        }
+        if (!same_block) {
+            for (&ms) |*m| m.regs.rip = 0x18000;
+            const a = ms[0].run(100);
+            const b = ms[1].runRef(100);
+            try expectEqMachines(&ms[0], &ms[1], a, b);
+        }
+        for (&ms) |*m| m.regs.rip = 0x10000;
+        const a = ms[0].run(100);
+        const b = ms[1].runRef(100);
+        try expectEqMachines(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u64, 2), ms[0].regs.gpr[state.RAX]);
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    };
+}
+
 test "x64 jit: memory-source ALU preserves aliases, carry and fault state" {
     for ([_]bool{ false, true }) |compat| for ([_]u8{ 32, 64 }) |width| {
         if (compat and width == 64) continue;

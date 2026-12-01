@@ -492,7 +492,34 @@ fn exactCond(e: *Emit, cc: u4) void {
     if ((cc & 1) != 0) e.op(W.i32_eqz);
 }
 
+const AluDest = union(enum) { gpr: u8, value: u32 };
+
+fn getAluDest(e: *Emit, dst: AluDest, size: u8) void {
+    switch (dst) {
+        .gpr => |reg| getSized(e, reg, size),
+        // Memory operands have already been loaded at their actual width.
+        .value => |local| e.get(local),
+    }
+}
+
+fn setAluDest(e: *Emit, dst: AluDest, size: u8) void {
+    switch (dst) {
+        .gpr => |reg| cm.setGprSized(e, reg, size),
+        .value => |local| e.set(local),
+    }
+}
+
 pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_reg: u32) void {
+    emitAluDest(e, opk, size, .{ .gpr = dst_reg }, rhs_imm, rhs_reg);
+}
+
+/// Update a loaded value and the same precise lazy flags as a register ALU.
+/// The caller must finish all faulting access checks before calling this.
+pub fn emitAluValue(e: *Emit, opk: u3, size: u8, value: u32, rhs_imm: ?u64, rhs_reg: u32) void {
+    emitAluDest(e, opk, size, .{ .value = value }, rhs_imm, rhs_reg);
+}
+
+fn emitAluDest(e: *Emit, opk: u3, size: u8, dst: AluDest, rhs_imm: ?u64, rhs_reg: u32) void {
     const getRhs = struct {
         fn f(em: *Emit, imm: ?u64, local: u32, bits: u8) void {
             if (imm) |iv| em.k64(iv & widthMask(bits)) else {
@@ -507,7 +534,7 @@ pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_
 
     switch (opk) {
         0 => {
-            getSized(e, dst_reg, size);
+            getAluDest(e, dst, size);
             e.set(l_lhs);
             getRhs(e, rhs_imm, rhs_reg, size);
             e.set(l_rhs);
@@ -519,21 +546,21 @@ pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_
                 e.op(W.i64_and);
             }
             e.tee(l_res);
-            cm.setGprSized(e, dst_reg, size);
+            setAluDest(e, dst, size);
             e.x.alu.kind = aluKind(.add, size);
             e.x.alu.cf_kept = false;
         },
         1, 4, 6 => {
-            getSized(e, dst_reg, size);
+            getAluDest(e, dst, size);
             getRhs(e, rhs_imm, rhs_reg, size);
             e.op(if (opk == 1) W.i64_or else if (opk == 4) W.i64_and else W.i64_xor);
             e.tee(l_res);
-            cm.setGprSized(e, dst_reg, size);
+            setAluDest(e, dst, size);
             e.x.alu.kind = aluKind(.logic, size);
             e.x.alu.cf_kept = false;
         },
         5, 7 => {
-            getSized(e, dst_reg, size);
+            getAluDest(e, dst, size);
             e.set(l_lhs);
             getRhs(e, rhs_imm, rhs_reg, size);
             e.set(l_rhs);
@@ -546,7 +573,7 @@ pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_
             }
             if (opk == 5) {
                 e.tee(l_res);
-                cm.setGprSized(e, dst_reg, size);
+                setAluDest(e, dst, size);
             } else {
                 e.set(l_res);
             }
@@ -557,7 +584,7 @@ pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_
             pushCf(e);
             e.op(W.i64_ext_u);
             e.set(l_cf);
-            getSized(e, dst_reg, size);
+            getAluDest(e, dst, size);
             e.set(l_lhs);
             getRhs(e, rhs_imm, rhs_reg, size);
             e.set(l_rhs);
@@ -597,7 +624,7 @@ pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_
                 e.op(W.i64_and);
             }
             e.tee(l_res);
-            cm.setGprSized(e, dst_reg, size);
+            setAluDest(e, dst, size);
             e.x.alu.kind = aluKind(.add, size);
             e.x.alu.cf_kept = true;
         },
@@ -605,7 +632,7 @@ pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_
             pushCf(e);
             e.op(W.i64_ext_u);
             e.set(l_cf);
-            getSized(e, dst_reg, size);
+            getAluDest(e, dst, size);
             e.set(l_lhs);
             getRhs(e, rhs_imm, rhs_reg, size);
             e.set(l_rhs);
@@ -621,7 +648,7 @@ pub fn emitAluCore(e: *Emit, opk: u3, size: u8, dst_reg: u8, rhs_imm: ?u64, rhs_
                 e.op(W.i64_and);
             }
             e.tee(l_res);
-            cm.setGprSized(e, dst_reg, size);
+            setAluDest(e, dst, size);
 
             e.get(cm.l_rflags);
             e.k64(~@as(u64, state.CF));

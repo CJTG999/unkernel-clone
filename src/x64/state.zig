@@ -370,6 +370,14 @@ pub inline fn readMem(s: St, comptime T: type, va: u64) Error!T {
     return s.m.load(T, mva);
 }
 
+/// A read belonging to a read-modify-write operand is a write access for
+/// page-fault reporting, even when the fault prevents the read completing.
+/// Keep the original address, validation order and non-paging exceptions.
+pub fn rmwReadError(s: St, err: Error) Error {
+    if (err == error.PageFault) s.m.priv.fault_access = @intFromEnum(core.Access.write);
+    return err;
+}
+
 pub inline fn writeMem(s: St, comptime T: type, va: u64, v: T) Error!void {
     try checkSegmentAccess(s, va, @sizeOf(T), true);
     const mva = try checkAccessRange(s, va, @sizeOf(T));
