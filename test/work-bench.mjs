@@ -200,6 +200,28 @@ function report(result, detail) {
 				console.log(`| ${row} | ${b.name} | ${v.join(" | ")} |`);
 			});
 		}
+		// The block cache: decodes by what the table way held, countdown lost, code-page marks.
+		const ck = ["dec evict", "dec gone", "lost drop M", "by compiled", "its lost M", "both compiled", "halved lost M",
+			"code stores", "hits", "mark evictions", "retired", "full sets/marked pages per reset", "compiled per reset"];
+		console.log(`\nBlock cache (medians over boots): decodes into a way that held another block / the same block's discarded ops;` +
+			` countdown progress lost to table replacement (M instructions), of it when the other way was compiled, both ways compiled,` +
+			` progress the survivor's halving took; stores that took the code-page path, of them hits on a marked chunk, marks evicted from a full set,` +
+			` exec-TLB entries retired by both; full mark sets, marked pages and compiled blocks per nursery reset`);
+		console.log(`| row | bundle | ${ck.join(" | ")} |`);
+		console.log(`| --- | --- | ${ck.map(() => "---:").join(" | ")} |`);
+		for (const row of tableRows) {
+			bundles.forEach((b, i) => {
+				const cs = counters[i].get(row)?.filter((c) => c.cache);
+				if (!cs?.length) return;
+				const m = (f) => median(cs.map(f));
+				const per = (f) => m((c) => f(c) / Math.max(c.nurseryResets, 1)).toFixed(0);
+				const v = [m((c) => c.dec.evict), m((c) => c.dec.gone), (m((c) => c.lost.drop) / 1e6).toFixed(1), m((c) => c.cache.vByCompiled),
+					(m((c) => c.cache.vByCompiledLost) / 1e6).toFixed(1), m((c) => c.cache.vBothCompiled), (m((c) => c.cache.vHalvedLost) / 1e6).toFixed(1),
+					m((c) => c.cache.csCalls), m((c) => c.cache.csHits), m((c) => c.cache.markEvictions), m((c) => c.cache.csRetired),
+					`${per((c) => c.cache.fullAtReset)}/${per((c) => c.cache.markedAtReset)}`, per((c) => c.cache.compiledAtReset)];
+				console.log(`| ${row} | ${b.name} | ${v.join(" | ")} |`);
+			});
+		}
 	}
 }
 
@@ -227,7 +249,7 @@ const NK = 192, OH = 11, JI = OH + NK, HB = JI + 1, HG = HB + 1 + NK, JX = HG + 
 /** The counters of one window (b - a) that explain a row's time. */
 function counters(a, b, ja, jb, raw) {
 	const d = b.words.map((x, i) => x - (a.words[i] ?? 0));
-	const w = (i) => d[i] ?? 0, jx = (i) => w(JX + i), ax = (i) => w(HG + i), ar = (i) => w(AR + i);
+	const w = (i) => d[i] ?? 0, jx = (i) => w(JX + i), ax = (i) => w(HG + i), ar = (i) => w(AR + i), gx = (i) => w(HB + 1 + 100 + i);
 	const insns = b.icount - a.icount;
 	const c = {
 		insns, jitInsns: w(JI), compiledPct: (w(JI) * 100) / Math.max(insns, 1), handbacks: w(HB),
@@ -244,6 +266,12 @@ function counters(a, b, ja, jb, raw) {
 		region: { hops: jx(15), stale: jx(16), stop: jx(17), out: jx(18), cross: jx(23) },
 		free: { grow: jx(59), exit_grow: jx(60), clock: jx(61), ring: jx(62), other: jx(63) },
 		jitCompiled: jb.compiled - ja.compiled, jitBytes: jb.bytes - ja.bytes, compileMs: jb.compileMs - ja.compileMs,
+		// Block-cache counters (kwemu.zig Gx, in JitStats.hb from 100) and arena snapshots at nursery resets (Ar).
+		cache: {
+			csCalls: gx(0), csHits: gx(1), markEvictions: gx(2), csRetired: gx(3), fullAtReset: gx(4), markedAtReset: gx(5),
+			vByCompiled: gx(6), vByCompiledLost: gx(7), vBothCompiled: gx(8), vHalved: gx(9), vHalvedLost: gx(10),
+			retireAll: gx(11), icInval: gx(12), cross15: gx(13), cross16: gx(14), cdHist: Array.from({ length: 20 }, (_, i) => gx(15 + i)), liveAtReset: ar(1), tenAtReset: ar(3), compiledAtReset: ar(13),
+		},
 	};
 	if (raw) c.words = d;
 	return c;

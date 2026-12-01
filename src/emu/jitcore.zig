@@ -390,11 +390,22 @@ pub inline fn newBlock(cpu: *Cpu) BlockState {
 pub fn victim(cpu: *Cpu, ways: *[2]Block, alt: u8) usize {
     const h0 = heatOf(cpu, &ways[0]);
     const h1 = heatOf(cpu, &ways[1]);
-    if (h0 == h1) return alt;
+    if (h0 == h1) {
+        if (kwemu.stats_on and h0 == std.math.maxInt(u32)) kwemu.gx(cpu, kwemu.Gx.v_both_compiled, 1);
+        return alt;
+    }
     const w: usize = @intFromBool(h1 < h0);
     const keep = &ways[1 - w];
     const s = keep.jx.st;
-    if (s != never and s < compiled) keep.jx.st = s + (cpu.priv.jit.threshold -| s) / 2;
+    if (kwemu.stats_on and s >= compiled and @min(h0, h1) != 0) {
+        kwemu.gx(cpu, kwemu.Gx.v_by_compiled, 1);
+        kwemu.gx(cpu, kwemu.Gx.v_by_compiled_lost, @min(h0, h1));
+    }
+    if (s != never and s < compiled) {
+        kwemu.gx(cpu, kwemu.Gx.v_halved, 1);
+        kwemu.gx(cpu, kwemu.Gx.v_halved_lost, (cpu.priv.jit.threshold -| s) / 2);
+        keep.jx.st = s + (cpu.priv.jit.threshold -| s) / 2;
+    }
     return w;
 }
 

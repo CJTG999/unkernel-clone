@@ -78,13 +78,15 @@ block is shaped is the ISA's (a64/tier.md).
   validated with. Flushes, `kw_set_pgd` and instruction-cache invalidation
   (A64 IC IVAU, `Cpu.icInvalidate`) retire generations. A stale block is
   revalidated (same pc, host address and raw bits) or re-decoded. Guest
-  stores are tracked exactly: pages holding code sit in a hashed filter
-  (4096 slots) with a 64-byte-chunk bitmap, and their write-TLB entries
-  carry `code_flag`, which sends stores to the slow path. A slot two pages
-  share is wild and marks every page hashing to it; the write TLB is
-  scanned only when a slot changes state. A store into a marked chunk
-  retires the page's generations and ends the block, so self-modifying
-  code takes effect at the next instruction. Code changed by another CPU:
+  stores are tracked exactly: pages holding code have a mark (host page
+  and a 64-byte-chunk bitmap; 4096 marks in sets of 8 ways), and their
+  write-TLB entries carry `code_flag`, which sends stores to the slow
+  path; the write TLB is scanned only when a page gets its first marked
+  chunk. A page that finds its set full takes the way of another page,
+  whose generations are retired, so its blocks revalidate (and mark again)
+  before they run. A store into a marked chunk retires the page's
+  generations and ends the block, so self-modifying code takes effect at
+  the next instruction. Code changed by another CPU:
   a64/tier.md, Coherence.
 - **Several CPUs** (an SMP kernel, kernel/smp.md): each CPU has its own
   `struct kw_cpu` on one shared memory, and code tracking is per kw_cpu.
