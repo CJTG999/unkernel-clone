@@ -562,6 +562,12 @@ pub const Machine = struct {
             if (words[3 * i] >> 32 == 3)
                 m.print(" {x}:{d}", .{ words[3 * i] & 0xffff_ffff, words[3 * i + 1] });
         }
+        m.print("\n[kwemu-cross]", .{});
+        for (0..256) |i| {
+            const tag = words[3 * i] >> 48;
+            if (tag == 4 or tag == 5)
+                m.print(" {s}@{x}:{d}", .{ if (tag == 5) "i386" else "x64", words[3 * i] & 0xffff_ffff_ffff, words[3 * i + 1] });
+        }
         m.print("\n", .{});
     }
 

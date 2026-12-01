@@ -18,12 +18,18 @@ const Regs = c.Regs;
 pub const max_block = 64;
 const page_mask: u64 = 0xfff;
 const key_compat_bit: u64 = 1 << 63;
+const cross_slots: usize = (@sizeOf(d.Insn) + @sizeOf(Op) - 1) / @sizeOf(Op);
 
 pub const Blocks = struct {
     /// x86 blocks have their own sets in the block cache (kwemu.blockSetFor).
     pub const x86 = true;
     pub const max_slots = max_block + 1 + 60;
     pub const LookupError = core.Error;
+
+    comptime {
+        std.debug.assert(2 + cross_slots <= max_slots);
+        std.debug.assert(@alignOf(d.Insn) <= @alignOf(kwemu.Slot));
+    }
 
     pub inline fn check(_: u64) LookupError!void {}
 
@@ -140,7 +146,12 @@ pub const Blocks = struct {
         for (0..n_words) |k| {
             dst_words[k] = std.mem.readInt(u32, raw_buf[k * 4 ..][0..4], .little);
         }
-        cpu.priv.ops_used += n + raw_slots;
+        const crossing = o[0].h == .step_cross;
+        // A crossing wrapper owns one op and one raw-fragment slot. Its
+        // decoded instruction is private nursery data, never a second
+        // dependency of the block's generation or compiled code.
+        if (crossing) crossInsn(cpu, start).len = 0;
+        cpu.priv.ops_used += n + raw_slots + if (crossing) cross_slots else 0;
         b.* = .{
             .pc = key,
             .tgen = 0,
@@ -153,6 +164,49 @@ pub const Blocks = struct {
         };
     }
 };
+
+fn crossInsn(cpu: *Cpu, at: usize) *d.Insn {
+    return @ptrCast(@alignCast(cpu.opArena(Op) + at + 2));
+}
+
+/// Validate bytes through current executable mappings on every use. In
+/// particular, the second page need not be marked as decoded code. Read
+/// the first fragment before translating the second page: changed prefixes
+/// can shorten the instruction or fault without fetching that page at all.
+fn crossMatches(s: c.St, pc: u64, insn: *const d.Insn) c.Error!bool {
+    const first = @min(@as(usize, insn.len), 4096 - @as(usize, @intCast(pc & page_mask)));
+    const host = try s.m.execHostOf(pc);
+    for (0..first) |k| {
+        if (Cpu.hostRead(u8, host + k) != insn.raw[k]) return false;
+    }
+    if (first < insn.len) {
+        const tail = try s.m.execHostOf(c.maskVa(s.r, pc +% first));
+        for (first..insn.len) |k| {
+            if (Cpu.hostRead(u8, tail + k - first) != insn.raw[k]) return false;
+        }
+    }
+    return true;
+}
+
+noinline fn stepCross(s: c.St, cached: *d.Insn) c.Error!c.Exit {
+    c.beginInstruction(s);
+    const pc = c.maskVa(s.r, s.r.rip);
+    _ = try c.checkAccessVa(s, pc);
+    if (cached.len == 0 or !try crossMatches(s, pc, cached)) {
+        cached.len = 0;
+        var reader: d.CpuReader = .{ .cpu = s.m, .pc = pc, .is_compat = s.r.is_compat != 0 };
+        cached.* = d.decode(&reader, s.r.is_compat != 0) catch |err| switch (err) {
+            error.PageFault => return error.PageFault,
+            error.TooLong => return c.gpf(s),
+            error.InvalidVex => return c.ill(s, 0),
+            error.CrossPage, error.GeneralProtection, error.StackSegment, error.AlignmentCheck => unreachable,
+        };
+    }
+    const next = c.maskVa(s.r, pc +% cached.len);
+    const result = try d.execInsn(s, cached.*, next);
+    if (result == .next) s.r.rip = next;
+    return result;
+}
 
 inline fn chunkBits(lo_off: u64, hi_off: u64) u64 {
     const lo: u6 = @intCast(lo_off >> 6);
@@ -283,7 +337,14 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         var first_op = arena + cpu.opIndex(blk.op);
         if (blk.ninsn > left or first_op[0].h == .step_cross) {
             kwemu.count(cpu, "single_steps", 1);
-            const e = d.step(s) catch |err| {
+            if (kwemu.stats_on and first_op[0].h == .step_cross) {
+                cpu.priv.stats.op_hist[@intFromEnum(ops.H.step_cross)] += 1;
+                opexec.countCrossStep(cpu, pc_va, regs.is_compat != 0);
+            }
+            const e = (if (first_op[0].h == .step_cross)
+                stepCross(s, crossInsn(cpu, cpu.opIndex(blk.op)))
+            else
+                d.step(s)) catch |err| {
                 cpu.finishSmc();
                 if (err != error.PageFault) {
                     _ = c.accessTrap(s, err);

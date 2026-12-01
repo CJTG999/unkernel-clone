@@ -1693,6 +1693,400 @@ test "x64 jit: compiled self-loop polls code epoch at back edge" {
     }
 }
 
+fn expectCrossStep(ms: *[2]Machine, budget: u64) !u32 {
+    const actual = ms[0].run(budget);
+    const reference = ms[1].runRef(budget);
+    try expectEqMachines(&ms[0], &ms[1], actual, reference);
+    try t.expectEqual(ms[1].cpu.ev.insn, ms[0].cpu.ev.insn);
+    try t.expectEqual(ms[1].cpu.budget, ms[0].cpu.budget);
+    if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    return actual;
+}
+
+fn crossRegs(m: *Machine, pc: u64) void {
+    const saved = m.regs;
+    m.regs = .{ .is_compat = saved.is_compat, .cs = saved.cs, .ss = saved.ss, .ds = saved.ds, .es = saved.es, .fs = saved.fs, .gs = saved.gs, .tls_base = saved.tls_base, .tls_limit = saved.tls_limit, .tls_flags = saved.tls_flags, .seg_base = saved.seg_base, .seg_limit = saved.seg_limit, .seg_attr = saved.seg_attr };
+    moveTestRegs(&m.regs);
+    m.regs.rip = pc;
+    m.regs.gpr[state.RAX] = 0x1234_5678;
+    m.regs.gpr[state.RCX] = 4;
+    m.regs.gpr[state.RDX] = 0;
+    m.regs.gpr[state.RSP] = 0x3ff00;
+    m.regs.gpr[state.RSI] = 0x20000;
+    m.regs.gpr[state.RDI] = 0x21000;
+    m.regs.fs_base = 0x1000;
+    m.regs.mxcsr = 0x1f80;
+    for (&m.regs.ymm, 0..) |*v, i| v.* = .{ 0x3ff0_0000_0000_0000 + i, 0xbff0_0000_0000_0000 + i, 0xface_0000 + i, 0xbeef_0000 + i };
+}
+
+test "x64 jit: crossing instructions retain full reference semantics at every split" {
+    const cases = [_]struct { code: []const u8, long_only: bool = false }{
+        .{ .code = &.{ 0x39, 0xd1 } },
+        .{ .code = &.{ 0x4c, 0x39, 0xd1 }, .long_only = true },
+        .{ .code = &.{ 0xb8, 5, 0, 0, 0 } },
+        .{ .code = &.{ 0x66, 0xb8, 0x12, 0x34 } },
+        .{ .code = &.{ 0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8 }, .long_only = true },
+        .{ .code = &.{ 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0xb8, 0x12, 0x34 } },
+        .{ .code = &.{ 0x0f, 0xaf, 0xc1 } },
+        .{ .code = &.{ 0xc1, 0xe0, 3 } },
+        .{ .code = &.{ 0x8b, 7 } },
+        .{ .code = &.{ 0x89, 7 } },
+        .{ .code = &.{ 0x83, 7, 5 } },
+        .{ .code = &.{ 0xf0, 0x83, 7, 5 } },
+        .{ .code = &.{ 0x64, 0x8b, 7 } },
+        .{ .code = &.{ 0x67, 0x8b, 7 } },
+        .{ .code = &.{ 0x0f, 0xb1, 7 } },
+        .{ .code = &.{ 0x75, 0 } },
+        .{ .code = &.{ 0xe9, 0, 0, 0, 0 } },
+        .{ .code = &.{ 0xe8, 0, 0, 0, 0 } },
+        .{ .code = &.{ 0xc2, 0x10, 0 } },
+        .{ .code = &.{ 0xf3, 0xa4 } },
+        .{ .code = &.{ 0xf2, 0xa6 } },
+        .{ .code = &.{ 0x0f, 0x05 } },
+        .{ .code = &.{ 0xcd, 0x80 } },
+        .{ .code = &.{ 0x0f, 0x01, 0xd1 } },
+        .{ .code = &.{ 0xf3, 0x0f, 0x58, 0xc1 } },
+        .{ .code = &.{ 0xf2, 0x0f, 0x5e, 7 } },
+        .{ .code = &.{ 0xf3, 0x0f, 0x7f, 7 } },
+        .{ .code = &.{ 0xc5, 0xf5, 0x61, 0xc2 } },
+        .{ .code = &.{ 0xc4, 0xe3, 0x75, 0x0f, 0xc2, 17 } },
+        .{ .code = &.{ 0xd9, 0xe8 } },
+        .{ .code = &.{ 0xd8, 7 } },
+        .{ .code = &.{ 0xf7, 0xf2 } },
+        .{ .code = &.{ 0x0f, 0x0b } },
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |tc| {
+        if (compat and tc.long_only) continue;
+        for (1..tc.code.len) |split| {
+            const pc = 0x11000 - split;
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(pc, tc.code);
+                m.mapData(0x20000, 3, PTE_R | PTE_W);
+                m.setupStack(0x40000);
+            }
+            // A fresh decode followed by two cache hits. Vary live state,
+            // including masked FP controls; the cache holds no operands.
+            for (0..3) |sample| {
+                for (&ms) |*m| {
+                    crossRegs(m, pc);
+                    m.regs.gpr[state.RAX] +%= sample;
+                    m.regs.gpr[state.RDX] = sample;
+                    m.regs.gpr[state.RCX] += sample;
+                    m.regs.ymm[1][0] ^= @as(u64, sample) << 52;
+                    m.regs.rflags ^= if (sample == 1) state.ZF else 0;
+                    m.regs.mxcsr |= if (sample == 2) 0x6000 else 0;
+                }
+                _ = try expectCrossStep(&ms, 1);
+            }
+        }
+    };
+}
+
+test "x64 jit: crossing cache checks both fragments and current executable mappings" {
+    for ([_]bool{ false, true }) |compat| for (0..10) |change| {
+        const pc: u64 = 0x10ffe;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(pc, &.{ 0xb8, 1, 2, 3, 4 });
+            crossRegs(m, pc);
+        }
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), try expectCrossStep(&ms, 1));
+        // Change bytes directly as well as through tracked guest stores.
+        // A second-page store need not retire the wrapper's generation.
+        for (&ms) |*m| {
+            crossRegs(m, pc);
+            const page = m.mapPage(0x11000, PTE_R | PTE_W | PTE_X);
+            switch (change) {
+                0 => page[0] = 0xaa,
+                1 => try m.cpu.store(u8, 0x11001, 0xbb),
+                2 => m.mapPage(0x10000, PTE_R | PTE_W | PTE_X)[0xffe] = 0xb9,
+                3 => {
+                    m.mapPage(0x10000, PTE_R | PTE_W | PTE_X)[0xffe] = 0xcc;
+                    m.slot(0x11000).* = 0;
+                    m.cpu.flushRange(0x11000, 0x12000);
+                },
+                4, 5 => {
+                    m.slot(if (change == 4) 0x10000 else 0x11000).* &= ~PTE_X;
+                    m.cpu.flushRange(0x10000, 0x12000);
+                },
+                6, 7 => {
+                    const va: u64 = if (change == 6) 0x10000 else 0x11000;
+                    const old = m.bytes((m.slot(va).* >> 10) << 12);
+                    const pa = m.frame();
+                    @memcpy(m.bytes(pa), old);
+                    m.bytes(pa)[if (change == 6) 0xfff else 0] = 0xcc;
+                    m.slot(va).* = ((pa >> 12) << 10) | PTE_V | PTE_U | PTE_A | PTE_D | PTE_R | PTE_X;
+                    m.cpu.flushRange(va, va + 4096);
+                },
+                8 => {
+                    m.mapPage(0x10000, PTE_R | PTE_W | PTE_X)[0xffe..][0..2].* = .{ 0x0f, 0x0b };
+                    m.slot(0x11000).* = 0;
+                    m.cpu.flushRange(0x11000, 0x12000);
+                },
+                9 => {
+                    m.mapPage(0x10000, PTE_R | PTE_W | PTE_X)[0xffe] = 0x90;
+                    m.slot(0x11000).* = 0;
+                    m.cpu.flushRange(0x11000, 0x12000);
+                },
+                else => unreachable,
+            }
+        }
+        _ = try expectCrossStep(&ms, 1);
+        if (change == 0) try t.expectEqual(@as(u64, 0x0403_aa01), ms[0].regs.gpr[state.RAX]);
+        if (change == 3) try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), ms[0].cpu.ev.kind);
+        if (change == 8) try t.expectEqual(@as(u32, kw.KW_EV_ILLEGAL), ms[0].cpu.ev.kind);
+        if (change == 9) {
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), ms[0].cpu.ev.kind);
+            try t.expectEqual(pc + 1, ms[0].regs.rip);
+        }
+        if (change == 4 or change == 5) {
+            try t.expectEqual(@as(u32, kw.KW_EV_FAULT), ms[0].cpu.ev.kind);
+            try t.expectEqual(@as(u32, kw.KW_ACCESS_EXEC), ms[0].cpu.ev.access);
+            try t.expectEqual(@as(u64, if (change == 4) pc else 0x11000), ms[0].cpu.ev.addr);
+            for (&ms) |*m| {
+                _ = m.mapPage(if (change == 4) 0x10000 else 0x11000, PTE_R | PTE_X);
+                crossRegs(m, pc);
+            }
+            _ = try expectCrossStep(&ms, 1);
+            try t.expectEqual(@as(u64, 0x0403_0201), ms[0].regs.gpr[state.RAX]);
+        }
+    };
+}
+
+test "x64 jit: crossing cache follows address spaces sharing only the first code page" {
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        var roots: [2][2]u64 = undefined;
+        for (&ms, 0..) |*m, i| {
+            m.code(0x10ffe, &.{ 0xb8, 1, 2, 3, 4 });
+            roots[i][0] = m.root;
+            const first = m.slot(0x10000).*;
+            m.root = m.frame();
+            roots[i][1] = m.root;
+            m.slot(0x10000).* = first;
+            m.code(0x11000, &.{ 5, 6, 7 });
+        }
+        for (0..6) |round| {
+            for (&ms, 0..) |*m, i| {
+                m.root = roots[i][round % 2];
+                kwemu.setPgd(m.cpu, m.root);
+                crossRegs(m, 0x10ffe);
+            }
+            _ = try expectCrossStep(&ms, 1);
+            try t.expectEqual(@as(u64, if (round % 2 == 0) 0x0403_0201 else 0x0706_0501), ms[0].regs.gpr[state.RAX]);
+        }
+    }
+}
+
+test "x64 jit: crossing fetch faults retain prefix priority and compat PC wrapping" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |second_present| {
+        for (1..15) |split| {
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                const page = m.mapPage(0x10000, PTE_R | PTE_X);
+                @memset(page[4096 - split ..], 0x66);
+                if (second_present) @memset(m.mapPage(0x11000, PTE_R | PTE_X), 0x66);
+                crossRegs(m, 0x11000 - split);
+            }
+            _ = try expectCrossStep(&ms, 1);
+            try t.expectEqual(@as(u64, 0), ms[0].cpu.icount);
+            try t.expectEqual(@as(u32, if (second_present) kw.KW_EV_GPF else kw.KW_EV_FAULT), ms[0].cpu.ev.kind);
+        }
+    };
+    for (1..5) |split| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, true), try Machine.init(t.allocator, true) };
+        defer for (&ms) |*m| m.deinit();
+        const code = [_]u8{ 0xb8, 1, 2, 3, 4 };
+        const pc = 0x1_0000_0000 - split;
+        for (&ms) |*m| {
+            m.code(pc, code[0..split]);
+            m.code(0, code[split..]);
+        }
+        for (0..3) |_| {
+            for (&ms) |*m| crossRegs(m, pc);
+            _ = try expectCrossStep(&ms, 1);
+            try t.expectEqual(@as(u64, 5 - split), ms[0].regs.rip);
+            try t.expectEqual(@as(u64, 0x0403_0201), ms[0].regs.gpr[state.RAX]);
+        }
+    }
+}
+
+test "x64 jit: warm crossing instructions preserve operand faults and partial REP progress" {
+    const cases = [_][]const u8{
+        &.{ 0x8b, 7 },             &.{ 0x89, 7 },             &.{ 0x83, 7, 5 },          &.{ 0xf0, 0x83, 7, 5 },
+        &.{ 0xf3, 0x0f, 0x6f, 7 }, &.{ 0xf3, 0x0f, 0x7f, 7 }, &.{ 0xc5, 0xfe, 0x6f, 7 }, &.{ 0xc5, 0xfe, 0x7f, 7 },
+        &.{ 0xf2, 0x0f, 0x5e, 7 }, &.{ 0xf3, 0xa4 },          &.{ 0xf2, 0xa6 },
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |code| for (0..4) |fault| {
+        const pc = 0x11000 - code.len + 1;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(pc, code);
+            m.mapData(0x20000, 3, PTE_R | PTE_W);
+            // REPNE CMPS must continue after the first comparison before
+            // the missing destination page can expose partial progress.
+            @memset(m.mapPage(0x20000, PTE_R | PTE_W)[0..16], 0x5a);
+            crossRegs(m, pc);
+        }
+        _ = try expectCrossStep(&ms, 1);
+        for (&ms) |*m| {
+            crossRegs(m, pc);
+            m.regs.rflags |= 0x10000;
+            m.regs.interrupt_shadow = 1;
+            switch (fault) {
+                0 => {
+                    m.regs.gpr[state.RDI] = 0x21fff;
+                    m.slot(0x22000).* = 0;
+                    m.cpu.flushRange(0x22000, 0x23000);
+                },
+                1 => {
+                    m.slot(0x21000).* &= ~PTE_W;
+                    m.cpu.flushRange(0x21000, 0x22000);
+                },
+                2 => {
+                    m.regs.gpr[state.RDI] = if (compat) 0x50000 else 0x8000_0000_0000;
+                },
+                3 => {
+                    m.regs.gpr[state.RDI] = 0x21001;
+                    m.regs.rflags |= 1 << 18;
+                },
+                else => unreachable,
+            }
+        }
+        _ = try expectCrossStep(&ms, 1);
+        try t.expectEqual(@as(u64, 0), ms[0].regs.rflags & 0x10000);
+        try t.expectEqual(@as(u64, 0), ms[0].regs.interrupt_shadow);
+        if (fault == 0 and code.len == 2 and (code[0] == 0xf2 or code[0] == 0xf3)) {
+            try t.expectEqual(@as(u64, 3), ms[0].regs.gpr[state.RCX]);
+            try t.expectEqual(pc, ms[0].regs.rip);
+        }
+    };
+}
+
+test "x64 jit: crossing stores publish modified following code before execution" {
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10fff, &.{ 0xc6, 7, 0xcc, 0x90, 0xcc });
+            _ = m.mapPage(0x11000, PTE_R | PTE_W | PTE_X);
+            crossRegs(m, 0x11002);
+        }
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), try expectCrossStep(&ms, 100));
+        for (&ms) |*m| {
+            m.cpu.icount = 0;
+            crossRegs(m, 0x10fff);
+            m.regs.gpr[state.RDI] = 0x11002;
+        }
+        // Cache the crossing store and restore the original next opcode.
+        _ = try expectCrossStep(&ms, 1);
+        for (&ms) |*m| {
+            try m.cpu.store(u8, 0x11002, 0x90);
+            crossRegs(m, 0x10fff);
+            m.regs.gpr[state.RDI] = 0x11002;
+        }
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), try expectCrossStep(&ms, 10));
+        try t.expectEqual(@as(u64, 0x11003), ms[0].regs.rip);
+        try t.expectEqual(@as(u64, 3), ms[0].cpu.icount);
+    }
+}
+
+test "x64 jit: cached crossing scalar FP uses live MXCSR and precise XM faults" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |double| {
+        const code = [_]u8{ if (double) 0xf2 else 0xf3, 0x0f, 0x5e, 0xc1 };
+        for (1..code.len) |split| {
+            const pc = 0x11000 - split;
+            var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.code(pc, &code);
+                crossRegs(m, pc);
+            }
+            _ = try expectCrossStep(&ms, 1);
+            for ([_]u32{ 0x1f80, 0x1d80, 0x3f80, 0x5f80, 0x7f80, 0x9fc0 }) |mxcsr| {
+                for (&ms) |*m| {
+                    crossRegs(m, pc);
+                    m.regs.mxcsr = mxcsr;
+                    m.regs.ymm[0][0] = if (double) 0x3ff0_0000_0000_0000 else 0x3f80_0000;
+                    m.regs.ymm[1][0] = 0;
+                }
+                const before = ms[0].cpu.icount;
+                const actual = try expectCrossStep(&ms, 1);
+                if (mxcsr == 0x1d80) {
+                    try t.expectEqual(@as(u32, kw.KW_EV_FPE), actual);
+                    try t.expectEqual(before, ms[0].cpu.icount);
+                    try t.expectEqual(pc, ms[0].regs.rip);
+                }
+            }
+        }
+    };
+}
+
+test "x64 jit: cached crossing instructions preserve SS shadow and TF boundaries" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |popf| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const code = if (popf) &[_]u8{ 0x66, 0x9d, 0x90 } else &[_]u8{ 0x8e, 0xd0, 0x90 };
+        for (&ms) |*m| {
+            m.code(0x10fff, code);
+            m.setupStack(0x40000);
+            crossRegs(m, 0x10fff);
+            m.regs.gpr[state.RAX] = 0x2b;
+            try m.cpu.store(u16, m.regs.gpr[state.RSP], 0x202);
+        }
+        _ = try expectCrossStep(&ms, 1);
+        var irq: u32 = 1;
+        for (&ms) |*m| {
+            crossRegs(m, 0x10fff);
+            m.regs.gpr[state.RAX] = 0x2b;
+            m.regs.rflags |= 0x10000;
+            if (popf) {
+                try m.cpu.store(u16, m.regs.gpr[state.RSP], 0x302);
+            } else {
+                m.regs.interrupt_shadow = 1;
+                m.cpu.irq_pending = &irq;
+            }
+        }
+        const before = ms[0].cpu.icount;
+        try t.expectEqual(@as(u32, if (popf) kw.KW_EV_INTERRUPT else kw.KW_EV_BUDGET), try expectCrossStep(&ms, if (popf) 10 else 1));
+        try t.expectEqual(before + 1, ms[0].cpu.icount);
+        try t.expectEqual(@as(u64, 0x11001), ms[0].regs.rip);
+        try t.expectEqual(@as(u64, 0), ms[0].regs.rflags & 0x10000);
+        if (popf) {
+            try t.expect(ms[0].regs.rflags & 0x100 != 0);
+        } else {
+            try t.expectEqual(@as(u64, 1), ms[0].regs.interrupt_shadow);
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), try expectCrossStep(&ms, 1));
+            try t.expectEqual(@as(u64, 0), ms[0].regs.interrupt_shadow);
+            try t.expectEqual(@as(u32, kw.KW_EV_INTERRUPT), try expectCrossStep(&ms, 1));
+        }
+    };
+}
+
+test "x64 jit: crossing caches survive nursery churn without sharing instruction state" {
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            for (0..24) |i| m.code(0x10ffe + 8192 * i, &.{ 0xb8, @intCast(i), 0, 0, 0 });
+            m.cpu.priv.nursery = 256;
+            m.cpu.resetCache();
+        }
+        for (0..4) |round| for (0..24) |i| {
+            for (&ms) |*m| crossRegs(m, 0x10ffe + 8192 * i);
+            _ = try expectCrossStep(&ms, 1);
+            try t.expectEqual(@as(u64, i), ms[0].regs.gpr[state.RAX]);
+            if (round == 2) for (&ms) |*m| m.cpu.resetCache();
+        };
+    }
+}
+
 test "x64 jit: cross-page region forms in 64-bit and 32-bit modes" {
     for ([_]bool{ false, true }) |compat| {
         var budgets: [24]u64 = undefined;

@@ -166,6 +166,12 @@ Register and memory forms remain distinct. These normalized per-family keys
 cannot be compared directly with earlier keys that retained every ModRM.reg;
 total generic counts remain comparable. The last dictionary entry counts
 unclassified overflow and must be included when reporting totals.
+Statistics harnesses also print `[kwemu-cross]` dispatch counts by mode
+and 48-bit PC; histogram handler `step_cross` separates these attempts
+from budget-tail single steps. These are dispatch attempts, including
+faults, rather than a count of retired instructions. Keys use tags 4/5 in
+bits 48-63 and fit exactly in the SDK's numeric words. They share the
+encoding dictionary, whose overflow must still be retained.
 
 ## Measured execution paths
 
@@ -760,8 +766,157 @@ compatibility differences, not speed ratios. The native executor retains
 its process-start advantage, but CoreMark still loses to 0.3.4 callret,
 gzip is near parity, and the later Python mix median is slightly slower
 than 0.4.3 callret. The requirement to substantially exceed the fastest
-valid Box64 result on every comparable workload is not met. The original
-kernel comparison and further optimization remain in progress.
+valid Box64 result on every comparable workload is not met.
+
+A separate comparison rotates the original ISA-audited kernel from before
+this performance work and the same word-shuffle/XCR0 kernel across three
+boots per kernel, using native execution only. All 132 samples pass with
+eligible timings, zero host warnings and zero JIT failures. The same input
+hashes, host, affinity and quiet-run rules apply. Keep this comparison
+separate from the Box64 table: its native medians differ between runs.
+
+| Workload | Original first / later (ms) | Optimized first / later (ms) |
+| --- | --- | --- |
+| CoreMark 3000 | 7730.68 / 7647.87 | 1397.83 / 1281.89 |
+| gzip -6, 8 MiB | 4143.43 / 4325.41 | 942.26 / 944.70 |
+| SHA256, 4 MiB | 114.21 / 113.11 | 41.91 / 40.35 |
+| numeric sort, 200k | 3151.73 / 3137.70 | 933.61 / 919.26 |
+| Python loop | 35127.82 / 33183.13 | 10873.09 / 12224.37 |
+| Python mix | 46152.05 / 46267.79 | 9371.38 / 9848.60 |
+| Python startup | 419.15 / 419.96 | 252.66 / 249.90 |
+| dash spawning 40 true | 119.54 / 116.04 | 95.21 / 94.39 |
+| Node 24 CPU | 6771.87 / 5895.80 | 3622.63 / 3270.98 |
+| Node 24 crypto | 11779.94 / 11659.17 | 5500.71 / 5294.49 |
+| Node 24 startup | 728.24 / 798.52 | 393.75 / 407.54 |
+
+These medians show improvements across the reconstructed application
+categories and retained startup behavior. They do not establish the
+required advantage over the fastest valid Box64 configurations.
+
+## Crossing instruction decode
+
+A statistics-only CoreMark 3000 diagnostic retains four correct samples
+and rejects all its timings. A representative run records 4,709,927
+single-step dispatches, including 4,704,003 `step_cross` attempts. PC
+counts identify 3,888,000 CMP dispatches at `0x1004fff`, 816,000 immediate
+MOV dispatches at `0x1005ffc`, and three CALL dispatches at `0x1006ffd`.
+Disassembly confirms that each instruction straddles a 4 KiB boundary.
+This identifies repeated instruction fetching and decoding independently
+of remaining unsupported SIMD families or the budget-tail path.
+
+Cache a full decoded instruction in private slots after the wrapper's op
+and first-page raw fragment. The existing nursery owns the storage;
+crossing wrappers are not JIT-supported and cannot become compiled region
+members. Preserve one active op per instruction, the one-page block
+generation invariant, shared cache capacity, public CPU size and ABI.
+
+On every reuse, fetch the current executable mapping of the first
+fragment and compare its bytes, then do the same for the second fragment.
+Never infer second-page validity from the first page's generation, a code
+mark or a saved host pointer. A changed first fragment falls back to fresh
+decoding before fetching the second page: shorter instructions and illegal
+encodings must retain their original fetch/fault priority. This also
+handles an unmarked second-page store, permission changes, remapping and
+different address spaces sharing only the first code page. A mismatch
+or empty entry decodes through the existing CPU reader. Both cases call
+the unchanged reference instruction semantics with live task state.
+The reference executor itself continues to fetch and decode afresh.
+
+Nine differential groups cover all split positions of representative
+integer, memory, vector, x87, branch and trap instructions, including a
+fifteen-byte encoding; cold/hit reuse, live operands and MXCSR, unmasked
+#XM, exact event metadata and retirement; both fragments' direct/tracked
+stores, execute-permission removal/restoration and physical remapping;
+address spaces sharing only the first page, short/illegal replacement
+instructions before an absent second page, overlength prefix priority,
+compatibility PC wrapping, partial REP progress, SS shadow/TF boundaries,
+modified following code and nursery churn. Reference execution stays fresh.
+
+Removing just the second-fragment byte comparisons in a separate control
+returns old EAX `0x04030201` where the reference observes `0x0403aa01`.
+The directed native test fails; retaining the comparisons passes. An
+earlier new REPNE fixture incorrectly expected a fault after equal bytes,
+which correctly stop the repeat. Change its input to unequal bytes while
+retaining the partial-progress and fault assertions; retain those fixture
+failures separately from the actual stale-decode negative control.
+
+Normal/atomics x86 builds each pass 210 physical comparisons. The final
+units, including the additional SS/TF boundary group, pass 88 tests per
+host SIMD configuration with no host compile failures or module leaks.
+Both A64 20,000-seed normal/atomics runs pass 77 oracle comparisons and
+140 Wasm units with one expected skip per SIMD configuration. Their
+identical cached native test executable independently reports 197 passed,
+eight expected skips and zero failures without Zig's listener protocol.
+This resolves the misleading `failed command` text printed after native
+fuzz progress despite successful build exits. The kernel passes 79/79;
+all four stack audits pass 14,653 UP or 15,068 SMP assignments and all five
+programs. API passes 156 with three optional skips, kernel patch checks
+pass five with no skips, and all four Alpine SSH/Python configurations pass.
+
+Isolated, statistics-free timing on performance cores 0-7 retains 264 valid
+CPU samples and twelve valid CoreMark samples over five measured rounds.
+Long correctness jobs are stopped for the entire measurement interval and
+resumed afterward, retaining their original tests. Columns show decoded/JIT
+median milliseconds before and after crossing-decode caching.
+
+| Workload | Before crossing cache | After crossing cache |
+| --- | --- | --- |
+| x64 memory, 2 | 66.22 / 13.56 | 66.02 / 13.57 |
+| x64 fib, 34 | 866.03 / 126.57 | 829.94 / 125.86 |
+| x64 sha, 1 | 262.43 / 26.92 | 260.03 / 26.90 |
+| x64 interp, 5 | 479.43 / 112.21 | 461.26 / 110.66 |
+| x64 fp, 1 | 43.85 / 19.05 | 43.97 / 18.92 |
+| x64 fp, 8 | 321.85 / 81.18 | 323.78 / 81.32 |
+| i386 memory, 2 | 317.77 / 181.93 | 318.78 / 183.43 |
+| i386 fib, 34 | 960.81 / 225.22 | 935.40 / 225.18 |
+| i386 sha, 1 | 351.01 / 121.92 | 349.82 / 122.04 |
+| i386 interp, 5 | 527.06 / 185.74 | 522.49 / 181.26 |
+| i386 fp, 1 | 298.16 / 292.97 | 298.12 / 297.84 |
+
+CoreMark JIT changes from 1381.16 to 1291.20 ms. A separate isolated
+application comparison retains 132 correct samples over three boots per
+kernel, with zero warnings or JIT failures. These kernels both retain the
+XCR0 guard; this comparison isolates the crossing cache.
+
+| Workload | Before first / later (ms) | After first / later (ms) |
+| --- | --- | --- |
+| CoreMark 3000 | 1389.09 / 1281.24 | 1318.66 / 1260.64 |
+| gzip -6, 8 MiB | 941.52 / 938.19 | 935.18 / 933.57 |
+| SHA256, 4 MiB | 40.84 / 40.50 | 40.89 / 40.16 |
+| numeric sort, 200k | 915.61 / 915.24 | 913.89 / 913.40 |
+| Python loop | 11932.35 / 11232.50 | 12070.97 / 13304.62 |
+| Python mix | 9598.20 / 9532.54 | 9144.69 / 9422.15 |
+| Python startup | 251.36 / 249.95 | 254.25 / 254.51 |
+| dash spawning 40 true | 96.78 / 90.45 | 95.98 / 94.03 |
+| Node 24 CPU | 3839.24 / 3147.10 | 3519.93 / 3295.36 |
+| Node 24 crypto | 5406.82 / 5317.20 | 5384.47 / 5186.22 |
+| Node 24 startup | 394.17 / 426.23 | 389.77 / 378.48 |
+
+Retain the Python loop, startup, i386 FP and other regressions. This is
+not a uniform improvement and does not satisfy the Box64 acceptance target.
+Three-boot Python loop ranges are wide: before first/later
+11267.04–12368.82 / 11127.17–11883.09 ms; after
+10600.02–15117.77 / 12283.80–13709.65 ms. Further diagnosis is required.
+
+Twelve correct statistics-only Python loop samples observe about 8–20
+million read page-table walks in both kernels, despite nearly identical
+generic totals. A separate twelve-sample causal control disables guest
+ASLR only in disposable diagnostic VMs: both kernels then record about
+16.225 million read walks, matching single-step and generic counts and
+almost identical guest instruction counts. Root block-entry counts still
+vary. Twelve normal-code process profiles also pass and exclude all their
+timings; these diagnostics run alongside correctness validation. Layout
+explains a source of variation, but this does not establish the cause of
+every regression or justify removing the original default-ASLR results.
+
+Normal process profiles spend substantial time in `kw_x64_run`. Inspecting
+the same unlowered and lowered kernel shows its disassembly growing from
+about 1,400 to 57,000 lines during lowering and `-O2`, with decoder and
+memory helpers inlined into the driver. [Binaryen 133's inlining policy](https://github.com/WebAssembly/binaryen/blob/version_133/src/passes/Inlining.cpp)
+permits unlimited inlining for functions with one caller by default. Independent function-size-limit
+controls are under measurement; no build-policy improvement is established
+yet. A final Box64 comparison must use the eventual common kernel and
+cannot infer wins by mixing these separate runs' medians.
 
 ## PALIGNR feature checks
 

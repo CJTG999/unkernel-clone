@@ -46,6 +46,15 @@ fn countGeneric(cpu: *Cpu, insn: d.Insn, from_jit: bool) void {
     countEncoding(cpu, genericEncoding(insn), from_jit);
 }
 
+/// Page-crossing instruction dispatches, separate from a budget tail.
+/// Tags 4/5 in bits 48-63 retain the full 48-bit PC for long/compat mode.
+/// These keys remain exactly representable by the SDK's numeric words.
+pub fn countCrossStep(cpu: *Cpu, pc: u64, compat: bool) void {
+    if (!kwemu.stats_on) return;
+    const tag: u64 = if (compat) 5 else 4;
+    countEncoding(cpu, tag << 48 | (pc & 0xffff_ffff_ffff), false);
+}
+
 fn countFp(cpu: *Cpu, r: *const Regs, kind: u8) void {
     if (!kwemu.stats_on) return;
     // Decoded scalar arithmetic, including compiled-code handbacks. Keep
