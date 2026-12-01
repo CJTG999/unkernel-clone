@@ -208,10 +208,19 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_nosimd.addArgs(&.{ "--name", "a64-nosimd" });
     unit_a64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
     unit_a64_wasm_nosimd.has_side_effects = true;
+    // And with SIMD but no fused multiply-adds (jitcore.zig cap_fma; Safari,
+    // or an x86-64 without FMA3): the FMA paths that need no relaxed SIMD.
+    const unit_a64_wasm_nofma = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_nofma.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_nofma.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_nofma.addArgs(&.{ "--name", "a64-nofma" });
+    unit_a64_wasm_nofma.setEnvironmentVariable("KWEMU_JIT_FMA", "0");
+    unit_a64_wasm_nofma.has_side_effects = true;
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
     test_step.dependOn(&b.addRunArtifact(unit_a64).step);
     test_step.dependOn(&unit_a64_wasm_run.step);
     test_step.dependOn(&unit_a64_wasm_nosimd.step);
+    test_step.dependOn(&unit_a64_wasm_nofma.step);
     test_step.dependOn(&a64_e2e.step);
 }
 

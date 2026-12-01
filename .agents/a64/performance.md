@@ -424,8 +424,9 @@ Node, Bun and Claude Code (Where the time goes), in this order:
 
 Smaller: tier op kinds for LDAR/STLR and LSE (generic ops are 0.1-1.6% of
 these programs' instructions). Not worth revisiting: the compile
-threshold and heat policy, the block-table size, the interpreter's
-dispatch and op density (Rejected designs).
+threshold on a fast-compiling host (it follows the host's compile cost:
+kwemu.md, When) and the heat policy, the block-table size, the
+interpreter's dispatch and op density (Rejected designs).
 
 Apk and shell rows:
 

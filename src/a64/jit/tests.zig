@@ -258,3 +258,37 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     } else return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
 }
+
+test "a64 jit: a host's compile cost raises the threshold of new blocks, one step at most" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const st = &m.cpu.priv.jit;
+    const caps = st.caps;
+    const base = @import("kwemu_options").jit_threshold;
+    // The unit tests' host is eager: its threshold stays 1 whatever it says.
+    jc.costShift(st, 2);
+    try t.expectEqual(@as(u32, 1), st.threshold);
+    // A host that compiles at the threshold.
+    st.caps = caps & ~jc.cap_eager;
+    st.threshold = base;
+    jc.costShift(st, 0); // old hosts, the test host: nothing
+    try t.expectEqual(base, st.threshold);
+    jc.costShift(st, 2);
+    try t.expectEqual(base << 1, st.threshold);
+    jc.costShift(st, 9); // bounded by max_cost_shift
+    try t.expectEqual(base << jc.max_cost_shift, st.threshold);
+    jc.costShift(st, 1); // the built-in one again
+    try t.expectEqual(base, st.threshold);
+    jc.costShift(st, -1); // a failure says nothing
+    try t.expectEqual(base, st.threshold);
+    // A block decoded now counts down from the threshold in force.
+    jc.costShift(st, 2);
+    try t.expectEqual(base << 1, jc.newBlock(m.cpu).st);
+    st.caps = caps & ~jc.cap_available; // no JIT: never
+    st.threshold = jc.never;
+    jc.costShift(st, 2);
+    try t.expectEqual(jc.never, st.threshold);
+    st.caps = caps;
+    st.threshold = 1;
+}

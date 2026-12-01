@@ -27,7 +27,10 @@
 //!       Compile the `len` bytes at `ptr` (a module importing env.memory,
 //!       and env.table where bit 4 of the caps says so, and exporting
 //!       function "f") and install "f" into table slot `slot`.
-//!       0 = installed, < 0 = failed (the slot is left as it was). flags
+//!       0 = installed, < 0 = failed (the slot is left as it was), > 0 =
+//!       installed, and the host's compiles cost so much that the compile
+//!       threshold should be the built-in one times 2^(result - 1), at most
+//!       2^`max_cost_shift` (`costShift`; 1 = the built-in one again). flags
 //!       bit 0 (`compile_warm`): f(x, 0, irqp, jl) returns 0 at once, so the
 //!       host may call it to make a lazy engine compile f inside the call.
 //!   kw_host_jit_free(slot: u32)
@@ -94,6 +97,18 @@ pub const cap_table: u32 = 16;
 /// crypto translated inline). A host sets it only after validating a module
 /// with SIMD instructions (V8 on x86-64 needs SSE4.1).
 pub const cap_simd: u32 = 32;
+/// The engine compiles relaxed SIMD and its f32x4/f64x2 relaxed_madd and
+/// relaxed_nmadd are fused (one rounding) on this machine: the ISA may emit
+/// them for fused multiply-adds (A64: FMADD and FMLA fast paths). Only with
+/// cap_simd. A host sets it only after checking, at start-up, operands whose
+/// fused and unfused results differ (the spec allows either).
+pub const cap_fma: u32 = 64;
+
+/// The most a host's compile cost may raise the compile threshold, as a
+/// shift (`costShift`): with a host that compiles 4x slower than an i7-10700K
+/// in Node 24 (about 45 us per KiB of module), 2^18 beat 2^17 by 7% on
+/// test/app-bench.mjs and 2^19 was worse again (2026-12-01).
+pub const max_cost_shift = 1;
 
 /// The host offers env.table (cap_table), so the ISA may translate ops into
 /// calls of kwemu functions (A64: `generic` ops). Set by every CPU's
@@ -101,6 +116,9 @@ pub const cap_simd: u32 = 32;
 pub var table_ok: bool = false;
 /// The host compiles SIMD (cap_simd); set like `table_ok`.
 pub var simd_ok: bool = false;
+/// The host's relaxed multiply-adds are fused (cap_fma, with cap_simd); set
+/// like `table_ok`.
+pub var fma_ok: bool = false;
 /// Most blocks in one compiled region (see "regions" below).
 pub const max_members = 16;
 /// A region compiled for a page also takes the blocks of that page that have
@@ -253,12 +271,23 @@ fn askHost(st: *State) void {
     st.caps = kw_host_jit_caps();
     table_ok = st.caps & cap_available != 0 and st.caps & cap_table != 0;
     simd_ok = st.caps & cap_available != 0 and st.caps & cap_simd != 0;
+    fma_ok = simd_ok and st.caps & cap_fma != 0;
     st.threshold = if (st.caps & cap_available == 0)
         never
     else if (st.caps & cap_eager != 0)
         1
     else
         std.math.clamp(options.jit_threshold, 1, ref_bit - 1);
+}
+
+/// kw_host_jit_compile's result r > 0: the host's compiles are costly, the
+/// threshold of blocks decoded from now on is the built-in one times
+/// 2^(r - 1), bounded by `max_cost_shift` (an eager host, or none, keeps
+/// its own). 0 (old hosts, the test host) changes nothing.
+pub fn costShift(st: *State, r: i32) void {
+    if (r <= 0 or st.caps & cap_available == 0 or st.caps & cap_eager != 0) return;
+    const sh: u5 = @intCast(@min(r - 1, max_cost_shift));
+    st.threshold = std.math.clamp(options.jit_threshold <<| sh, 1, ref_bit - 1);
 }
 
 /// kw_host_reset: the host that compiled the slots is gone. Forget every
@@ -1381,11 +1410,13 @@ pub fn Jit(comptime I: type) type {
             if (!home) return;
             st.max_bytes = @max(st.max_bytes, @as(u32, @intCast(len)));
             st.size[i] = @intCast(len);
-            if (kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm) < 0) {
+            const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm);
+            if (r < 0) {
                 if (hot) b.jx.st = never;
                 st.fails += 1;
                 return;
             }
+            costShift(st, r);
             st.owner[i] = rg.idx[0] + 1;
             // A self-loop's own module takes no members either: `findRegion` would
             // otherwise pull it into the next region of its page (kbench fp's dgemm
