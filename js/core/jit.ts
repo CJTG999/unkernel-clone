@@ -444,9 +444,13 @@ export class JitHost {
 	/**
 	 * kw_host_jit_compile's result for a compile that worked: 0 (no opinion)
 	 * for the first COST_MIN_COMPILES, then 2 while compiles are slow, else 1
-	 * (with hysteresis, so the threshold does not flip on noise).
+	 * (with hysteresis, so the threshold does not flip on noise), or what
+	 * KW_JIT_COST says.
 	 */
 	#cost(): number {
+		// KW_JIT_COST=1 or 2 pins the answer (benchmarks on a loaded host).
+		const pin = hostEnv("KW_JIT_COST");
+		if (pin === "1" || pin === "2") return Number(pin);
 		const st = this.stats;
 		if (st.compiled < COST_MIN_COMPILES || st.bytes <= 0) return 0;
 		const us = (st.compileMs * 1000) / (st.bytes / 1024);
