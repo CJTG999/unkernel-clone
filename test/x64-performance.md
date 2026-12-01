@@ -460,15 +460,40 @@ atomics x86 builds pass 210 physical comparisons and 63 JIT units per
 SIMD configuration; A64 builds pass 77 comparisons and 140 JIT units with
 one expected skip per SIMD configuration.
 
-The current kernel matrix is 76/79: two wakeup-placement assertions and
-one A64 vregs assertion requiring an involuntary preemption fail, with
-no incorrect computed values or register-content report. An isolated,
-serial control alternates three rounds of the original and modified
-kernels over UP64 JIT/no-JIT, x86 SMP2 JIT/no-JIT and A64 SMP4. The original
-passes 15/15; the modified kernel passes 13/15, failing x86 SMP2 wakeup
-placement twice. This controlled difference remains unresolved and cannot
-be attributed to concurrent build load. The original assertions remain
-intact; the earlier passing matrices do not establish that it is harmless.
+## Kernel scheduling validation
+
+The combined candidate passes the 79-case kernel matrix (2026-12-01),
+including every repeated A64/x86 SMP placement check. Two independent
+issues explain the earlier placement and unobserved-preemption failures.
+
+WF_SYNC names a waker expected to sleep, as in `wake_affine_idle()`.
+The held-task scheduler selected its CPU when it had only that waker,
+but the arch later rejected the hint unless the CPU was already idle.
+A fast wakee can reach user return before the waker sleeps. Preserve the
+synchronous property in the hint and recheck that the target remains
+active, allowed and idle or has only the synchronous waker. Ordinary
+hints still require an idle target, and the source must have other work.
+Keep the existing movable-stack migration and affinity machinery.
+
+An eight-handshake regression deliberately keeps the waker runnable until
+the reader returned from `read()` and `getcpu()`. All readers must leave
+the busy CPU with intact messages; at least one must follow a placement
+hint. With identical guest binaries, the old kernel fails all three
+controlled boots with zero hints followed. The correction passes three
+boots each of A64/x86 on two/four CPUs: 96/96 hinted handoffs, with all
+original SMP checks passing. A retry-only experiment still failed the
+original A64 placement checks and is excluded from the implementation.
+
+A separate diagnostic reproduces two A64 vregs failures in 30 executions.
+Its second child runs only about 11 ms and outlives the first competitor,
+so it need not be involuntarily switched. Retain all original state
+comparisons and at least six million spin iterations per child. Keep the
+two children runnable until each observes an increased involuntary-switch
+counter while its complete state is live, with a ten-second failure bound.
+The handshake passes 30 JIT and three no-JIT diagnostic executions;
+preventing preemption acknowledgment fails at the bound, and deliberately
+corrupting V0 fails the state comparison. No assertion is removed or
+converted to a skip.
 
 ## Integer moves and immediate stores
 

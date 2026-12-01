@@ -7,6 +7,7 @@
 #include <fenv.h>
 #include <math.h>
 #include <pthread.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1609,19 +1610,73 @@ static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, lo
 	__asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" : : "r"(fpcr), "r"(fpsr));
 }
 
+/* Keep both competitors runnable until each was preempted with its state live.
+ * A fixed-length first child can otherwise exit before the second's time slice
+ * expires. Keep the original n spins per batch; fail after ten seconds rather
+ * than accepting a run that never exercised involuntary state restoration.
+ */
+static int ustate_preempt(const struct ustate *in, struct ustate *out, long n,
+			  volatile int *self, volatile int *peer)
+{
+	unsigned long fpcr = MRS(fpcr), fpsr = MRS(fpsr);
+	struct {
+		const struct ustate *in;
+		struct ustate *out;
+		volatile int *self, *peer;
+		long n;
+		struct rusage ru;
+		struct timespec now;
+		long deadline, result;
+	} a = { .in = in, .out = out, .self = self, .peer = peer, .n = n };
+
+	__asm__ volatile(
+		"mov x21, %[args]\n\t"
+		"ldp x19, x20, [x21]\n\tldp x22, x25, [x21, #16]\n\t"
+		LDS("x19")
+		"mov x0, #1\n\tadd x1, x21, %[now]\n\tmov x8, %[clock]\n\tsvc #0\n\tcbnz x0, 8f\n\t"
+		"ldr x0, [x21, %[now]]\n\tadd x0, x0, #10\n\tstr x0, [x21, %[deadline]]\n\t"
+		"mov x0, #0\n\tadd x1, x21, %[ru]\n\tmov x8, %[usage]\n\tsvc #0\n\tcbnz x0, 8f\n\t"
+		"ldr x24, [x21, %[niv]]\n"
+		"1:\tldr x23, [x21, #32]\n"
+		"2:\tcbz x23, 3f\n\tsub x23, x23, #1\n\tldr w0, [x22]\n\tcmp w0, #5\n\tb.lo 2b\n"
+		"3:\tmov x0, #0\n\tadd x1, x21, %[ru]\n\tmov x8, %[usage]\n\tsvc #0\n\tcbnz x0, 8f\n\t"
+		"ldr x0, [x21, %[niv]]\n\tcmp x0, x24\n\tb.ls 4f\n\tmov w0, #1\n\tstlr w0, [x22]\n"
+		"4:\tldar w0, [x22]\n\tldar w1, [x25]\n\tand w0, w0, w1\n\tcbnz w0, 6f\n\t"
+		"mov x0, #1\n\tadd x1, x21, %[now]\n\tmov x8, %[clock]\n\tsvc #0\n\tcbnz x0, 8f\n\t"
+		"ldr x0, [x21, %[now]]\n\tldr x1, [x21, %[deadline]]\n\tcmp x0, x1\n\tb.lt 1b\n\t"
+		"mov x0, #2\n\tb 7f\n"
+		"6:\tmov x0, #0\n"
+		"7:\tstr x0, [x21, %[result]]\n\t" STS("x20") "b 9f\n"
+		"8:\tmov x0, #3\n\tb 7b\n"
+		"9:"
+		: : [args] "r"(&a), [now] "i"(offsetof(__typeof__(a), now)),
+		    [ru] "i"(offsetof(__typeof__(a), ru)),
+		    [niv] "i"(offsetof(__typeof__(a), ru) + offsetof(struct rusage, ru_nivcsw)),
+		    [deadline] "i"(offsetof(__typeof__(a), deadline)),
+		    [result] "i"(offsetof(__typeof__(a), result)),
+		    [clock] "i"(SYS_clock_gettime), [usage] "i"(SYS_getrusage)
+		: XCLOB, "x25", VCLOB, "cc", "memory");
+	__asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" : : "r"(fpcr), "r"(fpsr));
+	return a.result;
+}
+
 /* A child that keeps its own state through n round trips or a spin; exit 0 if it kept it. */
-static int ustate_child(unsigned long seed, long rfd, long wfd, long n)
+static int ustate_child(unsigned long seed, long rfd, long wfd, long n, volatile int *preempt, int index)
 {
 	static struct ustate in __attribute__((aligned(16))), out __attribute__((aligned(16)));
 	static volatile int never;
 	struct rusage ru;
+	int result = 0;
 
 	ustate_fill(&in, seed, FPCR_RMODE(seed & 3) | FPCR_FZ, FPSR_IXC | (seed & 7));
-	ustate_run(&in, &out, rfd, wfd, n, &never, 0, 0);
+	if (preempt)
+		result = ustate_preempt(&in, &out, n, &preempt[index], &preempt[index ^ 1]);
+	else
+		ustate_run(&in, &out, rfd, wfd, n, &never, 0, 0);
 	if (ustate_diff(&in, &out))
 		return 1;
 	getrusage(RUSAGE_SELF, &ru);
-	return rfd < 0 && !ru.ru_nivcsw ? 2 : 0;
+	return result ? result : rfd < 0 && !ru.ru_nivcsw ? 2 : 0;
 }
 
 static void vreg_checks(void)
@@ -1674,7 +1729,7 @@ static void vreg_checks(void)
 	}
 	a = fork();
 	if (a == 0)
-		_exit(ustate_child(2, p1[0], p2[1], 300));
+		_exit(ustate_child(2, p1[0], p2[1], 300, NULL, 0));
 	b = fork();
 	if (b == 0) {
 		/* the other end: read first, so the two alternate */
@@ -1682,25 +1737,31 @@ static void vreg_checks(void)
 
 		if (read(p2[0], &c, 1) != 1 || write(p1[1], &c, 1) != 1)
 			_exit(3);
-		_exit(ustate_child(3, p2[0], p1[1], 299));
+		_exit(ustate_child(3, p2[0], p1[1], 299, NULL, 0));
 	}
 	waitpid(a, &st1, 0);
 	waitpid(b, &st2, 0);
 	close(p1[0]), close(p1[1]), close(p2[0]), close(p2[1]);
 
+	volatile int *preempt = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (preempt == MAP_FAILED) {
+		CHECK(0, "vregs: preemption handshake mapping");
+		return;
+	}
 	unsigned long one = 1;
 	a = fork();
 	if (a == 0) {
 		syscall(SYS_sched_setaffinity, 0, sizeof(one), &one);
-		_exit(ustate_child(4, -1, -1, 6000000));
+		_exit(ustate_child(4, -1, -1, 6000000, preempt, 0));
 	}
 	b = fork();
 	if (b == 0) {
 		syscall(SYS_sched_setaffinity, 0, sizeof(one), &one);
-		_exit(ustate_child(5, -1, -1, 6000000));
+		_exit(ustate_child(5, -1, -1, 6000000, preempt, 1));
 	}
 	waitpid(a, &st3, 0);
 	waitpid(b, &st4, 0);
+	munmap((void *)preempt, 4096);
 #define ST_OK(s) (WIFEXITED(s) && !WEXITSTATUS(s))
 	CHECK(ST_OK(st1) && ST_OK(st2) && ST_OK(st3) && ST_OK(st4),
 	      "vregs: two processes with their own V0..V31, FPCR, FPSR, TPIDR_EL0: 300 pipe round trips %s/%s, "
@@ -4971,6 +5032,133 @@ static void mv_wake_check(void)
 	      left + 1, MV_WAKES, away, mv_w.bad, err, b.hinted - a.hinted, b.followed - a.followed);
 }
 
+/* Keep the synchronous waker running until the reader has returned from
+ * read() and getcpu(). The destination cannot be idle at the first hint.
+ * A synchronous hint must still hand off, either before the waker sleeps
+ * or at a later return, without another wakeup of the reader. Ordinary
+ * balancing may also move a reader; require an actual hinted handoff. */
+static struct {
+	int p1[2], p2[2], stop, returned, done, first, last, bad;
+	pid_t tid;
+} mv_defer;
+
+static void *mv_defer_hog(void *arg)
+{
+	(void)arg;
+	if (mv_setaff(0, 1))
+		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
+	while (!__atomic_load_n(&mv_defer.stop, __ATOMIC_ACQUIRE)) {
+		volatile unsigned long x = 0;
+
+		for (int i = 0; i < 20000; i++)
+			x += i;
+	}
+	return NULL;
+}
+
+static void *mv_defer_reader(void *arg)
+{
+	int v = -1;
+	long until;
+
+	(void)arg;
+	__atomic_store_n(&mv_defer.tid, syscall(SYS_gettid), __ATOMIC_RELEASE);
+	if (read(mv_defer.p1[0], &v, sizeof(v)) != sizeof(v) || v != 42)
+		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
+	mv_defer.first = mv_cpu();
+	__atomic_store_n(&mv_defer.returned, 1, __ATOMIC_RELEASE);
+	until = mv_now_ms() + 1000;
+	do {
+		mv_defer.last = mv_cpu();
+	} while (mv_defer.last == 0 && mv_now_ms() < until &&
+		 !__atomic_load_n(&mv_defer.stop, __ATOMIC_ACQUIRE));
+	__atomic_store_n(&mv_defer.done, 1, __ATOMIC_RELEASE);
+	if (write(mv_defer.p2[1], &v, sizeof(v)) != sizeof(v))
+		__atomic_add_fetch(&mv_defer.bad, 1, __ATOMIC_RELAXED);
+	return NULL;
+}
+
+static void mv_sync_wake_check(void)
+{
+	int exercised = 0, early = 0, away = 0, bad = 0, err = 0, trials;
+
+	for (trials = 0; trials < 8; trials++) {
+		struct mv_stats a, b;
+		pthread_t hog, reader;
+		int have_hog = 0, have_reader = 0, v = 42;
+		pid_t tid;
+		struct pollfd ready;
+		long until;
+
+		memset(&mv_defer, 0, sizeof(mv_defer));
+		mv_defer.p1[0] = mv_defer.p1[1] = -1;
+		mv_defer.p2[0] = mv_defer.p2[1] = -1;
+		if (pipe(mv_defer.p1) || pipe(mv_defer.p2) || mv_setaff(0, 1)) {
+			err++;
+			goto cleanup;
+		}
+		if (pthread_create(&hog, NULL, mv_defer_hog, NULL)) {
+			err++;
+			goto cleanup;
+		}
+		have_hog = 1;
+		if (pthread_create(&reader, NULL, mv_defer_reader, NULL)) {
+			err++;
+			goto cleanup;
+		}
+		have_reader = 1;
+		until = mv_now_ms() + 2000;
+		while (!__atomic_load_n(&mv_defer.tid, __ATOMIC_ACQUIRE) && mv_now_ms() < until)
+			usleep(1000);
+		usleep(50000);
+		tid = __atomic_load_n(&mv_defer.tid, __ATOMIC_ACQUIRE);
+		if (!tid || mv_setaff(tid, 3) || mv_setaff(0, 2) || mv_stats_read(&a)) {
+			err++;
+			goto cleanup;
+		}
+		if (write(mv_defer.p1[1], &v, sizeof(v)) != sizeof(v)) {
+			err++;
+			goto cleanup;
+		}
+		until = mv_now_ms() + 2000;
+		while (!__atomic_load_n(&mv_defer.returned, __ATOMIC_ACQUIRE) && mv_now_ms() < until)
+			;
+		ready = (struct pollfd){ .fd = mv_defer.p2[0], .events = POLLIN };
+		if (!__atomic_load_n(&mv_defer.returned, __ATOMIC_ACQUIRE) ||
+		    poll(&ready, 1, 1500) != 1 || read(mv_defer.p2[0], &v, sizeof(v)) != sizeof(v) ||
+		    v != 42 || !__atomic_load_n(&mv_defer.done, __ATOMIC_ACQUIRE) || mv_stats_read(&b)) {
+			err++;
+			goto cleanup;
+		}
+		away += mv_defer.last == 1;
+		exercised += mv_defer.last == 1 && b.followed > a.followed;
+		early += mv_defer.first == 1 && b.followed > a.followed;
+cleanup:
+		__atomic_store_n(&mv_defer.stop, 1, __ATOMIC_RELEASE);
+		if (mv_defer.p1[1] >= 0) {
+			close(mv_defer.p1[1]);
+			mv_defer.p1[1] = -1;
+		}
+		if (have_reader)
+			pthread_join(reader, NULL);
+		if (have_hog)
+			pthread_join(hog, NULL);
+		bad += mv_defer.bad;
+		mv_setaff(0, mv.all);
+		for (int i = 0; i < 2; i++) {
+			if (mv_defer.p1[i] >= 0)
+				close(mv_defer.p1[i]);
+			if (mv_defer.p2[i] >= 0)
+				close(mv_defer.p2[i]);
+		}
+		if (err)
+			break;
+	}
+	CHECK(!err && !bad && trials == 8 && away == 8 && exercised > 0,
+	      "move: a synchronous hint while the waker runs: %d/8 readers left, %d hinted handoffs (%d before sleep), %d bad, err %d",
+	      away, exercised, early, bad, err);
+}
+
 /*
  * A child execs beside a busy thread pinned to CPU 0 while other CPUs idle:
  * the new image must start elsewhere (the move happens on execve()'s way
@@ -5041,6 +5229,7 @@ static void move_checks(void)
 	mv_signal_check();
 	mv_pingpong_check();
 	mv_wake_check();
+	mv_sync_wake_check();
 	mv_exec_check();
 	mv_setaff(0, mv.all);
 	if (mv_stats_read(&b)) {
