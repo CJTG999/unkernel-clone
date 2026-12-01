@@ -701,9 +701,7 @@ test "a64 jit branch: a self-loop runs inside a region as a guest: exact budgets
     defer p.deinit();
     p.load(guest_loop.p0, guest_loop.p1);
     try tt.expectEqual(@as(u32, mach.EV_BUDGET), try p.go(guest_loop.regs, 5000));
-    // (With chaining the exits do not reach `run`, which grows regions: the
-    // modules enter each other instead.)
-    if (jc.enabled and !p.m[0].cpu.priv.jit.chain) try tt.expect(guestAt(&p.m[0], 0x10100));
+    if (jc.enabled) try tt.expect(guestAt(&p.m[0], 0x10100));
     for (1..100) |budget| _ = try p.go(guest_loop.regs, budget);
     for ([_]u64{ 997, 998, 999, 1000, 1001, 4096 }) |budget| _ = try p.go(guest_loop.regs, budget);
     if (!jc.enabled) return;

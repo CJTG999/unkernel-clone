@@ -142,8 +142,8 @@ test "a64 jit: two blocks on two pages that branch to each other form a region" 
     var budgets: [44]u64 = undefined;
     for (0..40) |i| budgets[i] = i + 1;
     budgets[40..].* = .{ 1000, 9999, 10000, 10001 };
-    // Without chaining (the exits reach `run`, which grows the region), and
-    // with it where the host offers it (the modules enter each other).
+    // Without chaining and with it where the host offers it (`chainOut`
+    // counts the exits, and sends the one that grows the region to `run`).
     for ([_]bool{ false, true }) |chain| for (budgets) |budget| {
         var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
         defer for (&ms) |*m| m.deinit();
@@ -164,7 +164,7 @@ test "a64 jit: two blocks on two pages that branch to each other form a region" 
         if (jc.enabled and budget >= 1000) {
             const st = jitStats(&ms[0]);
             // The first region grew along its exit to the other page.
-            if (!st.chain) try t.expect(st.exit_grows >= 1);
+            try t.expect(st.exit_grows >= 1);
             try t.expect(st.entries < 100);
         }
     };

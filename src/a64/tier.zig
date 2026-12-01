@@ -346,8 +346,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             }
             if (go == .compiled) {
                 const jl = @min(left, jc.max_jl);
-                xs = jc.slotIndex(blk);
                 const ret = jc.enter(cpu, blk, x, jl);
+                // The module that returned (with chaining, maybe not blk's).
+                xs = jc.lastSlot(cpu);
                 left = left - jl + (ret >> 8);
                 // A region charges every further member in full before it
                 // runs (like blk above); `code` refers to the last one.

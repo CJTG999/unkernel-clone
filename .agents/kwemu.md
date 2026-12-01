@@ -257,8 +257,11 @@ names the member a region left from.
   order). Anything else returns to `run`. Tail calls keep the wasm stack
   flat, so the host stack does not grow with the guest's call depth;
   without cheap tail calls (JavaScriptCore) there is no chaining. Growth
-  along exits counts only exits that reach `run`, so chained regions grow
-  by their page only.
+  along exits goes on: `State.cur_slot` names the module that runs (set by
+  `enter` and by every chained entry), `chainOut` counts an exit from an
+  open region to another module's block in that block's `hits`, and the
+  exit that reaches the threshold returns to `run`, whose `noteExit`
+  (with `cur_slot`) grows the region.
 - **Module format v2** (caps bit 8, `emitRegionV2`, off by default). A
   region's members are split into clusters, the strongly connected
   components of their branches (`I.clusterEdges`), and each cluster is a

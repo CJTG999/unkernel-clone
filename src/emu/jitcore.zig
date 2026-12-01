@@ -181,6 +181,9 @@ pub const State = if (enabled) extern struct {
     grow_threshold: u32,
     /// The lowest table index of the pool's stubs (`askHost`).
     slot_base: u32,
+    /// Pool entry of the module that runs (or ran last): set by `enter` and
+    /// by chained entries (`chainOut`), read by `noteExit`.
+    cur_slot: u32,
     /// cap_chain is usable: compiled code enters other modules itself.
     chain: bool,
     /// Per pool entry: its table index - slot_base.
@@ -526,8 +529,15 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     b.jx.st = s | ref_bit; // referenced (clock)
     cpu.priv.jit.entries += 1;
     cpu.priv.jit.cur = @intFromPtr(b);
+    cpu.priv.jit.cur_slot = s & slot_mask;
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&cpu.priv.jit.zero);
     return pool[s & slot_mask](@intFromPtr(x), @intFromPtr(cpu), irqp, jl);
+}
+
+/// Pool entry of the module whose code returned from `enter` (the entered
+/// one, or the last one chained to): the region an exit left (`noteExit`).
+pub inline fn lastSlot(cpu: *Cpu) u32 {
+    return cpu.priv.jit.cur_slot;
 }
 
 /// `enter` returned "handed back" (the interpreter finishes the pass).
@@ -1501,6 +1511,70 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_eqz);
                 e.op(W.br_if);
                 e.uleb(0);
+                // Growth along exits (`noteExit`), counted here: an exit from
+                // an open region (pool entry cur_slot) towards a block of
+                // another module counts towards that block's `hits`; the
+                // exit that would reach the region's threshold goes to `run`,
+                // whose noteExit counts it and grows the region.
+                const own = l_next;
+                const h = l_cur;
+                const hits_off = blocks_off + @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
+                e.get(l_cpu);
+                e.addr();
+                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
+                e.set(own);
+                e.get(lt);
+                e.k64(slot_mask);
+                e.op(W.i64_and);
+                e.get(own);
+                e.op(W.i64_ne);
+                e.open(W.@"if", W.void_t);
+                e.get(l_cpu);
+                e.get(own);
+                e.k64(3);
+                e.op(W.i64_shl);
+                e.op(W.i64_add);
+                e.addr();
+                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "page"));
+                e.k64(page_closed);
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                e.open(W.@"if", W.void_t);
+                e.get(I.l_e);
+                e.addr();
+                e.mem(W.i64_load32_u, 2, hits_off);
+                e.k64(1);
+                e.op(W.i64_add);
+                e.set(h);
+                e.get(h);
+                e.get(l_cpu);
+                e.addr();
+                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
+                // max(1, size >> 10)
+                e.get(l_cpu);
+                e.get(own);
+                e.k64(1);
+                e.op(W.i64_shl);
+                e.op(W.i64_add);
+                e.addr();
+                e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
+                e.k64(10);
+                e.op(W.i64_shr_u);
+                e.tee(I.l_va);
+                e.k64(1);
+                e.get(I.l_va);
+                e.op(W.i64_eqz);
+                e.op(W.select);
+                e.op(W.i64_mul);
+                e.op(W.i64_ge_u);
+                e.op(W.br_if);
+                e.uleb(2); // leave
+                e.get(I.l_e);
+                e.addr();
+                e.get(h);
+                e.mem(W.i64_store32, 2, hits_off);
+                e.close();
+                e.close();
                 // the budget covers it, nothing stops it
                 e.get(l_jl);
                 e.get(I.l_e);
@@ -1531,6 +1605,12 @@ pub fn Jit(comptime I: type) type {
                 e.k64(blocks_off);
                 e.op(W.i64_add);
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
+                e.get(l_cpu);
+                e.addr();
+                e.get(lt);
+                e.k64(slot_mask);
+                e.op(W.i64_and);
+                e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
                 e.statCx(Cx.chained);
                 e.get(l_x);
                 e.get(l_cpu);
