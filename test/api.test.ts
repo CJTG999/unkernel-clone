@@ -1488,26 +1488,34 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		await sh(`rm -f /tmp/spin; for i in $(seq ${opts.cpus}); do (while :; do :; done) & echo $! >> /tmp/spin; done`);
 		const id2 = await memfd(MFD, 7);
 		const g = await shm.openId(id2);
-		const times: number[] = [];
+		// With each read, this thread's own longest delay meanwhile (zero timers, one after the other): with every
+		// test of the suite at once (inline kernels run on this thread) it alone can exceed a yield, and the read's
+		// answer waits for it too. The ring's reads are judged by those during which this thread stayed free.
+		const reads: Array<{ ms: number; lag: number }> = [];
 		for (let i = 0; i < 25; i++) {
+			let reading = true, lag = 0;
+			const sampler = (async () => {
+				while (reading) {
+					const t1 = performance.now();
+					await new Promise((res) => setTimeout(res, 0));
+					lag = Math.max(lag, performance.now() - t1);
+				}
+			})();
 			const t0 = performance.now();
 			const b = await g.read(i * 65536, 524288);
-			times.push(performance.now() - t0);
+			const ms = performance.now() - t0;
+			reading = false;
+			await sampler;
+			reads.push({ ms, lag });
 			assert.equal(fnv32(b), fnv32(pattern.subarray(i * 65536, i * 65536 + 524288)));
 		}
-		times.sort((x, y) => x - y);
-		const median = times[12]!;
-		// This thread's own delay (a zero timer): with every test of the suite at once it alone can exceed a yield.
-		const lags: number[] = [];
-		for (let i = 0; i < 9; i++) {
-			const t0 = performance.now();
-			await new Promise((res) => setTimeout(res, 0));
-			lags.push(performance.now() - t0);
-		}
-		const lag = lags.sort((x, y) => x - y)[4]!;
-		t.diagnostic(`${via}: reads of 512 KiB with the guest busy: median ${median.toFixed(2)} ms, longest ${times.at(-1)!.toFixed(1)} ms (this thread's timer delay ${lag.toFixed(2)} ms)`);
+		const mid = (xs: number[]) => xs.sort((x, y) => x - y)[xs.length >> 1]!;
+		const median = mid(reads.map((r) => r.ms)), free = reads.filter((r) => r.lag < 3).map((r) => r.ms);
+		const freeMedian = free.length ? mid(free) : NaN;
+		t.diagnostic(`${via}: reads of 512 KiB with the guest busy: median ${median.toFixed(2)} ms, longest ${Math.max(...reads.map((r) => r.ms)).toFixed(1)} ms; ` +
+			`${free.length} with this thread free (timer delays under 3 ms): median ${freeMedian.toFixed(2)} ms`);
 		if (via === "in place") assert.ok(median < 2, `in place: median ${median} ms`);
-		if (via === "ring" && lag < 2) assert.ok(median < 8, `through the ring: median ${median} ms (a message waits for the kernel's 20 ms yield)`);
+		if (via === "ring" && free.length >= 3) assert.ok(freeMedian < 8, `through the ring, this thread free: median ${freeMedian} ms of ${free.length} reads (a message waits for the kernel's 20 ms yield)`);
 		assert.equal(shm.stats.inPlaceReads > 0, inPlace, JSON.stringify(shm.stats));
 
 		if (inPlace) {
