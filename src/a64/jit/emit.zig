@@ -387,6 +387,7 @@ pub fn epilogue(e: *Emit, use: Use) void {
 
 pub const selfLoop = branch.selfLoop;
 pub const targets = branch.targets;
+pub const clusterEdges = branch.clusterEdges;
 pub const memberTail = branch.memberTail;
 pub const indirect = branch.indirect;
 

@@ -208,10 +208,28 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_nosimd.addArgs(&.{ "--name", "a64-nosimd" });
     unit_a64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
     unit_a64_wasm_nosimd.has_side_effects = true;
+    // Again with regions in module format v2 and chaining between modules
+    // (jitcore.zig cap_v2, cap_chain), with tail calls and, for v2, without.
+    const unit_a64_wasm_v2 = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_v2.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_v2.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_v2.addArgs(&.{ "--name", "a64-v2" });
+    unit_a64_wasm_v2.setEnvironmentVariable("KWEMU_JIT_V2", "1");
+    unit_a64_wasm_v2.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
+    unit_a64_wasm_v2.has_side_effects = true;
+    const unit_a64_wasm_v2nt = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_v2nt.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_v2nt.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_v2nt.addArgs(&.{ "--name", "a64-v2-notail" });
+    unit_a64_wasm_v2nt.setEnvironmentVariable("KWEMU_JIT_V2", "1");
+    unit_a64_wasm_v2nt.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
+    unit_a64_wasm_v2nt.has_side_effects = true;
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
     test_step.dependOn(&b.addRunArtifact(unit_a64).step);
     test_step.dependOn(&unit_a64_wasm_run.step);
     test_step.dependOn(&unit_a64_wasm_nosimd.step);
+    test_step.dependOn(&unit_a64_wasm_v2.step);
+    test_step.dependOn(&unit_a64_wasm_v2nt.step);
     test_step.dependOn(&a64_e2e.step);
 }
 

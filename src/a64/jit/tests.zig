@@ -142,14 +142,19 @@ test "a64 jit: two blocks on two pages that branch to each other form a region" 
     var budgets: [44]u64 = undefined;
     for (0..40) |i| budgets[i] = i + 1;
     budgets[40..].* = .{ 1000, 9999, 10000, 10001 };
-    for (budgets) |budget| {
+    // Without chaining (the exits reach `run`, which grows the region), and
+    // with it where the host offers it (the modules enter each other).
+    for ([_]bool{ false, true }) |chain| for (budgets) |budget| {
         var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
         defer for (&ms) |*m| m.deinit();
         for (&ms) |*m| {
             m.code(0x20000, &.{ movz_x1_5, b(0x20004, 0x10000) });
             m.code(0x10000, &.{ movz_x0_1, movz_x2_3, b(0x10008, 0x20000) });
             for (0..3) |k| m.regs.x[k] = 0x1111 * (k + 7);
-            if (jc.enabled) m.cpu.priv.jit.grow_threshold = 1;
+            if (jc.enabled) {
+                m.cpu.priv.jit.grow_threshold = 1;
+                m.cpu.priv.jit.chain = chain and m.cpu.priv.jit.chain;
+            }
         }
         const kt = ms[0].run(budget);
         const kr = ms[1].runRef(budget);
@@ -159,10 +164,10 @@ test "a64 jit: two blocks on two pages that branch to each other form a region" 
         if (jc.enabled and budget >= 1000) {
             const st = jitStats(&ms[0]);
             // The first region grew along its exit to the other page.
-            try t.expect(st.exit_grows >= 1);
+            if (!st.chain) try t.expect(st.exit_grows >= 1);
             try t.expect(st.entries < 100);
         }
-    }
+    };
 }
 
 test "a64 jit: a flush asked for during a compile looks the block up again" {
@@ -236,7 +241,7 @@ test "a64 jit: nursery resets and the tenured ring keep running the right code" 
             // stays compiled across the nursery resets of later passes.
             const st = jitStats(&ms[0]);
             try t.expect(st.compiles <= 23);
-            try t.expect(st.entries >= 6 * 20);
+            if (!st.chain) try t.expect(st.entries >= 6 * 20);
         }
     }
 }
@@ -257,4 +262,66 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
         if (x.pc == pc) break x;
     } else return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
+}
+
+/// Four blocks on four pages in a loop, each a module of its own (regions of
+/// one member, no growth): A, B, C (which rings a doorbell when x5 = 1 by
+/// storing x5 at [x6]), D, back to A. Every transfer is between modules.
+fn modulesLoop(m: *Machine) void {
+    const addi_x0: u32 = 0x9100_0400; // add x0, x0, #1
+    const str_w5: u32 = 0xb900_00c5; // str w5, [x6]
+    for (0..4) |k| {
+        const va: u64 = 0x10000 + k * 0x1000;
+        const next: u64 = 0x10000 + ((k + 1) % 4) * 0x1000;
+        if (k == 2) m.code(va, &.{ str_w5, addi_x0, b(va + 8, next) }) else m.code(va, &.{ addi_x0, b(va + 4, next) });
+    }
+    m.mapData(0x40000, 1);
+    m.regs.x[6] = 0x40000;
+    m.regs.pc = 0x10000;
+    if (jc.enabled) {
+        m.cpu.priv.jit.region_max = 1;
+        m.cpu.priv.jit.grow_threshold = std.math.maxInt(u32);
+    }
+}
+
+test "a64 jit: modules entered by compiled code (chaining): budgets, interrupts" {
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| modulesLoop(m);
+    const T = &ms[0];
+    const R = &ms[1];
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+    // Chaining: the loop stays in compiled code, `run` enters it about once
+    // per kw_run (cap_chain; else once per block).
+    if (jc.enabled and T.cpu.priv.jit.chain) {
+        const e0 = T.cpu.priv.jit.entries;
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+        try t.expect(T.cpu.priv.jit.entries - e0 < 10);
+    }
+    // Every budget ends exactly where the reference loop's does.
+    for (1..80) |budget| {
+        for (&ms) |*m| {
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = 0;
+            m.cpu.icount = 0;
+        }
+        const et = T.run(budget);
+        const er = R.runRef(budget);
+        try t.expectEqual(er, et);
+        try t.expectEqual(R.cpu.icount, T.cpu.icount);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&T.regs), std.mem.asBytes(&R.regs)));
+    }
+    // A doorbell rung in C is seen before D runs: at D's start, after A, B
+    // and C (2 + 2 + 3 instructions), as the interpreter sees it at C's end.
+    const bell: *volatile u32 = @ptrCast(@alignCast(T.at(0x40000).ptr));
+    bell.* = 0;
+    T.cpu.irq_pending = bell;
+    T.regs.x[5] = 1;
+    T.regs.pc = 0x10000;
+    T.cpu.icount = 0;
+    try t.expectEqual(@as(u32, mach.EV_INTERRUPT), T.run(100000));
+    try t.expectEqual(@as(u64, 0x13000), T.regs.pc);
+    try t.expectEqual(@as(u64, 7), T.cpu.icount);
+    bell.* = 0;
+    T.cpu.irq_pending = null;
 }

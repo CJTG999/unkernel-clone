@@ -202,6 +202,24 @@ pub fn targets(o: Op, b: *const Block) [2]?u64 {
     };
 }
 
+/// Where op o of member b continues, for grouping a v2 region's members into
+/// functions (jitcore.zig, `emitRegionV2`): branch targets, side exits, the
+/// fall-through of a conditional terminator, a call's return site (where
+/// the code goes on after the call), and every member after an indirect
+/// jump (an interpreter's dispatch). Not a call's target and not a return
+/// (BR X30): those are calls and returns between functions, not loops.
+pub const Edges = struct { t: [2]?u64 = .{ null, null }, all: bool = false };
+pub fn clusterEdges(o: Op, b: *const Block) Edges {
+    return switch (o.h) {
+        .bcond_x, .cbz_x, .tbz_x, .b, .goto => .{ .t = .{ o.imm, null } },
+        .bcond, .cbz, .tbz => .{ .t = .{ o.imm, b.end_pc } },
+        .bl => .{ .t = .{ b.end_pc, o.imm } },
+        .blr => .{ .t = .{ b.end_pc, null } },
+        .br => .{ .all = true },
+        else => .{},
+    };
+}
+
 /// After member b's terminator `last` (which set l_npc): continue at the
 /// members it may reach (an indirect one compares with every member).
 pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
@@ -683,7 +701,9 @@ test "a64 jit branch: a self-loop runs inside a region as a guest: exact budgets
     defer p.deinit();
     p.load(guest_loop.p0, guest_loop.p1);
     try tt.expectEqual(@as(u32, mach.EV_BUDGET), try p.go(guest_loop.regs, 5000));
-    if (jc.enabled) try tt.expect(guestAt(&p.m[0], 0x10100));
+    // (With chaining the exits do not reach `run`, which grows regions: the
+    // modules enter each other instead.)
+    if (jc.enabled and !p.m[0].cpu.priv.jit.chain) try tt.expect(guestAt(&p.m[0], 0x10100));
     for (1..100) |budget| _ = try p.go(guest_loop.regs, budget);
     for ([_]u64{ 997, 998, 999, 1000, 1001, 4096 }) |budget| _ = try p.go(guest_loop.regs, budget);
     if (!jc.enabled) return;
