@@ -225,6 +225,7 @@ fn generic(e: *Emit, o: Op, at: At) void {
     e.open(W.@"if", W.void_t);
     e.handBack(at.k, at.pc); // sync reloads on the way out
     e.close();
+    e.forgetChecks();
     if (e.rg) |rg| e.regionSide(rg, at.pc +% 4, at.k, at.b) else {
         e.exit(at.pc +% 4, jc.code_side + at.k);
         e.brExit();

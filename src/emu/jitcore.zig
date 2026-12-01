@@ -834,8 +834,8 @@ const jst_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "st");
 /// next (2 m = member m's checked entry, 2 m + 1 = member m itself; see
 /// `emitMembers`), the address of the member being run (stored to
 /// cpu.jit.cur on exit), the tgen of a member while its checked entry tests
-/// it, and the tgen of the member being run (the generation of the current
-/// exec-TLB fill of its page).
+/// it, and the members checked in this run of the function (a bit per
+/// position, `checkedEntry`).
 pub const n_region_locals = 4;
 
 pub const Error = error{ Unsupported, Overflow };
@@ -870,12 +870,14 @@ pub const Error = error{ Unsupported, Overflow };
 //    on for good, and a re-decode gives a block nursery ops (another
 //    number), so this is "still the same decode".
 //  - m is valid under the current fill of its own page: blocks[m].tgen
-//    equals l_g, the tgen of the member being run (a generation is unique
-//    to one fill of one page, and that fill is live), or else the
-//    generation of one of the two exec-TLB entries of m's page's set,
-//    exactly what `lookup` checks; l_g then becomes m's tgen. Nothing in
-//    compiled code changes the exec TLB (stores into code hand back), so a
-//    check made here holds until the module returns.
+//    is the generation of one of the two exec-TLB entries of m's page's
+//    set, exactly what `lookup` checks. Nothing in compiled code changes
+//    the exec TLB or a block (stores into code hand back), so a check made
+//    here holds until the function returns: these two are made at the
+//    first entry into m in a run of the function only (l_g has a bit per
+//    member checked; the entered member's is set), and again after an
+//    interpreter call that stored into decoded code or ran IC IVAU
+//    (`forgetChecks`).
 //  - like `run`: the budget covers all of m (jl >= its instructions) and
 //    `I.poll` says nothing stops it (no interrupt pending; on A64 SMP, no
 //    code changed by another CPU).
@@ -1344,6 +1346,15 @@ pub fn Jit(comptime I: type) type {
                 e.uleb(e.nest - rg.top);
             }
 
+            /// Code ran that may have changed blocks or exec-TLB entries (an
+            /// interpreter call that stored into decoded code or ran IC IVAU):
+            /// the next checked entry into every member checks it again.
+            pub fn forgetChecks(e: *Emit) void {
+                if (e.rg == null) return;
+                e.k64(0);
+                e.set(l_g);
+            }
+
             /// v2: leave the running member for member t (another one): make
             /// lazy state architectural, store what the member wrote, and call
             /// t's function (whose head is t's checked entry) in tail position.
@@ -1463,9 +1474,6 @@ pub fn Jit(comptime I: type) type {
                     e.set(I.l_code);
                     e.close();
                 }
-                const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / 2;
-                const gen_off = tlb_x_off + @offsetOf(XTlb, "gen");
-                const bs = @sizeOf(Block);
                 const lt = l_tg; // a region local of the core, free at the exit
                 e.get(I.l_code);
                 e.k64(code_done);
@@ -1475,61 +1483,7 @@ pub fn Jit(comptime I: type) type {
                 e.open(W.@"if", W.void_t);
                 e.open(W.block, W.void_t); // leave: return to run
                 e.open(W.block, W.void_t); // hit: l_e + blocks_off is the block
-                // l_va = cpu + exec-TLB set offset, l_e = cpu + block set offset
-                e.get(l_cpu);
-                e.get(I.l_npc);
-                e.k64(12);
-                e.op(W.i64_shr_u);
-                e.k64(xtlb_sets - 1);
-                e.op(W.i64_and);
-                e.k64(2 * @sizeOf(XTlb));
-                e.op(W.i64_mul);
-                e.op(W.i64_add);
-                e.set(I.l_va);
-                e.get(l_cpu);
-                e.get(I.l_npc);
-                e.k64(1);
-                e.op(W.i64_shr_u);
-                e.get(I.l_npc);
-                e.k64(15);
-                e.op(W.i64_shr_u);
-                e.op(W.i64_xor);
-                e.k64(nsets - 1);
-                e.op(W.i64_and);
-                e.k64(2 * bs);
-                e.op(W.i64_mul);
-                e.op(W.i64_add);
-                e.set(I.l_e);
-                for (0..2) |way| {
-                    if (way == 1) {
-                        e.get(I.l_e);
-                        e.k64(bs);
-                        e.op(W.i64_add);
-                        e.set(I.l_e);
-                    }
-                    e.get(I.l_e);
-                    e.addr();
-                    e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "pc"));
-                    e.get(I.l_npc);
-                    e.op(W.i64_eq);
-                    e.get(I.l_e);
-                    e.addr();
-                    e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "tgen"));
-                    e.tee(lt);
-                    e.get(I.l_va);
-                    e.addr();
-                    e.mem(W.i64_load, 3, gen_off);
-                    e.op(W.i64_eq);
-                    e.get(lt);
-                    e.get(I.l_va);
-                    e.addr();
-                    e.mem(W.i64_load, 3, gen_off + @sizeOf(XTlb));
-                    e.op(W.i64_eq);
-                    e.op(W.i32_or);
-                    e.op(W.i32_and);
-                    e.op(W.br_if);
-                    e.uleb(0); // hit
-                }
+                e.lookupFast(lt);
                 e.op(W.br);
                 e.uleb(1); // leave
                 e.close(); // hit
@@ -1674,6 +1628,80 @@ pub fn Jit(comptime I: type) type {
                 e.close(); // leave
                 e.statCx(Cx.chain_left);
                 e.close(); // if done
+            }
+
+            /// THE COPY OF `run`'S BLOCK LOOKUP IN COMPILED CODE (`chainOut`;
+            /// keep it in step with kwemu.Cpu.lookupIn and kwemu.blockSet).
+            /// For the pc in I.l_npc: l_va = cpu + byte offset of pc's
+            /// exec-TLB set (`tlb_x`, 2 ways of XTlb, set (pc >> 12) &
+            /// (sets - 1)); l_e = cpu + byte offset of pc's block-table set
+            /// (`blocks`, 2 ways of Block, set ((pc >> 1) ^ (pc >> 15)) &
+            /// (nsets - 1)); then for way 0, way 1 (l_e advanced by one
+            /// Block): branch to the enclosing block (depth 0) with l_e at
+            /// the way if Block.pc == pc and Block.tgen equals the `gen` of
+            /// either exec-TLB way of the set; else fall through. Assumes:
+            /// blocks are keyed by virtual pc alone, a generation is unique to
+            /// one exec-TLB fill (so tgen == gen means valid under the live
+            /// fill), no host addresses. `lt` is a scratch local.
+            fn lookupFast(e: *Emit, lt: u32) void {
+                const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / 2;
+                const gen_off = tlb_x_off + @offsetOf(XTlb, "gen");
+                const bs = @sizeOf(Block);
+                // l_va = cpu + exec-TLB set offset, l_e = cpu + block set offset
+                e.get(l_cpu);
+                e.get(I.l_npc);
+                e.k64(12);
+                e.op(W.i64_shr_u);
+                e.k64(xtlb_sets - 1);
+                e.op(W.i64_and);
+                e.k64(2 * @sizeOf(XTlb));
+                e.op(W.i64_mul);
+                e.op(W.i64_add);
+                e.set(I.l_va);
+                e.get(l_cpu);
+                e.get(I.l_npc);
+                e.k64(1);
+                e.op(W.i64_shr_u);
+                e.get(I.l_npc);
+                e.k64(15);
+                e.op(W.i64_shr_u);
+                e.op(W.i64_xor);
+                e.k64(nsets - 1);
+                e.op(W.i64_and);
+                e.k64(2 * bs);
+                e.op(W.i64_mul);
+                e.op(W.i64_add);
+                e.set(I.l_e);
+                for (0..2) |way| {
+                    if (way == 1) {
+                        e.get(I.l_e);
+                        e.k64(bs);
+                        e.op(W.i64_add);
+                        e.set(I.l_e);
+                    }
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "pc"));
+                    e.get(I.l_npc);
+                    e.op(W.i64_eq);
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "tgen"));
+                    e.tee(lt);
+                    e.get(I.l_va);
+                    e.addr();
+                    e.mem(W.i64_load, 3, gen_off);
+                    e.op(W.i64_eq);
+                    e.get(lt);
+                    e.get(I.l_va);
+                    e.addr();
+                    e.mem(W.i64_load, 3, gen_off + @sizeOf(XTlb));
+                    e.op(W.i64_eq);
+                    e.op(W.i32_or);
+                    e.op(W.i32_and);
+                    e.op(W.br_if);
+                    e.uleb(0); // hit
+                }
             }
 
             /// -Dkwemu-stats: count JitStats.hb[Cx.base + i] (`Cx`).
@@ -2269,9 +2297,8 @@ pub fn Jit(comptime I: type) type {
                 e.close();
                 // l_next = 2 pos + unchecked; l_cur = cpu.jit.cur (the entered
                 // member, or the member that called: `transferV2` stores it);
-                // l_g = the entered member's tgen (from `f`: run validated it)
-                // or 0 (no block's tgen: the first checked entry tests the exec
-                // TLB).
+                // l_g = the members checked so far (`checkedEntry`): from `f`
+                // the entered one (run validated it), else none.
                 e.get(l_jl);
                 e.k64(v2_pos_shift - 1);
                 e.op(W.i64_shr_u);
@@ -2290,9 +2317,13 @@ pub fn Jit(comptime I: type) type {
                 e.k64(0);
                 e.op(W.i64_lt_s);
                 e.open(W.@"if", W.void_t);
-                e.get(l_cur);
-                e.addr();
-                e.mem(W.i64_load, 3, @offsetOf(Block, "tgen"));
+                e.k64(1);
+                e.get(l_jl);
+                e.k64(v2_pos_shift);
+                e.op(W.i64_shr_u);
+                e.k64(0xff);
+                e.op(W.i64_and);
+                e.op(W.i64_shl);
                 e.set(l_g);
                 e.close();
                 e.get(l_jl);
@@ -2410,16 +2441,25 @@ pub fn Jit(comptime I: type) type {
         /// a checked entry falls through into its member, and a member never falls
         /// through (every path of it ends in a branch).
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
-            // l_cur = cpu.jit.cur (the entered member), l_g = its tgen,
-            // l_next = 2 * its index + 1
+            // l_cur = cpu.jit.cur (the entered member), l_g = the members
+            // checked so far (`checkedEntry`): the entered one, l_next = 2 *
+            // its index + 1
             e.get(l_cpu);
             e.addr();
             e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
             e.set(l_cur);
             e.get(l_cur);
             e.addr();
-            e.mem(W.i64_load, 3, @offsetOf(Block, "tgen"));
+            e.mem(W.i64_load32_u, 2, jst_off);
+            e.k64(member_shift);
+            e.op(W.i64_shr_u);
+            e.k64(0xff);
+            e.op(W.i64_and);
             e.set(l_g);
+            e.k64(1);
+            e.get(l_g);
+            e.op(W.i64_shl);
+            e.set(l_g); // the entered member is checked (run looked it up)
             e.get(l_cur);
             e.addr();
             e.mem(W.i64_load32_u, 2, jst_off);
@@ -2495,31 +2535,41 @@ pub fn Jit(comptime I: type) type {
         fn checkedEntry(e: *Emit, rg: *Region, m: usize) void {
             const b = rg.block(m);
             const at = blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block);
+            const bit = @as(u64, 1) << @intCast(if (e.v2) rg.pos[m] else m);
+            // At every entry: nothing stops it, the budget covers it.
             I.poll(e);
             e.get(l_jl);
             e.k64(b.ninsn);
             e.op(W.i64_lt_u);
             e.op(W.i32_or);
-            // The same decoded block: its ops have the number they had when
-            // this module was emitted (tenured op numbers are never reused).
+            e.open(W.@"if", W.void_t);
+            e.statInc(Jx.region_stop);
+            e.exit(b.pc, code_done_stop);
+            e.brExit();
+            e.close();
+            // At the first entry into m in this run of the function (l_g, the
+            // members checked so far; compiled code changes no block and no
+            // exec-TLB entry, and `forgetChecks` clears it after an
+            // interpreter call that may have): the same decoded block (its
+            // ops have the number they had when this module was emitted;
+            // tenured op numbers are never reused), valid under the current
+            // fill of its page (its tgen is the generation of one of the two
+            // exec-TLB entries of its page's set, like `lookup`).
+            e.get(l_g);
+            e.k64(bit);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.open(W.@"if", W.void_t);
             e.get(l_cpu);
             e.addr();
             e.mem(W.i32_load, 2, at + @offsetOf(Block, "op"));
             e.k32(@bitCast(b.op));
             e.op(W.i32_ne);
-            e.op(W.i32_or);
-            // Valid under the current fill of its page: the generation the member
-            // being run was validated under (l_g), else the generation of one of
-            // the two exec-TLB entries of its page's set (like `lookup`).
             const set: u64 = tlb_x_off + 2 * ((b.pc >> 12) % xtlb_sets) * @sizeOf(XTlb) + @offsetOf(XTlb, "gen");
             e.get(l_cpu);
             e.addr();
             e.mem(W.i64_load, 3, at + @offsetOf(Block, "tgen"));
             e.tee(l_tg);
-            e.get(l_g);
-            e.op(W.i64_ne);
-            e.open(W.@"if", W.i32_t);
-            e.get(l_tg);
             e.get(l_cpu);
             e.addr();
             e.mem(W.i64_load, 3, set);
@@ -2530,21 +2580,21 @@ pub fn Jit(comptime I: type) type {
             e.mem(W.i64_load, 3, set + @sizeOf(XTlb));
             e.op(W.i64_ne);
             e.op(W.i32_and);
-            e.op(W.@"else");
-            e.k32(0);
-            e.close();
             e.op(W.i32_or);
             e.open(W.@"if", W.void_t);
-            e.statInc(Jx.region_stop);
+            e.statInc(Jx.region_stale);
             e.exit(b.pc, code_done_stop);
             e.brExit();
+            e.close();
+            e.get(l_g);
+            e.k64(bit);
+            e.op(W.i64_or);
+            e.set(l_g);
             e.close();
             e.get(l_jl);
             e.k64(b.ninsn);
             e.op(W.i64_sub);
             e.set(l_jl);
-            e.get(l_tg);
-            e.set(l_g);
             e.statInc(Jx.region_hops);
         }
 

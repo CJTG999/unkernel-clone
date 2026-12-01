@@ -26,6 +26,8 @@
 // once (what js/core/jit.ts does to have V8 compile it inside the call), and
 // then the export kwemu_test_compile_hook, if the instance has one (the unit
 // tests' stand-in for another CPU acting during a compile).
+// KWEMU_JIT_DUMP=DIR keeps every module as DIR/NNNN.wasm (for wasm-dis).
+import { writeFileSync } from "node:fs";
 export function createJitHost({ available = true, eager = false, mem32 = false, strict = false, table: table_ = true, simd = process.env.KWEMU_JIT_SIMD !== "0", fma = process.env.KWEMU_JIT_FMA !== "0", tail = process.env.KWEMU_JIT_TAIL !== "0", v2 = process.env.KWEMU_JIT_V2 === "1", chain = process.env.KWEMU_JIT_CHAIN === "1" } = {}) {
   const fused = simd && fma && fusedFma();
   let mem, table, hook, big = true;
@@ -39,6 +41,7 @@ export function createJitHost({ available = true, eager = false, mem32 = false, 
       try {
         if (!table) throw new Error("the module does not export __indirect_function_table");
         const bytes = new Uint8Array(mem.buffer, Number(ptr), Number(len)).slice();
+        if (process.env.KWEMU_JIT_DUMP) writeFileSync(`${process.env.KWEMU_JIT_DUMP}/${String(stats.compiles).padStart(4, "0")}.wasm`, bytes);
         const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { memory: mem, table } });
         if (saved.has(slot)) {
           if (strict) stats.errors.push(`compile into installed slot ${slot}`);

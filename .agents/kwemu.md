@@ -240,11 +240,17 @@ names the member a region left from.
   makes big regions wait longer; a round trip through `run` costs about
   30 ns (A64, 7-Zip's LZMA, 2026-11-23).
 - **Checked entry** (`checkedEntry`). Every branch into another member m
-  goes through m's checked entry: m's `op` is still the op index it was
-  compiled from; m is valid under the current exec-TLB fill of its page
-  (`tgen` equals l_g, the running member's `tgen`, or the generation of
-  one of the two exec-TLB entries of m's set; l_g then becomes m's
-  `tgen`); `jl` covers all of m; `*irqp` is 0. Then it charges m. An
+  goes through m's checked entry: `jl` covers all of m; `*irqp` is 0; and
+  at the first entry into m in a run of the function, m's `op` is still
+  the op index it was compiled from and m is valid under the current
+  exec-TLB fill of its page (`tgen` is the generation of one of the two
+  exec-TLB entries of m's set). l_g has a bit per member that passed
+  these two (the entered member's is set): nothing in compiled code
+  changes a block or the exec TLB, so they hold until the function
+  returns, except after an interpreter call that stored into decoded code
+  or ran IC IVAU, which clears l_g (`forgetChecks`). Checking every entry
+  cost the hop-heavy harness guests 11-16% (fib, sha, interp; 2026-12-01).
+  Then it charges m. An
   indirect branch to the start of the running member tests only `jl` and
   `*irqp`. A failed check returns "done" with pc = m's start, and `run`
   looks m up. The checks exist once per member, and a branch site is 6
@@ -297,9 +303,9 @@ names the member a region left from.
 - Precise state on fault, trap and hand-back: registers are written back
   at the single exit, and `run` continues from op k of the named member.
 - A member runs only while it is the decode it was compiled from and valid
-  under the current fill of its page, checked at every branch into it.
-  Nothing in compiled code changes the exec TLB, so the check holds until
-  the module returns. Flushes, `kw_set_pgd`, IC IVAU, SMC, remaps and
+  under the current fill of its page, checked at the first branch into it
+  in a run of its function (Checked entry). Nothing in compiled code
+  changes the exec TLB, so the check holds until the function returns. Flushes, `kw_set_pgd`, IC IVAU, SMC, remaps and
   unmaps stop exactly the branches into the affected page.
 - SMC: compiled stores into code pages miss the write TLB and hand back;
   the interpreter's store retires the generations.
