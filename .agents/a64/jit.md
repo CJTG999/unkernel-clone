@@ -375,10 +375,10 @@ exactly that meaning.
   B/H/S lanes.
 - **AdvSIMD FP fast paths.** Vector FADD, FSUB, FMUL, FDIV, FMAX, FMIN,
   FMAXNM, FMINNM, FSQRT, FCMEQ, FCMGE, FCMGT, compares with zero (2S, 4S,
-  2D), FABS, FNEG (all bits, no fast-path guard), single-precision FMLA/FMLS
-  (vector and by-element, computed in f64x2 without double rounding; where
-  the host's multiply-adds are fused, `relaxed_madd`/`relaxed_nmadd` for
-  2S, 4S and also 2D, each lane in range or an exact zero), and
+  2D), FABS, FNEG (all bits, no fast-path guard), FMLA/FMLS (vector and
+  by-element: 2S/4S promoted to f64x2, 2D uses the scalar TwoProd and
+  TwoSum method lane by lane. Where the host multiply-adds are fused,
+  all three use `relaxed_madd`/`relaxed_nmadd`), and
   2S/4S SCVTF/UCVTF (FPCR and FPSR.IXC checks only) and FCVTZS/FCVTZU
   (per-lane range checks); the arithmetic checks each lane for a normal
   exponent or an exact zero, and checks active operand lanes for

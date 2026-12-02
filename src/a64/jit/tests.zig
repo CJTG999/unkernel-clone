@@ -110,6 +110,44 @@ test "a64 jit: fused multiply-add flushes subnormal inputs and sets IDC" {
     }
 }
 
+test "a64 jit: double FMLA and FMLS fuse with IXC set without host FMA" {
+    // Cancellation leaves an in-range, non-power-of-two product error.
+    // Separate multiply and add rounds that error away.
+    const unit = 0x1p-28;
+    const a: f64 = 1 + 3 * unit;
+    const b0: f64 = 1 + 5 * unit;
+    const b1: f64 = 1 + 7 * unit;
+    const cases = [_]struct { word: u32, subtract: bool, lanes: [2]usize }{
+        .{ .word = 0x4e62_cc20, .subtract = false, .lanes = .{ 0, 1 } }, // fmla v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4ee2_cc20, .subtract = true, .lanes = .{ 0, 1 } }, // fmls v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4fc2_1820, .subtract = false, .lanes = .{ 1, 1 } }, // fmla v0.2d, v1.2d, v2.d[1]
+        .{ .word = 0x4fc2_5020, .subtract = true, .lanes = .{ 0, 0 } }, // fmls v0.2d, v1.2d, v2.d[0]
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ case.word, svc });
+        m.regs.fpsr = c.FPSR_IXC;
+        m.regs.v[1] = @bitCast([2]f64{ a, a });
+        m.regs.v[2] = @bitCast([2]f64{ b0, b1 });
+        const sign: f64 = if (case.subtract) -1 else 1;
+        const rounded = [2]f64{ 1 + 8 * unit, 1 + 10 * unit };
+        const residue = [2]f64{ 15 * unit * unit, 21 * unit * unit };
+        m.regs.v[0] = @bitCast([2]f64{ -sign * rounded[case.lanes[0]], -sign * rounded[case.lanes[1]] });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual([2]f64{ sign * residue[case.lanes[0]], sign * residue[case.lanes[1]] }, @as([2]f64, @bitCast(m.regs.v[0])));
+        try t.expectEqual(c.FPSR_IXC, m.regs.fpsr);
+        if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        if (jc.enabled and kwemu.stats_on and jc.simd_ok and !jc.fma_ok) {
+            const generic = &m.cpu.priv.stats.jit.gen_words;
+            for (0..kwemu.gen_words_n) |entry| {
+                const key = @as(u64, case.word & 0xffff_fc00) | (1 << 32);
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
 /// movz x0, #7; b . - 4: a self-loop of two instructions at 0x10000.
 fn selfLoop(m: *Machine) void {
     m.code(0x10000, &.{ movz_x0_7, b(0x10004, 0x10000) });

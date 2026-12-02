@@ -310,8 +310,7 @@ fn byElem(raw: u32) ?V {
                 v.x = 2;
                 v.code = if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul;
             },
-            0b0001, 0b0101 => { // FMLA, FMLS by element (double only fused)
-                if (dbl and !jc.fma_ok) return null;
+            0b0001, 0b0101 => { // FMLA, FMLS by element
                 v.k = .fp_mla;
                 v.x = @intFromBool(opcode == 0b0101);
             },
@@ -452,7 +451,6 @@ fn threeSameFp(raw: u32) ?V {
             v.code = if (a) (if (dbl) cm.S.f64x2_min else cm.S.f32x4_min) else (if (dbl) cm.S.f64x2_max else cm.S.f32x4_max);
         },
         0b0_0_11001, 0b0_1_11001 => {
-            if (dbl and !jc.fma_ok) return null;
             v.k = .fp_mla;
             v.x = @intFromBool(a);
         },
@@ -1927,8 +1925,176 @@ fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
     e.close();
 }
 
+/// Push the v128 i64x2 mask "double lane of local l has a biased exponent
+/// in 580..1460" (where Dekker's TwoProd and Knuth's TwoSum are exact; as
+/// generic.zig's fmaRangeD).
+fn fmaRangeV(e: *Emit, l: u32) void {
+    e.get(l);
+    e.k32(52);
+    e.vop(cm.S.i64x2_shr_u);
+    k64x2(e, 0x7ff);
+    e.vop(v128_and);
+    k64x2(e, 580);
+    e.vop(cm.S.i64x2_sub);
+    e.set(lq + 3);
+    e.get(lq + 3);
+    k64x2(e, 0);
+    e.vop(cm.S.i64x2_ge_s);
+    e.get(lq + 3);
+    k64x2(e, 881);
+    e.vop(cm.S.i64x2_lt_s);
+    e.vop(v128_and);
+}
+
+/// Veltkamp split of the f64x2 in local l: hi into `hi`, lo into `lo` (tmp scratch).
+fn splitV(e: *Emit, l: u32, hi: u32, lo: u32, tmp: u32) void {
+    e.get(l);
+    k64x2(e, @bitCast(@as(f64, 134217729.0)));
+    e.vop(cm.S.f64x2_mul);
+    e.set(tmp);
+    e.get(tmp);
+    e.get(tmp);
+    e.get(l);
+    e.vop(cm.S.f64x2_sub);
+    e.vop(cm.S.f64x2_sub);
+    e.set(hi);
+    e.get(l);
+    e.get(hi);
+    e.vop(cm.S.f64x2_sub);
+    e.set(lo);
+}
+
+/// Knuth TwoSum of f64x2 locals a, b: s = fl(a + b) into `s`, the exact
+/// error into `err` (bb scratch).
+fn twoSumV(e: *Emit, a: u32, b: u32, s_: u32, err: u32, bb: u32) void {
+    e.get(a);
+    e.get(b);
+    e.vop(cm.S.f64x2_add);
+    e.set(s_);
+    e.get(s_);
+    e.get(a);
+    e.vop(cm.S.f64x2_sub);
+    e.set(bb);
+    e.get(a);
+    e.get(s_);
+    e.get(bb);
+    e.vop(cm.S.f64x2_sub);
+    e.vop(cm.S.f64x2_sub);
+    e.get(b);
+    e.get(bb);
+    e.vop(cm.S.f64x2_sub);
+    e.vop(cm.S.f64x2_add);
+    e.set(err);
+}
+
+/// FMLA/FMLS (vector and by element) on D lanes: the fused d +- n * m of
+/// each lane by generic.zig's scalar double FMADD method, lane-wise
+/// (Dekker TwoProd, three TwoSums; operands with exponents in 580..1460 or
+/// zero, a result in that range, not a power of two, and an error bound
+/// away from half an ulp), with FPSR.IXC already set; else the interpreter.
+/// Locals lq .. lq + 7 (lq + 3 also scratch for the range checks).
+fn emitFpMlaD(e: *Emit, v: V, at: At) void {
+    const sub = v.x == 1;
+    const m = lq;
+    const n_ = cm.vloc(v.n & 31);
+    const d_ = cm.vloc(v.d & 31);
+    getM(e, v);
+    e.set(m);
+    // operands in range or zero
+    fmaRangeV(e, n_);
+    isZeroMask(e, n_, true);
+    e.vop(v128_or);
+    fmaRangeV(e, m);
+    isZeroMask(e, m, true);
+    e.vop(v128_or);
+    e.vop(v128_and);
+    fmaRangeV(e, d_);
+    isZeroMask(e, d_, true);
+    e.vop(v128_or);
+    e.vop(v128_and);
+    e.vop(cm.S.i64x2_all_true);
+    fpcrFast(e);
+    e.op(W.i32_and);
+    ixcSet(e);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.i32_t);
+    {
+        // u = +-n (lq + 1); split u (hi lq + 4, lo lq + 5) and m (hi lq + 6, lo lq + 7)
+        e.get(n_);
+        if (sub) e.vop(cm.S.f64x2_neg);
+        e.set(lq + 1);
+        splitV(e, lq + 1, lq + 4, lq + 5, lq + 2);
+        splitV(e, m, lq + 6, lq + 7, lq + 2);
+        // p = u * m (lq + 2); perr (lq + 1) = ((uh*mh - p) + uh*ml + ul*mh) + ul*ml
+        e.get(lq + 1);
+        e.get(m);
+        e.vop(cm.S.f64x2_mul);
+        e.set(lq + 2);
+        e.get(lq + 4);
+        e.get(lq + 6);
+        e.vop(cm.S.f64x2_mul);
+        e.get(lq + 2);
+        e.vop(cm.S.f64x2_sub);
+        e.get(lq + 4);
+        e.get(lq + 7);
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_add);
+        e.get(lq + 5);
+        e.get(lq + 6);
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_add);
+        e.get(lq + 5);
+        e.get(lq + 7);
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_add);
+        e.set(lq + 1);
+        // s, serr = TwoSum(p, d)          -> lq + 4, lq + 5
+        twoSumV(e, lq + 2, d_, lq + 4, lq + 5, lq + 3);
+        // e, eerr = TwoSum(serr, perr)    -> lq + 6, lq + 7
+        twoSumV(e, lq + 5, lq + 1, lq + 6, lq + 7, lq + 3);
+        // r, rerr = TwoSum(s, e)          -> lq + 2, lq + 1
+        twoSumV(e, lq + 4, lq + 6, lq + 2, lq + 1, lq + 3);
+        // r in range and not a power of two
+        fmaRangeV(e, lq + 2);
+        e.get(lq + 2);
+        k64x2(e, 0x000f_ffff_ffff_ffff);
+        e.vop(v128_and);
+        k64x2(e, 0);
+        e.vop(cm.S.i64x2_ne);
+        e.vop(v128_and);
+        // |rerr| + 2 |eerr| < 0.99 * 2^(exp(r) - 53)
+        e.get(lq + 1);
+        e.vop(cm.S.f64x2_abs);
+        k64x2(e, @bitCast(@as(f64, 2.0)));
+        e.get(lq + 7);
+        e.vop(cm.S.f64x2_abs);
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_add);
+        e.get(lq + 2);
+        k64x2(e, 0x7ff0_0000_0000_0000);
+        e.vop(v128_and);
+        k64x2(e, @as(u64, 53) << 52);
+        e.vop(cm.S.i64x2_sub);
+        k64x2(e, @bitCast(@as(f64, 0.99)));
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_lt);
+        e.vop(v128_and);
+        e.vop(cm.S.i64x2_all_true);
+    }
+    e.op(W.@"else");
+    e.k32(0);
+    e.close();
+    e.open(W.@"if", W.void_t);
+    e.get(lq + 2);
+    cm.setV(e, v.d);
+    e.op(W.@"else");
+    vecFpSlow(e, v, at);
+    e.close();
+}
+
 fn emitFpMla(e: *Emit, v: V, at: At) void {
     if (jc.fma_ok) return emitFpMlaFused(e, v, at);
+    if (v.size == 3) return emitFpMlaD(e, v, at);
     const sub = v.x == 1;
     const m_loc = lq;
     const s_loc = lq + 1;
