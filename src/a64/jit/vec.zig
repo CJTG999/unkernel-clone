@@ -1716,15 +1716,13 @@ fn canGroup(v: V) bool {
 /// multiples of 2^-55, so products of two external lanes lie on the 2^-110
 /// grid. No computed lane is used as a factor. Even doubling a sum at each
 /// of 16 steps cannot overflow, and rounding to binary32 preserves the grid.
-/// Only IXC could be raised. With IXC clear, a second guard proves
-/// every result is an exact signed zero.
+/// Thus only IXC could be raised; the fast arm requires it already sticky.
 fn emitFpRun(e: *Emit, first: V, at: At) bool {
     if (!canGroup(first)) return false;
     var run: [16]V = undefined;
     var count: usize = 0;
     var inputs: u32 = 0;
     var writes: u32 = 0;
-    var zero_inputs: u32 = 0;
     for (e.x.member[at.k..]) |o| {
         if (count == run.len or o.h != .generic) break;
         const v = if (count == 0) first else decode(@truncate(o.aux())) orelse break;
@@ -1733,10 +1731,6 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
         const dest = @as(u32, 1) << @intCast(v.d);
         if (v.k == .fp_mla and writes & factors != 0) break;
         inputs |= (factors | if (v.k == .fp_mla) dest else 0) & ~writes;
-        // A second sufficient proof when IXC is clear: zero live-ins to
-        // every addition, and zero addend and Vn for each multiply-add.
-        // Vm still passes the finite, non-subnormal check below.
-        zero_inputs |= (if (v.k == .fp_mla) (@as(u32, 1) << @intCast(v.n)) | dest else factors) & ~writes;
         writes |= dest;
         run[count] = v;
         count += 1;
@@ -1745,19 +1739,6 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
     e.x.vec.fp_end = at.k + count;
     fpcrFast(e);
     ixcSet(e);
-    e.open(W.@"if", W.i32_t);
-    e.k32(1);
-    e.op(W.@"else");
-    get(e, @ctz(zero_inputs));
-    zero_inputs &= zero_inputs - 1;
-    while (zero_inputs != 0) : (zero_inputs &= zero_inputs - 1) {
-        get(e, @ctz(zero_inputs));
-        e.vop(v128_or);
-    }
-    e.vop(cm.S.f32x4_abs);
-    e.vop(v128_any_true);
-    e.op(W.i32_eqz);
-    e.close();
     e.op(W.i32_and);
     var first_mask = true;
     while (inputs != 0) : (inputs &= inputs - 1) {
@@ -1832,6 +1813,19 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
     fpcrFast(e);
     e.op(W.i32_and);
     ixcSet(e);
+    if (v.k == .fp_addp) {
+        // Addition of binary floats is on the subnormal grid. A result of
+        // zero is exact; fzOkV still checks for an input flushed by Arm.
+        e.get(r_loc);
+        e.vop(if (dbl) cm.S.f64x2_abs else cm.S.f32x4_abs);
+        if (!v.q) {
+            k128(e, ~@as(u64, 0), 0);
+            e.vop(v128_and);
+        }
+        e.vop(v128_any_true);
+        e.op(W.i32_eqz);
+        e.op(W.i32_or);
+    }
     e.op(W.i32_and);
     fzOkV(e, &.{ a_loc, b_loc }, dbl, true);
     e.op(W.i32_and);
@@ -1994,7 +1988,8 @@ fn emitMlaPair(e: *Emit, l_a: u32, l_b: u32, l_d: u32, hi: bool, sub: bool, s_lo
 /// Every lane must be in range or an exact zero (a zero addend and a zero
 /// factor: a zero from no flag, unless the other factor is an infinity or
 /// a NaN, which the result shows). With IXC clear, also require a zero
-/// addend and a zero or power-of-two scale in every active lane.
+/// addend and either a zero multiplicand or a power-of-two scale in
+/// every active lane.
 fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const n_loc = lq;
@@ -2042,6 +2037,10 @@ fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
     e.get(m_loc);
     if (dbl) k64x2(e, 0x000f_ffff_ffff_ffff) else k32x4(e, 0x007f_ffff);
     e.vop(v128_and);
+    // A zero multiplicand also gives an exact zero with any finite
+    // multiplier. The result guard rejects 0 times infinity or NaN.
+    isZeroMask(e, n_loc, dbl);
+    e.vop(cm.S.v128_andnot);
     e.vop(v128_or);
     if (!v.q) {
         k128(e, ~@as(u64, 0), 0);

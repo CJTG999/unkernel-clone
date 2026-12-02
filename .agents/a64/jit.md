@@ -392,8 +392,10 @@ exactly that meaning.
   Fused FMLA/FMLS also admits exact power-of-two scaling with a zero addend
   with IXC clear. Runs of 3–16 full-width single-precision adds, pairwise
   adds, subtracts and fused multiply-adds share one input range check when
-  IXC is sticky or the input registers prove every result is an exact
-  signed zero. Each multiply takes its factors from outside the run.
+  IXC is sticky. Each multiply takes its factors from outside the run.
+  Individual FADDPs also accept all-zero results with IXC clear, and
+  FMLA/FMLS accepts zero multiplicands with zero addends after checking
+  the result and FZ inputs.
   Other input ranges and FP modes execute the individual checked operations.
   Off the fast path, `vecFpSlow`
   stores only the V registers read and calls `opexec.jitGeneric` without

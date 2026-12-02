@@ -337,6 +337,18 @@ test "a64 jit: mixed-precision min/max retains exact register widths and FPSR" {
     }
 }
 
+test "a64 jit: exact FADDP cancellation with IXC clear ignores inactive lanes" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{ 0x2e22_d423, svc }); // FADDP V3.2S,V1.2S,V2.2S
+    m.regs.fpcr = c.FPCR_FZ;
+    m.regs.v[1] = @bitCast([4]u32{ 0xbf80_0000, 0x3f80_0000, 0x7f80_0001, 1 });
+    m.regs.v[2] = @bitCast([4]u32{ 0x8000_0000, 0x8000_0000, 1, 0x7f80_0001 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual([4]u32{ 0, 0x8000_0000, 0, 0 }, @as([4]u32, @bitCast(m.regs.v[3])));
+    try t.expectEqual(@as(u32, 0), m.regs.fpsr);
+}
+
 test "a64 jit: grouped zero products preserve signs and exceptional factors" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
