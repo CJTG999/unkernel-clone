@@ -1054,6 +1054,8 @@ export async function attachPty(vsock: Vsock, session: string | TtySessionSnapsh
  * guest without PIPES (a kernel from before them) refuses it: EREMOTE.
  */
 export async function spawnSubprocess(vsock: Vsock, file?: string, args: readonly string[] = [], opts: SpawnOptions = {}): Promise<Subprocess> {
+	// Not in the type, but plain JavaScript can pass it: refuse rather than open a session that does not survive a restore.
+	if ((opts as PtyOptions).detachable) throw new RangeError("kwtty: only a session on a pty can be detachable");
 	const s = await openSession(vsock, encodeTtyOpen({ ...opts, cols: 0, rows: 0, file, args, pipes: true }), opts);
 	return new PipeSession(s.conn, s.reader, s.writer, s.parser, s.opened);
 }

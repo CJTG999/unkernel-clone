@@ -2049,6 +2049,14 @@ console.log(stdout.trim());
 			await done;
 		});
 
+		test("pipes cannot be detachable: spawn({ pty: false, detachable }) and exec({ detachable }) reject with a RangeError", async () => {
+			// Not in PipeOptions or ExecOptions: what plain JavaScript may pass.
+			const detachable = { detachable: true } as {};
+			const isPtyOnly = (e: Error) => e instanceof RangeError && /only a session on a pty can be detachable/.test(e.message);
+			await assert.rejects(k.vm.spawn("true", [], { pty: false, ...detachable }), isPtyOnly);
+			await assert.rejects(k.vm.exec("true", [], detachable), isPtyOnly);
+		});
+
 		test("pipes: close() hangs up the program's process group (SIGHUP), its children included", async () => {
 			const p = await k.vm.spawn("sh", ["-c", "sleep 1000 & echo $!; wait"], { pty: false });
 			const reader = p.stdout.getReader();
