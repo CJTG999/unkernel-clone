@@ -339,7 +339,10 @@ So:
   js.md, Disks): the submitting CPU calls `wasm_driver_block_submit`
   itself, and its host reads at once and the request ends there, or
   answers `KWBLK_SUBMIT_DEFER` (2) and the request goes to CPU 0 as
-  above. A synchronous 4 KiB O_DIRECT read from CPU 1 took 48-65 µs
+  above. kwblk keeps the flag from the probe, so a restore notifier takes
+  it from the host again: a snapshot may be restored into a host that
+  does not serve these reads (one without them ends the session on such
+  a submit). A synchronous 4 KiB O_DIRECT read from CPU 1 took 48-65 µs
   that way and 13-22 µs this way, as from CPU 0 (aarch64 guest, 2 and 4
   CPUs, Node 24.22, 8-vCPU VM, 2026-12-01).
 - The other devices' imports are called from process context through

@@ -119,9 +119,14 @@ export class FileDisk implements BlockDevice {
 		return this.flushes.whenFlushed(after);
 	}
 
-	/** A read-only image: other CPUs' hosts read it through the same descriptor (worker threads share them). */
+	/**
+	 * A read-only image: other CPUs' hosts read it through the same
+	 * descriptor (worker threads share them), bypassing read(). So a subclass
+	 * that overrides read() gets no spec unless it overrides this too.
+	 */
 	directRead(): DirectReadSpec | undefined {
-		return this.readOnly ? { kind: "fd", fd: this.fd } : undefined;
+		if (!this.readOnly || this.read !== FileDisk.prototype.read) return undefined;
+		return { kind: "fd", fd: this.fd };
 	}
 
 	read(off: number, views: Uint8Array[]): void {

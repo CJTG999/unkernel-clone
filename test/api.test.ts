@@ -3530,10 +3530,22 @@ describe("SMP: a read-only file disk is read by the reading CPU's host (F_ANY_CP
 		writeFileSync(ro, data);
 		writeFileSync(rw, Buffer.alloc(data.length));
 		const md5 = (b: Buffer) => createHash("md5").update(b).digest("hex");
-		const disks = worker
-			? [{ kind: "file" as const, path: ro, readOnly: true }, { kind: "file" as const, path: rw }]
-			: [new FileDisk(ro, { readOnly: true }), new FileDisk(rw)];
-		const vm = await boot(t, { kernel, cpus: 2, worker, disks, log: () => {} });
+		const files = worker ? [] : [new FileDisk(ro, { readOnly: true }), new FileDisk(rw)];
+		const closeFiles = () => { for (const d of files.splice(0)) d.close(); };
+		if (!worker) {
+			assert.ok(files[0]!.directRead(), "the read-only image is read off CPU 0");
+			assert.equal(files[1]!.directRead(), undefined, "the writable one goes through CPU 0");
+		}
+		const disks = worker ? [{ kind: "file" as const, path: ro, readOnly: true }, { kind: "file" as const, path: rw }] : files;
+		let vm: Instance;
+		try {
+			vm = await boot(t, { kernel, cpus: 2, worker, disks, log: () => {} });
+		} catch (e) {
+			closeFiles();
+			throw e;
+		}
+		// After boot()'s vm.stop(): other CPUs read through the same descriptors until then.
+		t.after(closeFiles);
 		const sh = async (cmd: string) => {
 			const r = await vm.exec("sh", ["-c", cmd], { timeout: 120000 });
 			assert.equal(r.exitCode, 0, `${cmd}: ${r.stderr}`);
@@ -3543,22 +3555,27 @@ describe("SMP: a read-only file disk is read by the reading CPU's host (F_ANY_CP
 		// A worker's stats are at most 500 ms old.
 		const blockStats = async () => { if (worker) await new Promise((r) => setTimeout(r, 600)); return vm.stats().block; };
 		// Each job reads its own part (no page cache shared between them), in parallel:
-		// fork places them on both CPUs. Retry until one ran on CPU 1.
+		// fork places them on both CPUs. Repeat until one of these rounds read on CPU 1
+		// (boot's own reads of wda may have already).
 		const blocks = PART / 65536;
 		const want = Array.from({ length: JOBS }, (_, j) => md5(data.subarray(j * PART, (j + 1) * PART))).join("\n");
-		for (let round = 0; round < 10 && (await blockStats()).direct === 0; round++) {
+		const s0 = await blockStats();
+		let s = s0, rounds = 0;
+		do {
 			const out = await sh(`echo 3 > /proc/sys/vm/drop_caches; for j in $(seq 0 ${JOBS - 1}); do (dd if=/dev/wda bs=64k skip=$((j*${blocks})) count=${blocks} 2>/dev/null | md5sum > /tmp/r$j) & done; wait; for j in $(seq 0 ${JOBS - 1}); do cut -d' ' -f1 /tmp/r$j; done`);
 			assert.equal(out.trim(), want);
-		}
-		const s = await blockStats();
-		assert.ok(s.direct > 0, `no read was served off CPU 0: ${JSON.stringify(s)}`);
-		assert.ok(s.direct <= s.reads, JSON.stringify(s));
+			rounds++;
+			s = await blockStats();
+		} while (s.direct === s0.direct && rounds < 10);
+		assert.ok(s.direct > s0.direct, `no read was served off CPU 0: ${JSON.stringify(s)}`);
+		// Every round read all of wda from the disk, on either CPU: bytesRead includes the direct reads.
+		assert.ok(s.bytesRead - s0.bytesRead >= rounds * data.length, JSON.stringify({ rounds, s0, s }));
 		// Writes (and the writable disk's reads) still go through CPU 0; copy in parallel, read back.
 		await sh(`for j in $(seq 0 ${JOBS - 1}); do (dd if=/dev/wda of=/dev/wdb bs=64k skip=$((j*${blocks})) seek=$((j*${blocks})) count=${blocks} conv=notrunc 2>/dev/null) & done; wait; sync`);
 		assert.equal((await sh("echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/wdb bs=64k 2>/dev/null | md5sum")).split(" ")[0], md5(data));
 		assert.ok((await blockStats()).writes > 0);
 		await vm.stop();
-		if (!worker) for (const d of disks as InstanceType<typeof FileDisk>[]) d.close();
+		closeFiles();
 		assert.equal(md5(readFileSync(rw)), md5(data));
 	});
 });

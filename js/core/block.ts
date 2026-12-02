@@ -109,6 +109,7 @@ export interface BlockDevice {
 	 * changes while the kernel runs. On an SMP kernel the other CPUs' hosts
 	 * then read it themselves, if their platform can open it
 	 * (CpuHooks.openDirectRead; Node: a read-only FileDisk's descriptor).
+	 * Those reads bypass read().
 	 */
 	directRead?(): DirectReadSpec | undefined;
 	/**
@@ -138,7 +139,11 @@ export interface DiskSnapshotState {
 	stamp?: string;
 }
 
-/** Block I/O counters of one kernel (Kernel.block.stats). */
+/**
+ * Block I/O counters of one kernel: stats().block, BlockHost.allStats().
+ * BlockHost.stats alone counts only what CPU 0's host served (its direct is
+ * always 0).
+ */
 export interface BlockStats {
 	reads: number;
 	writes: number;
@@ -201,15 +206,16 @@ export class DirectBlocks {
 			const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
 			views.push(u8.subarray(a, a + l));
 		}
+		// Counted before the read, as BlockHost counts its own: failed reads too.
+		if (this.counters) {
+			this.counters[0]!++;
+			this.counters[1]! += bytes;
+		}
 		try {
 			r.read(off, views);
 		} catch (e) {
 			log(`[host] block: wd${String.fromCharCode(97 + dev)} read @${off}+${bytes}: ${(e as Error)?.message ?? e}`);
 			return -EIO;
-		}
-		if (this.counters) {
-			this.counters[0]!++;
-			this.counters[1]! += bytes;
 		}
 		return 0;
 	}
