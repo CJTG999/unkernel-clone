@@ -96,24 +96,25 @@ for (const name of ["alpine", "debian"]) {
 			t.diagnostic?.(`${name}: armed ${Math.round(performance.now() - t0)} ms after createKernel()`);
 			return { vm, net, seen };
 		};
-		const tool = name === "debian";                      // Alpine's image has no update-ca-certificates: the marked block
+		const tool = name === "debian";                      // Debian's image has update-ca-certificates, Alpine's does not
 		const stat = "ls -l --full-time /usr/local/share/ca-certificates/unkernel.crt /etc/ssl/certs/ca-certificates.crt 2>/dev/null || ls -le /usr/local/share/ca-certificates/unkernel.crt /etc/ssl/certs/ca-certificates.crt";
+		const count = (bundle: string, pem: string) => bundle.split(pem).length - 1;
+		const blocks = "grep -c '^# kw-ca: begin' /etc/ssl/certs/ca-certificates.crt || true";
+		// OpenSSL finding the CA by the hash links in /etc/ssl/certs alone, as programs with only a CApath do.
+		const byHash = (host: string) => `echo | openssl s_client -connect ${host}:443 -servername ${host} -no-CAfile -no-CAstore -CApath /etc/ssl/certs -verify_return_error 2>&1 | grep 'Verify return' || true`;
 
-		test("the CA is installed at boot: one file in /usr/local/share/ca-certificates, the system bundle holds it, login shells get the env", async (t) => {
+		test("the CA is installed at boot: one file in /usr/local/share/ca-certificates, one marked block in the system bundle, login shells get the env", async (t) => {
 			const { vm, net } = await boot(t, []);
 			const pem = (await net.certificate()).trim();
 			assert.equal(await sh(vm, "cat /usr/local/share/ca-certificates/unkernel.crt"), pem);
 			const bundle = await sh(vm, "cat /etc/ssl/certs/ca-certificates.crt");
-			assert.ok(bundle.includes(pem), "the bundle has the CA");
+			assert.equal(count(bundle, pem), 1, "the bundle has the CA once");
 			assert.ok(bundle.split("BEGIN CERTIFICATE").length > 50, "and the image's own CAs");
+			assert.equal(await sh(vm, blocks), "1");
 			assert.equal(await sh(vm, "echo $NODE_EXTRA_CA_CERTS $REQUESTS_CA_BUNDLE"), "/usr/local/share/ca-certificates/unkernel.crt /etc/ssl/certs/ca-certificates.crt");
 			assert.equal(await sh(vm, "command -v update-ca-certificates >/dev/null && echo tool || echo none"), tool ? "tool" : "none");
-			assert.equal(await sh(vm, "grep -c '^# kw-ca: begin' /etc/ssl/certs/ca-certificates.crt || true"), tool ? "0" : "1");
-			if (tool) {
-				// update-ca-certificates linked it and its subject hash (OpenSSL's CApath lookup).
-				assert.equal(await sh(vm, "readlink /etc/ssl/certs/unkernel.pem; readlink /etc/ssl/certs/$(openssl x509 -hash -noout -in /usr/local/share/ca-certificates/unkernel.crt).0"),
-					"/usr/local/share/ca-certificates/unkernel.crt\nunkernel.pem");
-			}
+			// The install never runs the tool: no links of it in /etc/ssl/certs.
+			assert.equal(await sh(vm, "ls /etc/ssl/certs/unkernel.pem 2>/dev/null || echo none"), "none");
 			// A second install of the same CA (a repeated attach, a restored snapshot) changes nothing.
 			const before = await sh(vm, stat, "root");
 			assert.match(await sh(vm, installScript(pem), "root"), /kw-ca: ok/);
@@ -122,8 +123,7 @@ for (const name of ["alpine", "debian"]) {
 
 		test("the image's clients verify the intercepted name against the CA (curl or wget, openssl), also after update-ca-certificates", async (t) => {
 			const { vm, net, seen } = await boot(t, []);
-			const port = await hostServer(t);
-			void port;
+			const pem = (await net.certificate()).trim();
 			const client = name === "debian" ? "curl -fsS" : "wget -qO-";
 			assert.equal(await sh(vm, `${client} https://svc.test/one`), "handler: GET /one");
 			if (name === "debian") {
@@ -134,9 +134,16 @@ for (const name of ["alpine", "debian"]) {
 			assert.equal(net.status.intercepted >= 1, true);
 			assert.ok(seen.some((s) => s.startsWith("GET /one ")), seen.join("\n"));
 			if (tool) {
-				// update-ca-certificates run in the guest keeps it (the file is where it reads local CAs).
+				// update-ca-certificates run in the guest rebuilds the bundle from the .crt: the CA once, unmarked, and linked.
 				await sh(vm, "update-ca-certificates >/dev/null", "root");
+				assert.equal(await sh(vm, blocks), "0");
+				assert.equal(count(await sh(vm, "cat /etc/ssl/certs/ca-certificates.crt"), pem), 1);
 				assert.equal(await sh(vm, `${client} https://svc.test/four`), "handler: GET /four");
+				assert.match(await sh(vm, byHash("svc.test")), /Verify return code: 0 \(ok\)/);
+				// And the next install of the same CA takes that state as it is.
+				const before = await sh(vm, stat, "root");
+				assert.match(await sh(vm, installScript(pem), "root"), /kw-ca: ok/);
+				assert.equal(await sh(vm, stat, "root"), before);
 			}
 		});
 
@@ -153,7 +160,7 @@ for (const name of ["alpine", "debian"]) {
 			}
 		});
 
-		test("a data disk keeps one CA: after two boots with the feature, only the second boot's CA is there and trusted, the first one's is not, and the guest's own writes under /etc/ssl/certs stay", async (t) => {
+		test("a data disk keeps one CA: after two boots with the feature (update-ca-certificates run in between, where the image has it), only the second boot's CA is there and trusted, the first one's is not, and the guest's own writes under /etc/ssl/certs stay", async (t) => {
 			const tpl = bundled?.datadisk;
 			if (!tpl) return t.skip("the bundle has no data disk template");
 			const file = path.join(tmp, `${name}-data.img`);
@@ -163,6 +170,11 @@ for (const name of ["alpine", "debian"]) {
 			{
 				const { vm } = await boot(t, [], { disks: [{ kind: "file", path: file }] }, { ca: first });
 				await sh(vm, "touch /etc/ssl/certs/kw-probe", "root");
+				// The guest (or a package) runs the tool: the first CA in the bundle unmarked, as unkernel.pem and a hash link.
+				if (tool) {
+					await sh(vm, "update-ca-certificates >/dev/null", "root");
+					assert.equal(await sh(vm, "readlink /etc/ssl/certs/unkernel.pem"), "/usr/local/share/ca-certificates/unkernel.crt");
+				}
 				vm.write("\npoweroff\n");
 				assert.equal((await vm.exited).code, 0);
 			}
@@ -174,16 +186,26 @@ for (const name of ["alpine", "debian"]) {
 			assert.equal(await sh(vm, "ls /usr/local/share/ca-certificates"), "unkernel.crt");
 			assert.equal(await sh(vm, "cat /usr/local/share/ca-certificates/unkernel.crt"), pem);
 			const bundle = await sh(vm, "cat /etc/ssl/certs/ca-certificates.crt");
-			assert.ok(bundle.includes(pem));
-			assert.ok(!bundle.includes(first.cert.trim()), "the first boot's CA is gone from the bundle");
-			if (tool) assert.equal(await sh(vm, "find /etc/ssl/certs -type l | xargs -n1 readlink | grep -c unkernel"), "2", "unkernel.pem and one hash link");
-			else assert.equal(await sh(vm, "grep -c '^# kw-ca: begin' /etc/ssl/certs/ca-certificates.crt"), "1");
+			assert.equal(count(bundle, pem), 1);
+			assert.equal(count(bundle, first.cert.trim()), 0, "the first boot's CA is gone from the bundle");
+			assert.equal(await sh(vm, blocks), "1");
+			assert.equal(await sh(vm, "ls /etc/ssl/certs/unkernel.pem 2>/dev/null || echo none"), "none");
 			const client = tool ? "curl -fsS" : "wget -qO-";
 			assert.equal(await sh(vm, `${client} https://svc.test/now`), "handler: GET /now");
-			// OpenSSL by CApath alone: the hash link of the new CA (the old one's is gone, rehashed).
-			if (tool) assert.match(await sh(vm, "echo | openssl s_client -connect svc.test:443 -servername svc.test -no-CAfile -no-CAstore -CApath /etc/ssl/certs -verify_return_error 2>&1 | grep 'Verify return'"), /Verify return code: 0 \(ok\)/);
 			const refused = await fails(vm, `${client} https://old.test/`);
 			assert.match(refused, /certificate|verif/i, "refused by the client's verification");
+			if (tool) {
+				// By hash links alone: the first CA's link leads nowhere, so old.test is refused there too.
+				assert.doesNotMatch(await sh(vm, byHash("old.test")), /return code: 0 /);
+				// The tool run again: the new CA once and linked, the old one nowhere.
+				await sh(vm, "update-ca-certificates >/dev/null", "root");
+				const rebuilt = await sh(vm, "cat /etc/ssl/certs/ca-certificates.crt");
+				assert.equal(count(rebuilt, pem), 1);
+				assert.equal(count(rebuilt, first.cert.trim()), 0);
+				assert.match(await sh(vm, byHash("svc.test")), /Verify return code: 0 \(ok\)/);
+				assert.doesNotMatch(await sh(vm, byHash("old.test")), /return code: 0 /);
+				assert.match(await fails(vm, `${client} https://old.test/`), /certificate|verif/i);
+			}
 			assert.equal(await sh(vm, "ls /etc/ssl/certs/kw-probe"), "/etc/ssl/certs/kw-probe");
 			vm.write("\npoweroff\n");
 			assert.equal((await vm.exited).code, 0);

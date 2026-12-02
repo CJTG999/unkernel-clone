@@ -26,9 +26,10 @@
 // The guest trusts the CA from attachGuest() on (createKernel() calls it
 // once kwtty answers; it needs vsock and inline mode): a script run as root
 // writes it to /usr/local/share/ca-certificates/unkernel.crt (the one copy,
-// replaced at each install) and runs update-ca-certificates, or, where that
-// is missing, replaces a marked block at the end of ca-certificates.crt, so
-// OpenSSL, GnuTLS and everything reading the system bundle trust it. It
+// replaced at each install; update-ca-certificates keeps it when it runs)
+// and replaces a marked block at the end of ca-certificates.crt, so
+// OpenSSL, GnuTLS and everything reading the system bundle trust it (not
+// programs that look CAs up by hash links in /etc/ssl/certs only). It
 // persists with the root (on a data disk), at most one such CA; with the
 // default CA, whose key is non-extractable and only in this process, it is
 // of no use once the session ends. /etc/profile.d/kw-ca.sh sets
@@ -168,12 +169,25 @@ const PROFILE = [
 ].join("\n");
 
 /**
+ * A bundle without the earlier or the new CA where update-ca-certificates
+ * put them (CA_FILE's certificate, unmarked among the others): awk, with the
+ * two PEMs in the environment as `old`, `new`. Only run when the bundle has
+ * one of them outside our block (busybox awk takes about 0.4 s on Alpine's).
+ */
+const BUNDLE_FILTER = [
+	"/^-----BEGIN CERTIFICATE-----$/ { cert = $0; inc = 1; next }",
+	"inc { cert = cert \"\\n\" $0; if (/^-----END CERTIFICATE-----$/) { inc = 0; if (cert != ENVIRON[\"old\"] && cert != ENVIRON[\"new\"]) print cert } next }",
+	"{ print }",
+].join("\n");
+
+/**
  * The script that makes the guest trust `pem` (idempotent; a later run
- * replaces the CA, so the guest holds at most one): it writes CA_FILE and
- * runs update-ca-certificates, or where that is missing (Alpine without the
- * ca-certificates package) replaces a `# kw-ca:` block at the end of the
- * bundle. Nothing is written when the guest has this CA already. Prints
- * "kw-ca: ok" once the bundle holds the CA.
+ * replaces the CA, so the guest holds at most one): it writes CA_FILE (where
+ * update-ca-certificates, run later by the guest or a package, finds it) and
+ * replaces a `# kw-ca:` block at the end of the bundle, the same on every
+ * image; it never runs update-ca-certificates, whose rehash costs seconds.
+ * Nothing is written when the guest has this CA already. Prints "kw-ca: ok"
+ * once the bundle holds the CA.
  */
 export function installScript(pem: string): string {
 	if (!/^[A-Za-z0-9+/=\n -]+$/.test(pem)) throw new Error("tlsIntercept: unexpected characters in the CA's PEM");
@@ -183,23 +197,21 @@ export function installScript(pem: string): string {
 		`pem='${pem.trim()}'`,
 		"has() { case \"$(cat \"$1\" 2>/dev/null)\" in *\"$pem\"*) return 0;; esac; return 1; }",
 		"if ! has $f || ! has $b; then",
-		"\tmkdir -p \"${f%/*}\" || exit 2",
-		"\tif ! has $f; then",
+		"\tmkdir -p \"${f%/*}\" \"${b%/*}\" || exit 2",
+		"\told=$(cat $f 2>/dev/null)",
+		"\tif [ \"$old\" != \"$pem\" ]; then",
 		"\t\tprintf '%s\\n' \"$pem\" > $f.kw-new && mv -f $f.kw-new $f || exit 2",
-		// A new certificate under the same name: without its link, update-ca-certificates counts it as added and rehashes.
+		// update-ca-certificates' link to the file (and its hash link, through it) would now be the new CA under
+		// the old one's hash: without it the old hash link leads nowhere, and the tool's next run links and rehashes.
 		"\t\trm -f /etc/ssl/certs/unkernel.pem",
 		"\tfi",
-		"\tif command -v update-ca-certificates >/dev/null 2>&1; then",
-		"\t\tupdate-ca-certificates >/dev/null || exit 3",
-		"\telse",
-		"\t\tmkdir -p \"${b%/*}\" || exit 4",
-		"\t\t{",
-		"\t\t\t[ ! -f $b ] || sed '/^# kw-ca: begin/,/^# kw-ca: end/d' $b",
-		"\t\t\techo '# kw-ca: begin (unkernel tlsIntercept)'",
-		"\t\t\tcat $f",
-		"\t\t\techo '# kw-ca: end'",
-		"\t\t} > $b.kw-new && mv -f $b.kw-new $b || exit 4",
-		"\tfi",
+		"\tn=$b.kw-new",
+		"\t{ [ ! -f $b ] || sed '/^# kw-ca: begin/,/^# kw-ca: end/d' $b; } > $n || exit 4",
+		"\tk=$(cat $n) x=",
+		"\tcase \"$k\" in *\"$pem\"*) x=1;; esac",
+		"\t[ -z \"$old\" ] || case \"$k\" in *\"$old\"*) x=1;; esac",
+		`\tif [ -n "$x" ]; then old="$old" new="$pem" awk '${BUNDLE_FILTER}' $n > $n.2 && mv -f $n.2 $n || exit 4; fi`,
+		"\t{ echo '# kw-ca: begin (unkernel tlsIntercept)'; cat $f; echo '# kw-ca: end'; } >> $n && mv -f $n $b || exit 4",
 		"\thas $b || { echo \"kw-ca: $b does not hold the CA\" >&2; exit 5; }",
 		"fi",
 		"p=/etc/profile.d/kw-ca.sh",

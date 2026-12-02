@@ -398,50 +398,60 @@ test("direct fetch (the global fetch() stubbed): method, headers and body carrie
 	assert.match(trace.text, /^HTTP\/1\.1 502 [^]*the method TRACE is not carried/);
 });
 
-test("the install script, run on this host under a scratch root: one CA file, replaced; update-ca-certificates or the marked block; nothing rewritten when unchanged", async (t) => {
+test("the install script, run on this host under a scratch root: one CA file and one marked block, both replaced; a bundle update-ca-certificates rebuilt; nothing rewritten when unchanged", async (t) => {
 	const fs = await import("node:fs");
 	const pem = (n: string) => `-----BEGIN CERTIFICATE-----\n${n.repeat(8)}\n-----END CERTIFICATE-----\n`;
 	assert.throws(() => installScript("x'; rm -rf /"), /unexpected characters/);
 	const root = fs.mkdtempSync((await import("node:os")).tmpdir() + "/kw-ca-root-");
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	const run = (p: string, tool: boolean) => {
-		const s = installScript(p).replaceAll("/usr/local/share/", `${root}/usr/local/share/`).replaceAll("/etc/", `${root}/etc/`);
-		// A stand-in update-ca-certificates: the image's roots, then every local .crt.
-		const bin = `${root}/bin${tool ? "" : "-none"}`;
-		fs.mkdirSync(bin, { recursive: true });
-		if (tool) fs.writeFileSync(`${bin}/update-ca-certificates`, `#!/bin/sh\ncat ${root}/roots.pem ${root}/usr/local/share/ca-certificates/*.crt > ${root}/etc/ssl/certs/ca-certificates.crt\necho run >> ${root}/runs\n`, { mode: 0o755 });
-		const r = spawnSync("sh", ["-c", s], { env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: "utf8" });
+	const certs = `${root}/etc/ssl/certs`, caFile = `${root}/usr/local/share/ca-certificates/unkernel.crt`;
+	const script = (p: string) => installScript(p).replaceAll("/usr/local/share/", `${root}/usr/local/share/`).replaceAll("/etc/", `${root}/etc/`);
+	// An update-ca-certificates in PATH that must never run.
+	fs.mkdirSync(`${root}/bin`);
+	fs.writeFileSync(`${root}/bin/update-ca-certificates`, `#!/bin/sh\necho run >> ${root}/runs\n`, { mode: 0o755 });
+	const run = (p: string) => {
+		const r = spawnSync("sh", ["-c", script(p)], { env: { PATH: `${root}/bin:/usr/bin:/bin` }, encoding: "utf8" });
 		assert.equal(r.status, 0, r.stderr);
 		assert.match(r.stdout, /kw-ca: ok/);
 	};
-	fs.mkdirSync(`${root}/etc/ssl/certs`, { recursive: true });
+	fs.mkdirSync(certs, { recursive: true });
 	fs.mkdirSync(`${root}/etc/profile.d`, { recursive: true });
-	fs.writeFileSync(`${root}/roots.pem`, pem("R"));
-	fs.writeFileSync(`${root}/etc/ssl/certs/ca-certificates.crt`, pem("R"));
-	const bundle = () => fs.readFileSync(`${root}/etc/ssl/certs/ca-certificates.crt`, "utf8");
-	const caFile = `${root}/usr/local/share/ca-certificates/unkernel.crt`;
-	// Without the tool (Alpine): the marked block, replaced by the next CA, the image's roots kept.
-	run(pem("A"), false);
-	run(pem("B"), false);
-	assert.equal(bundle(), `${pem("R")}# kw-ca: begin (unkernel tlsIntercept)\n${pem("B")}# kw-ca: end\n`);
+	fs.writeFileSync(`${certs}/ca-certificates.crt`, pem("R") + pem("S"));
+	const bundle = () => fs.readFileSync(`${certs}/ca-certificates.crt`, "utf8");
+	const block = (p: string) => `# kw-ca: begin (unkernel tlsIntercept)\n${p}# kw-ca: end\n`;
+	// The block, replaced by the next CA, the image's roots kept.
+	run(pem("A"));
+	run(pem("B"));
+	assert.equal(bundle(), pem("R") + pem("S") + block(pem("B")));
 	assert.equal(fs.readFileSync(caFile, "utf8"), pem("B"));
 	assert.deepEqual(fs.readdirSync(`${root}/usr/local/share/ca-certificates`), ["unkernel.crt"]);
-	// With the tool: it builds the bundle; the same CA again writes nothing and does not run it.
-	run(pem("C"), true);
-	assert.equal(bundle(), pem("R") + pem("C"));
-	const stamp = fs.statSync(caFile).mtimeMs;
-	run(pem("C"), true);
-	assert.equal(fs.readFileSync(`${root}/runs`, "utf8"), "run\n");
-	assert.equal(fs.statSync(caFile).mtimeMs, stamp);
+	// The same CA again writes nothing.
+	const stamps = () => [fs.statSync(caFile).mtimeMs, fs.statSync(`${certs}/ca-certificates.crt`).mtimeMs];
+	const before = stamps();
+	run(pem("B"));
+	assert.deepEqual(stamps(), before);
+	// As update-ca-certificates leaves it: the .crt's certificate unmarked among the roots, linked as unkernel.pem
+	// with a hash link. The same CA: nothing written. A new one: the old copy out, the new block in, the link gone.
+	fs.writeFileSync(`${certs}/ca-certificates.crt`, pem("R") + pem("B") + pem("S"));
+	fs.symlinkSync(caFile, `${certs}/unkernel.pem`);
+	fs.symlinkSync("unkernel.pem", `${certs}/0badc0de.0`);
+	const tool = stamps();
+	run(pem("B"));
+	assert.deepEqual(stamps(), tool);
+	run(pem("C"));
+	assert.equal(bundle(), pem("R") + pem("S") + block(pem("C")));
+	assert.equal(fs.existsSync(`${certs}/unkernel.pem`), false);
+	assert.equal(fs.existsSync(`${certs}/0badc0de.0`), false, "the old hash link leads nowhere");
+	assert.equal(fs.existsSync(`${root}/runs`), false, "update-ca-certificates never ran");
 	// The profile script: set only while the CA file is there.
 	const profile = fs.readFileSync(`${root}/etc/profile.d/kw-ca.sh`, "utf8");
 	assert.ok(profile.includes(`if [ -s ${caFile} ]; then`), profile);
 	assert.ok(profile.includes(`NODE_EXTRA_CA_CERTS:-${caFile}}`), profile);
-	// A bundle that does not take the CA (the tool wrote elsewhere): exit 5, so the install counts as failed.
-	fs.writeFileSync(`${root}/bin/update-ca-certificates`, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-	const s = installScript(pem("D")).replaceAll("/usr/local/share/", `${root}/usr/local/share/`).replaceAll("/etc/", `${root}/etc/`);
-	const r = spawnSync("sh", ["-c", s], { env: { PATH: `${root}/bin:/usr/bin:/bin` }, encoding: "utf8" });
-	assert.equal(r.status, 5);
+	// A bundle that does not take the CA (here: a directory where the bundle goes): the install fails.
+	fs.rmSync(`${certs}/ca-certificates.crt`);
+	fs.mkdirSync(`${certs}/ca-certificates.crt.kw-new`);
+	const r = spawnSync("sh", ["-c", script(pem("D"))], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" });
+	assert.notEqual(r.status, 0);
 	assert.doesNotMatch(r.stdout, /kw-ca: ok/);
 });
 
