@@ -422,7 +422,6 @@ function follow(e: Press, cursor: string, step: (dx: number, dy: number) => void
 		removeEventListener("pointermove", onMove, true);
 		removeEventListener("pointerup", end, true);
 		removeEventListener("pointercancel", end, true);
-		removeEventListener("blur", blur);
 		try { el.releasePointerCapture(e.pointerId); } catch { /* not held */ }
 		if (raf) { cancelAnimationFrame(raf); raf = 0; if (moved && !cancel) step(dx, dy); }
 		root.classList.remove("wm-dragging");
@@ -430,15 +429,12 @@ function follow(e: Press, cursor: string, step: (dx: number, dy: number) => void
 		done?.(moved || cancel);
 	};
 	const end = (ev: PointerEvent) => { if (ev.pointerId === e.pointerId) finish(false); };
-	// The page lost the focus mid-drag (another app came forward): the release may never come.
-	const blur = () => finish(true);
 	// On the window, not on el: the capture is only there to keep the events coming while the pointer
 	// is outside the page. It may not take (a frameless app's press was captured by its own element,
 	// which lets go only now: wayland.ts), and losing it must not end the drag.
 	addEventListener("pointermove", onMove, true);
 	addEventListener("pointerup", end, true);
 	addEventListener("pointercancel", end, true);
-	addEventListener("blur", blur);
 	return () => finish(true);
 }
 
@@ -484,8 +480,7 @@ function startResize(id: string, edge: Edge, e: Press): void {
 	if (!w0 || s0.compact || w0.maximized || w0.resizable === false) return;
 	const g0 = drawnGeom(w0, s0);
 	const minW = w0.minW ?? MIN_W, minH = w0.minH ?? MIN_H;
-	const resizing = (on: boolean) => document.dispatchEvent(new CustomEvent<WmResize>(WM_RESIZE, { detail: { id, on } }));
-	const following = follow(e, CURSOR[edge], (dx, dy) => {
+	follow(e, CURSOR[edge], (dx, dy) => {
 		const { area } = $.get();
 		let { x, y, w, h } = g0;
 		if (edge.includes("e")) w = clamp(g0.w + dx, minW, (area.w || Infinity) - g0.x);
@@ -493,13 +488,8 @@ function startResize(id: string, edge: Edge, e: Press): void {
 		if (edge.includes("w")) { const nx = clamp(g0.x + dx, 0, g0.x + g0.w - minW); w = g0.w + g0.x - nx; x = nx; }
 		if (edge.includes("n")) { const ny = clamp(g0.y + dy, 0, g0.y + g0.h - minH); h = g0.h + g0.y - ny; y = ny; }
 		resize(id, { x, y, w, h });
-	}, () => resizing(false));
-	if (following) resizing(true);
+	});
 }
-
-/** Dispatched on document (a CustomEvent of WmResize: on, then off) when a drag of a window's edge starts and ends (startResize()). */
-export const WM_RESIZE = "kw-wm-resize";
-export interface WmResize { id: string; on: boolean }
 
 // ---- snapping: tiles, a move's zones and their preview (the geometry: wmsnap.ts) ----------
 /** Where a snapped window is drawn: its tile (at least its minimum size), or the size its app took for this tile (fitTile), against the tile's outer side and corner. */

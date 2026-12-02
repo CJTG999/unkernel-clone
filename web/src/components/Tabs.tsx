@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // A compact tab strip for a window's title bar (wm.ts titleContent; the
 // Terminal windows' is components/TerminalTabs.tsx): one tab per item, its
-// label truncated, faint while busy and in the error colour on an error, a
-// dot before it while marked (something happened there unseen), an
+// label truncated, faint while busy and in the error colour on an error, an
 // optional close × (shown on the active tab and on hover; always on coarse
 // pointers), an optional key hint on it (which-key style), and a + at the
 // end (dimmed while newOff: it needs what is not there yet). The + runs onNew; a right click, a Shift-click or a long press runs
@@ -25,8 +24,6 @@ export interface TabItem {
 	/** The tab button's element id. */
 	id?: string;
 	state?: "busy" | "error";
-	/** Something happened there unseen (a terminal's bell): a dot before the label. */
-	mark?: boolean;
 	closable?: boolean;
 	/** Its key after the shortcut prefix, shown on the tab while the prefix is armed (KeyHint.tsx). */
 	hint?: string;
@@ -79,7 +76,6 @@ export function Tabs<K extends number | string>({ items, active, label, onSelect
 							className={`relative flex h-full min-w-0 items-center gap-1.5 truncate font-mono text-[12px] pointer-coarse:min-w-11 pointer-coarse:text-[13px] ${t.closable ? "pr-0.5 pl-2.5" : "px-2.5"}`}
 						>
 							{t.hint && <KeyHint k={t.hint} inline />}
-							{t.mark && <span aria-hidden="true" className="h-1.5 w-1.5 flex-none rounded-full bg-accent" />}
 							<span className="truncate">{t.label}</span>
 						</button>
 						{t.closable && onClose && (

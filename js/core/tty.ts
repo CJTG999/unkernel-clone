@@ -38,8 +38,7 @@
 // the program's stdin). Guest -> host: OPENED (1: u16 version, u32 features
 // (bit 0: PIPES, EOF and STDERR; bit 1: CONNECT; bit 2: USER; bit 3: DETACH,
 // ATTACH and REPLAY), u32 pid (0 with CONNECT),
-// u32 pts (0xffffffff with PIPES or CONNECT), and on ATTACH an optional u32
-// byte count of replay at the start of output), DATA (2: the pty, or
+// u32 pts (0xffffffff with PIPES or CONNECT)), DATA (2: the pty, or
 // stdout), EXIT (4: u8 how (0 exited, 1 signal), u8 code, u8 core_dumped),
 // ERROR (5: a UTF-8 message, then the guest closes), STDERR (8: with
 // PIPES). OPEN is the host's first frame and comes once. The guest closes
@@ -136,7 +135,7 @@ export type PtyErrorCode =
 	| "ETIMEDOUT"
 	/** A malformed frame, an unknown critical frame, or a version the client does not speak. */
 	| "EPROTO"
-	/** The guest sent ERROR; the message is the guest's (a failed exec or chdir; a guest without PIPES refuses `pty: false`, one without CONNECT refuses connectGuest()). */
+	/** The guest sent ERROR; the message is the guest's (a failed exec or chdir, with `stage` and `guestCode`; a guest without PIPES refuses `pty: false`, one without CONNECT refuses connectGuest()). */
 	| "EREMOTE"
 	/** connectGuest(): nothing listens on that TCP port on the guest's 127.0.0.1. */
 	| "ECONNREFUSED"
@@ -155,14 +154,88 @@ export type PtyErrorCode =
 	/** exec(): stdout or stderr went over `maxBuffer` (the program is killed). */
 	| "ENOBUFS";
 
+/** What failed when the guest could not start a program (PtyError.stage). */
+export type PtyStartStage =
+	/** The program could not be run: not found, not executable (execvp). */
+	| "exec"
+	/** The working directory (`cwd`, or the user's home) could not be entered. */
+	| "chdir"
+	/** The guest has no such user, or could not become it. */
+	| "user";
+
 /** Why a pty could not be spawned, or failed. */
 export class PtyError extends Error {
 	readonly code: PtyErrorCode;
-	constructor(code: PtyErrorCode, message: string, cause?: unknown) {
+	/**
+	 * With EREMOTE for a program that could not start: what failed ("exec",
+	 * "chdir" or "user"). Undefined for other errors.
+	 */
+	readonly stage?: PtyStartStage;
+	/**
+	 * With `stage`: the guest's errno name ("ENOENT", "EACCES", "ENOTDIR",
+	 * ...), where the guest gave one. Undefined for "no user NAME".
+	 */
+	readonly guestCode?: string;
+	constructor(code: PtyErrorCode, message: string, cause?: unknown, start?: { stage: PtyStartStage; guestCode?: string }) {
 		super(message, cause === undefined ? undefined : { cause });
 		this.name = "PtyError";
 		this.code = code;
+		this.stage = start?.stage;
+		this.guestCode = start?.guestCode;
 	}
+}
+
+/**
+ * strerror() texts of the errors execvp, chdir and becoming a user give, in
+ * musl (kwtty is static musl in every image) and glibc, to their errno names.
+ */
+const STRERROR: ReadonlyMap<string, string> = new Map([
+	["Argument list too long", "E2BIG"],
+	["Permission denied", "EACCES"],
+	["Resource temporarily unavailable", "EAGAIN"],
+	["Bad address", "EFAULT"],
+	["Invalid argument", "EINVAL"],
+	["I/O error", "EIO"], ["Input/output error", "EIO"],
+	["Is a directory", "EISDIR"],
+	["Accessing a corrupted shared library", "ELIBBAD"],
+	["Symbolic link loop", "ELOOP"], ["Too many levels of symbolic links", "ELOOP"],
+	["No file descriptors available", "EMFILE"], ["Too many open files", "EMFILE"],
+	["Filename too long", "ENAMETOOLONG"], ["File name too long", "ENAMETOOLONG"],
+	["Too many open files in system", "ENFILE"],
+	["No such file or directory", "ENOENT"],
+	["Exec format error", "ENOEXEC"],
+	["Out of memory", "ENOMEM"], ["Cannot allocate memory", "ENOMEM"],
+	["Not a directory", "ENOTDIR"],
+	["Operation not permitted", "EPERM"],
+	["Stale file handle", "ESTALE"], ["Stale NFS file handle", "ESTALE"],
+	["Text file busy", "ETXTBSY"],
+]);
+
+/** kwtty.c refuse(): the longest ERROR message; one this long may be cut short. */
+const ERROR_MAX = 255;
+
+/**
+ * @internal Which start failure a guest ERROR message (kwtty.c session(): "exec
+ * FILE: STRERROR", "chdir DIR: STRERROR", "no user NAME", "cannot become
+ * NAME: STRERROR") is, and its errno name where the text is a known one.
+ * Undefined for any other message.
+ */
+export function ttyStartFailure(text: string, truncated = false): { stage: PtyStartStage; guestCode?: string } | undefined {
+	if (text.startsWith("no user ")) return { stage: "user" };
+	for (const [prefix, stage] of [["exec ", "exec"], ["chdir ", "chdir"], ["cannot become ", "user"]] as const) {
+		if (!text.startsWith(prefix)) continue;
+		const at = text.lastIndexOf(": ");
+		if (at < prefix.length) return truncated ? { stage } : undefined;
+		const guestCode = truncated ? undefined : STRERROR.get(text.slice(at + 2));
+		return guestCode ? { stage, guestCode } : { stage };
+	}
+	return undefined;
+}
+
+/** A guest ERROR before OPENED: EREMOTE with the guest's message, and what failed if it is a start failure. */
+function remoteError(payload: Uint8Array): PtyError {
+	const text = new TextDecoder().decode(payload);
+	return new PtyError("EREMOTE", `kwtty: ${text}`, undefined, ttyStartFailure(text, payload.length >= ERROR_MAX));
 }
 
 /** A window size; pixels are 0 when unknown. */
@@ -182,8 +255,8 @@ export interface SpawnOptions {
 	 * user: `user` (uid 1000) on the distro images, root on the base shell.
 	 * "root" or 0 for root. The program gets that user's groups, HOME, USER,
 	 * LOGNAME, SHELL and PATH. A user the guest does not have is a PtyError
-	 * EREMOTE ("no user NAME"), and so is a user other than root on a guest
-	 * from before this option (its sessions are root's).
+	 * EREMOTE ("no user NAME", `stage` "user"), and so is a user other than
+	 * root on a guest from before this option (its sessions are root's).
 	 */
 	user?: string | number;
 	/** Extra environment, applied after the defaults (HOME, USER, LOGNAME, SHELL, PATH, and TERM on a pty), so it may override them. */
@@ -301,8 +374,6 @@ export interface Pty extends AsyncDisposable {
 	 * snapshot.
 	 */
 	readonly sessionId: string | undefined;
-	/** On attach, the byte count of history at the start of output. Older guests omit it. */
-	readonly replayBytes?: number;
 	/**
 	 * What the pty prints. A pull stream: vsock credit follows what is read,
 	 * so keep reading, or the guest program blocks once the window is full.
@@ -606,7 +677,7 @@ export class TtyFrameParser {
 	}
 }
 
-type Opened = { version: number; features: number; pid: number; pts: number; replayBytes?: number };
+type Opened = { version: number; features: number; pid: number; pts: number };
 
 /** An output stream of a session: the frames of one type. */
 interface Output {
@@ -819,7 +890,6 @@ export function ttySessions(vsock: Vsock | undefined): TtySessionSnapshot[] {
 
 class PtySession extends Session implements Pty {
 	readonly pts: number;
-	readonly replayBytes?: number;
 	cols: number;
 	rows: number;
 	readonly output: ReadableStream<Uint8Array>;
@@ -831,7 +901,6 @@ class PtySession extends Session implements Pty {
 		parser: TtyFrameParser, opened: Opened, size: PtySize, vsock: Vsock, sessionId?: string) {
 		super(conn, reader, writer, parser, opened);
 		this.pts = opened.pts;
-		this.replayBytes = opened.replayBytes;
 		this.cols = size.cols;
 		this.rows = size.rows;
 		this.output = this.stream(TTY_DATA);
@@ -956,10 +1025,9 @@ async function readOpened(reader: ReadableStreamDefaultReader<Uint8Array>, parse
 				const dv = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.length);
 				const version = dv.getUint16(0, true);
 				if (version < 1 || version > TTY_VERSION) throw new PtyError("EPROTO", `kwtty: the guest chose version ${version} (this client speaks 1 to ${TTY_VERSION})`);
-				const replayBytes = f.payload.length >= OPENED_SIZE + 4 ? dv.getUint32(OPENED_SIZE, true) : undefined;
-				return { version, features: dv.getUint32(2, true), pid: dv.getUint32(6, true), pts: dv.getUint32(10, true), replayBytes };
+				return { version, features: dv.getUint32(2, true), pid: dv.getUint32(6, true), pts: dv.getUint32(10, true) };
 			}
-			if (f.type === TTY_ERROR) throw new PtyError("EREMOTE", `kwtty: ${new TextDecoder().decode(f.payload)}`);
+			if (f.type === TTY_ERROR) throw remoteError(f.payload);
 			if (f.type === TTY_DATA || f.type === TTY_EXIT || f.flags & TTY_FLAG_CRITICAL)
 				throw new PtyError("EPROTO", `kwtty: frame type ${f.type} before OPENED`);
 		}
@@ -1002,8 +1070,9 @@ async function openSession(vsock: Vsock, payload: Uint8Array, opts: SpawnOptions
  * shell; a file without "/" is looked up in PATH): connect to the guest's
  * kwtty server (retrying while it is not up yet), send OPEN, and wait for
  * OPENED. Rejects with a PtyError (ETIMEDOUT, EREMOTE with the guest's
- * message, e.g. a failed exec or chdir, EPROTO, ABORTED, ECONNRESET,
- * ECONNABORTED), or a RangeError for bad options.
+ * message, e.g. a failed exec or chdir, which `stage` and `guestCode` tell
+ * apart, EPROTO, ABORTED, ECONNRESET, ECONNABORTED), or a RangeError for
+ * bad options.
  */
 export async function spawnPty(vsock: Vsock, file?: string, args: readonly string[] = [], opts: PtyOptions = {}): Promise<Pty> {
 	const size: PtySize = { cols: opts.cols ?? DEFAULT_COLS, rows: opts.rows ?? DEFAULT_ROWS, xpixel: opts.xpixel, ypixel: opts.ypixel };
@@ -1060,6 +1129,8 @@ export async function attachPty(vsock: Vsock, session: string | TtySessionSnapsh
  * guest without PIPES (a kernel from before them) refuses it: EREMOTE.
  */
 export async function spawnSubprocess(vsock: Vsock, file?: string, args: readonly string[] = [], opts: SpawnOptions = {}): Promise<Subprocess> {
+	// Not in the type, but plain JavaScript can pass it: refuse rather than open a session that does not survive a restore.
+	if ((opts as PtyOptions).detachable) throw new RangeError("kwtty: only a session on a pty can be detachable");
 	const s = await openSession(vsock, encodeTtyOpen({ ...opts, cols: 0, rows: 0, file, args, pipes: true }), opts);
 	return new PipeSession(s.conn, s.reader, s.writer, s.parser, s.opened);
 }

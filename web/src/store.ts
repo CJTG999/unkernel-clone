@@ -186,8 +186,6 @@ export interface UiState {
 	shownTheme: "dark" | "light";
 	termTheme: "auto" | "dark" | "light";
 	termGlass: "on" | "off";
-	/** Resize live (wterms.ts holdDuringDrags()): the terminals follow a window's edge while it is dragged. */
-	liveResize: boolean;
 	/** The Copy diagnostics fallback text, shown when the clipboard is unavailable. */
 	copyText: string | null;
 	display: DisplayState;

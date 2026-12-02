@@ -10,8 +10,7 @@
 // all MAX_TERMINALS taken, the kernel not stopped; dimmed until the system
 // runs, store.ts isRunning); a right click, a
 // Shift-click or a long press on it opens a new Terminal window with a new
-// tty. While the prefix is armed each tab shows its digit. A terminal that
-// rang its bell unseen has a dot on its tab until it is shown (termtabs.ts ringBell()).
+// tty. While the prefix is armed each tab shows its digit.
 import { memo } from "react";
 import { keyFor, PREFIX, terminalKey } from "../keys.ts";
 import { isRunning, isStopped, useStore } from "../store.ts";
@@ -23,7 +22,6 @@ import { Tabs, type TabItem } from "./Tabs.tsx";
 export const TerminalTabs = memo(function TerminalTabs({ id }: { id: string }) {
 	const tw = useTermTabs((s) => s.windows.find((w) => w.id === id));
 	const terms = useTermTabs((s) => s.terms);
-	const bells = useTermTabs((s) => s.bells);
 	const stopped = useStore(isStopped);
 	const running = useStore(isRunning);
 	if (!tw) return null;
@@ -31,11 +29,10 @@ export const TerminalTabs = memo(function TerminalTabs({ id }: { id: string }) {
 	const items: Array<TabItem & { key: number }> = tw.tabs.map((n) => {
 		const l = tabLabel(n, terms);
 		const how = l.state === "opening" ? ", starting" : l.state === "ended" ? `, ended${l.note ? `: ${l.note}` : ""}` : "";
-		const bell = bells.includes(n);
 		return {
-			key: n, id: `term-tab-${n}`, label: l.title, closable: n !== 0, hint: terminalKey(n), mark: bell,
+			key: n, id: `term-tab-${n}`, label: l.title, closable: n !== 0, hint: terminalKey(n),
 			state: l.state === "opening" ? "busy" : l.state === "ended" ? "error" : undefined,
-			title: withKey(`${n === 0 ? "The console" : l.title}, terminal ${n}${how}${bell ? ", rang its bell" : ""}`, terminalKey(n)),
+			title: withKey(`${n === 0 ? "The console" : l.title}, terminal ${n}${how}`, terminalKey(n)),
 		};
 	});
 	return (

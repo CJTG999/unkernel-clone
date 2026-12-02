@@ -35,7 +35,7 @@
 //             SDK falls back to 128 MiB and the default image still boots to the shell
 //             and runs a command. (kwtest is not in release bundles, which
 //             the built page runs.)
-//   term-find, term-resize, term-session, term-copy, term-resume, term-fallback: terminal integration (terminals.mjs).
+//   term-copy, term-copy-resume, term-fallback: Ghostty integration (ghostty.mjs).
 // Layout checks (nothing overflows or overlaps) run at both viewports. The
 // page is the desktop (components/App.tsx): #desktop with the windows, the
 // key bar (#keys) and the Dock (#dock) below it, the top bar (#topbar) over
@@ -47,7 +47,7 @@ import { mkdirSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
 import { findChrome, opt, openPage as open, sleep, startServer } from "./lib.mjs";
-import { terminalScenarios } from "./terminals.mjs";
+import { ghosttyScenarios } from "./ghostty.mjs";
 
 const shots = opt("shots", path.join(process.env.TMPDIR ?? tmpdir(), "unkernel-shots"));
 mkdirSync(shots, { recursive: true });
@@ -404,7 +404,7 @@ const scenarios = {
 		console.log(`  state=${r.state} (${r.label}), allocated ${r.mem} MiB`);
 		if (r.state !== "running" || r.mem !== 128) throw new Error(`unexpected: ${JSON.stringify(r)}`);
 	},
-	...terminalScenarios(`http://127.0.0.1:${port}/`),
+	...ghosttyScenarios(`http://127.0.0.1:${port}/`),
 };
 
 const only = opt("only", Object.keys(scenarios).join(",")).split(",");

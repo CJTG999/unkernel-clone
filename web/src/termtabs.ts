@@ -33,10 +33,6 @@
 // - Tab labels (title, state, note): tabLabel(), from the terminals' state
 //   (the foreground program of a tty N one, else its name; the console's is
 //   fixed).
-// - Bells (BEL, wterm's onBell: ringBell()): a terminal that is not shown, or
-//   while the page has no focus, gets a mark on its tab until it is seen
-//   (bells: shown while the page has the focus); a seen one's tab flashes
-//   once (with reduced motion, a still highlight as long).
 // - targetWindow(): where a new tab goes by default, the Terminal window that
 //   last had the WM's focus (else the console's).
 import type { ReactNode } from "react";
@@ -84,15 +80,13 @@ export interface TermTabsState {
 	 * or window closing); the key bar, paste, KW.term and the prefix's x act on it.
 	 */
 	current: number;
-	/** The terminals that rang their bell since they were last shown (ringBell()). */
-	bells: number[];
 }
 
 /** The console's Terminal window. */
 export const CONSOLE_WIN = "terminal-1";
 const CONSOLE_LABEL: TabLabel = { title: "con", state: "open", note: "" };
 
-const $ = createStore<TermTabsState>({ windows: [], last: CONSOLE_WIN, terms: [], current: 0, bells: [] });
+const $ = createStore<TermTabsState>({ windows: [], last: CONSOLE_WIN, terms: [], current: 0 });
 export const termTabs$ = $;
 
 /** A field of the tabs' state; the component re-renders when it changes. */
@@ -282,24 +276,6 @@ export function setCurrent(n: number): void {
 	if ($.get().current !== n) $.set({ current: n });
 }
 
-/** Terminal n rang its bell (see the top of this file). */
-export function ringBell(n: number): void {
-	if (seen(n)) {
-		// With reduced motion a still highlight for the same time, not a fade.
-		const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
-		document.getElementById(`term-tab-${n}`)?.parentElement?.animate([{ backgroundColor: "rgb(255 255 255 / 30%)" }, {}], { duration: 400, easing: still ? "steps(1, end)" : "ease-out" });
-	} else if (!$.get().bells.includes(n)) $.set((s) => ({ bells: [...s.bells, n] }));
-}
-/** Terminal n is in front of the user: shown, and the page has the focus. */
-const seen = (n: number): boolean => isTabShown(n) && document.hasFocus();
-/** Drop the bells of the terminals now seen, and of those gone. */
-function clearBells(): void {
-	const { bells, windows } = $.get();
-	const keep = bells.filter((n) => !seen(n) && windows.some((w) => w.tabs.includes(n)));
-	if (keep.length !== bells.length) $.set({ bells: keep });
-}
-addEventListener("focus", clearBells);
-
 /** Terminal n is shown (its window's active tab, and the WM shows the window). */
 export const isTabShown = (n: number): boolean => shownMap.get(n) ?? false;
 
@@ -323,7 +299,6 @@ function sync(): void {
 		}
 	}
 	for (const n of [...shownMap.keys()]) if (!windows.some((w) => w.tabs.includes(n))) shownMap.delete(n);
-	clearBells();
 }
 wm$.subscribe(sync);
 

@@ -48,19 +48,8 @@ import { AppShell, H3, K, type SectionDef } from "./AppShell.tsx";
 import { Keyboard } from "./KeysHud.tsx";
 import { DesktopSettings } from "./DesktopSettings.tsx";
 import { BluetoothIcon, DiskIcon, DisplayIcon, KeysIcon, LayersIcon, MemIcon, PauseIcon, PlugIcon, PreviewIcon, Triangle, UsbIcon, WallpaperIcon } from "./icons.tsx";
-import { DisplayOptions, DistroOptions, FontSize, LiveResize, MachineOptions, NetworkOptions, SessionOptions, StorageOptions, TermGlass, TermTheme } from "./Options.tsx";
+import { DisplayOptions, DistroOptions, FontSize, MachineOptions, NetworkOptions, SessionOptions, StorageOptions, TermGlass, TermTheme } from "./Options.tsx";
 import { TailscaleSettings } from "./TailscaleSettings.tsx";
-
-/** What the mouse and a few keys do in a terminal (wterm's own handling; the find bar is termfind.ts). */
-const TERMINAL_KEYS: Array<[string, string]> = [
-	// wterm's own test for its link key (an iPad that reports itself as one takes Ctrl).
-	[navigator.platform.startsWith("Mac") ? "⌘-click" : "Ctrl-click", "Open a link in a program's output"],
-	["Double, triple click", "Select a word, a whole line"],
-	["Alt-drag", "Select a rectangle"],
-	["Shift-drag", "Select text while a program takes the mouse (Claude Code, htop, vim); Shift-Alt-drag: a rectangle"],
-	[APPLE ? "⌘A" : "Ctrl-Shift-A", "Select the whole history"],
-	[APPLE ? "⌘F" : "Ctrl-Shift-F", "Find in the history: Enter, ⇧Enter for the next and the previous match, Esc closes"],
-];
 
 const SECTIONS: SectionDef[] = [
 	{ id: "boot", name: "Machine", icon: <MemIcon size={14} />, desc: "The virtual machine and the kernel. Applied when you reboot." },
@@ -109,7 +98,7 @@ export function Settings() {
 				: id === "distro" ? <DistroOptions />
 				: id === "storage" ? <Storage />
 				: id === "network" ? <Network />
-				: id === "display" ? <><DisplayOptions /><H3>Terminal</H3><FontSize /><TermTheme /><TermGlass /><LiveResize /></>
+				: id === "display" ? <><DisplayOptions /><H3>Terminal</H3><FontSize /><TermTheme /><TermGlass /></>
 				: id === "serial" ? <SerialPorts />
 				: id === "bluetooth" ? <BluetoothSettings />
 				: id === "usb" ? <UsbDevices />
@@ -397,11 +386,6 @@ function KeysHelp() {
 			</dl>
 			<H3>Terminal</H3>
 			<p className="text-muted">{APPLE ? "⌘C copies the selected text; Ctrl-C always sends ^C." : "With text selected, Ctrl-C copies instead of sending ^C; Ctrl-Shift-C always copies."} On phones, pinch the terminal to change the font size; the extra keys show above the on-screen keyboard.</p>
-			<dl className="mt-3 grid grid-cols-[minmax(84px,auto)_1fr] gap-x-4 gap-y-1.5">
-				{TERMINAL_KEYS.map(([k, label]) => (
-					<div key={label} className="contents"><dt className="text-muted">{k}</dt><dd className="text-muted">{label}</dd></div>
-				))}
-			</dl>
 		</>
 	);
 }

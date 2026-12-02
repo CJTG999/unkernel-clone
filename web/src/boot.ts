@@ -42,8 +42,7 @@ import { openCommand } from "./open.ts";
 import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
 import { isRunning, isStopped, ui$ } from "./store.ts";
-import { currentTerminal, ringBell } from "./termtabs.ts";
-import { openFind } from "./termfind.ts";
+import { currentTerminal } from "./termtabs.ts";
 import { usingFallback } from "./termcore.ts";
 import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
@@ -616,7 +615,6 @@ export function start(core?: TerminalCore): void {
 	// wterm takes the row height from --term-row-height (it does not follow the font):
 	// setTermFont sets both. Its font probe then refits the grid.
 	setTermFont(termEl, cfg.fontSize);
-	termEl.setAttribute("aria-label", "Terminal 0, the console"); // wterm names its input after it
 	const copyOut = clipboardFor(termEl, 0);
 	let restoring = false;
 	const term = new WTerm(termEl, {
@@ -624,8 +622,7 @@ export function start(core?: TerminalCore): void {
 		core,
 		// Not while the saved screen of a resumed session is written again (restoring, below).
 		onClipboardWrite: (t) => { if (!restoring) copyOut(t); },
-		onBell: () => { if (!restoring) ringBell(0); },
-		onData: (d) => { if (!restoring) send(ui.applyCtrl(d)); }, // not the replies to queries on the saved screen
+		onData: (d) => send(ui.applyCtrl(d)),
 		onBinary: (d) => send(d),
 		onResize: (cols, rows) => vm?.resize(cols, rows), // SIGWINCH
 	});
@@ -704,13 +701,6 @@ export function start(core?: TerminalCore): void {
 		send: (d) => { autoHide.used(); terminals.sendCurrent(d); },
 		appCursor: () => !!terminals.currentTerm()?.bridge?.cursorKeysApp(),
 		setFontSize: (px) => { setTermFont(termEl, px); terminals.setFont(px); },
-		find: () => {
-			const n = currentTerminal(), t = terminals.currentTerm();
-			if (!t) { ui.toast("The terminal is still opening"); return; }
-			autoHide.used();
-			terminals.select(n); // its window raised and restored (the prefix's f works from anywhere)
-			openFind(n, t);
-		},
 		notice: (m) => { autoHide.needed(); write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`); }, // the console's (shown again if it hid itself)
 	};
 	KW.screenText = () => termText(term);
@@ -819,7 +809,7 @@ export function start(core?: TerminalCore): void {
 				// Else (the boot lines showed after all: a plain load whose session took long to read) a line too.
 				if (quietResume) { quietResume = false; held = ""; }
 				else write(okLine(resumed.note) + "\r\n\r\n" + summary() + "\r\n");
-				if (resumed.screen?.length) { // the console as it was (the guest does not redraw it); its bells and copies are old
+				if (resumed.screen?.length) { // old OSC 52 writes must not reach the clipboard
 					restoring = true;
 					try { write(resumed.screen); } finally { restoring = false; }
 				}

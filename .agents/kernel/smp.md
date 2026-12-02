@@ -1,7 +1,8 @@
 # SMP kernel
 
 The `CONFIG_SMP` build of the same tree: `make kw_defconfig kw_smp.config`
-(`arch/wasm/configs/kw_smp.config`: SMP, `NR_CPUS` 16), linked with
+(`arch/wasm/configs/kw_smp.config`: SMP, `NR_CPUS` 16, and the options
+of a Kubernetes node, config.md), linked with
 `--shared-memory`, with kwemu built by `zig build -Dkwemu-atomics=true`.
 `kernel/build.sh smp` builds it into `vendor/build/kernel-smp` (kernel.md,
 Two kernels). Every SMP piece is `#ifdef CONFIG_SMP` or compiles away, so
@@ -89,8 +90,10 @@ The CPU that holds a moved task's old stack learns it from a per-CPU list
 could switch to that task (or a new task at the same address) again, calls
 `wasm_stack_drop(task)`; its host unwinds the stack (its suspended import
 throws `STACK_DROPPED`, js/core/wasi.ts, as for an exited task's), which
-frees it at once: left parked it would wait for a garbage collection, and
-Firefox allows a thread about 2000 stacks ("too many continuation stacks").
+frees it at once: left parked it would stay until the kernel ends (the
+host keeps its resumer, and V8 keeps a suspended stack as a
+garbage-collection root anyway), and Firefox allows a thread about 2000
+stacks ("too many continuation stacks").
 A full list only leaks that stack until the task next starts fresh on that
 CPU. A task picked again on its own CPU resumes its stack rather than
 starting fresh: preemptions are frequent and moves rare, and a fresh start

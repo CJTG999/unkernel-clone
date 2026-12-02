@@ -33,8 +33,6 @@ export interface TermApi {
 	setFontSize(px: number): void;
 	appCursor(): boolean;
 	notice(msg: string): void;
-	/** Open the find bar on the current terminal (termfind.ts). */
-	find(): void;
 }
 
 /** A terminal as KW.windows.list() gives it. */

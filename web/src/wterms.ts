@@ -55,18 +55,13 @@
 //   shows that it ended.
 // - Each has its own size, its Terminal window's box (shared by its tabs;
 //   hidden ones keep it, since they are hidden with visibility): wterm
-//   refits to it (once a drag of a window's edge ends, unless Resize live
-//   is on: holdDuringDrags()), and it goes to the shell with resize()
-//   (SIGWINCH).
-// - Sessions get COLORTERM=truecolor (Ghostty's core draws 24-bit colour)
-//   besides kwtty's TERM=xterm-256color, and CLAUDE_CODE_NO_FLICKER=1:
-//   Claude Code's fullscreen interface (the alternate screen), which a
-//   resize redraws cleanly; its classic one repaints only the visible screen.
+//   refits to it, and it goes to the shell with resize() (SIGWINCH).
+// - Sessions using Ghostty advertise 24-bit colour with COLORTERM=truecolor.
 // - A program's OSC 52 copy goes to the page's clipboard (clipboardFor()),
 //   at once only from the focused terminal right after a key or a click in
-//   it. A background copy or a browser refusal gets a Copy button. While
-//   rendering history identified by kwtty on attach, wterm's clipboard,
-//   bell and query callbacks are silent.
+//   it. A background copy or a browser refusal gets a Copy button.
+//   Old guests cannot distinguish history from live output on reattach;
+//   clipboard requests from those reattached sessions stay disabled.
 // - A tty N one (opened without a name) shows the program in the
 //   foreground of its terminal as its tab's title (vim, top) while it is
 //   not the shell itself. Every second while such a terminal runs, one
@@ -81,9 +76,8 @@ import { PtyError, type KernelHandle, type Pty } from "./sdk.ts";
 import { isHeld, ui$ } from "./store.ts";
 import { newCore, usingFallback } from "./termcore.ts";
 import { FX_END } from "./wmfx.ts";
-import { WM_RESIZE, type WmResize } from "./wm.ts";
 import {
-	addTab, CONSOLE_WIN, currentTerminal, ringBell, isTabShown, MAX_TERMINALS, removeTab, selectTab, setCurrent, setTermHooks, setTerms, showTab,
+	addTab, CONSOLE_WIN, currentTerminal, isTabShown, MAX_TERMINALS, removeTab, selectTab, setCurrent, setTermHooks, setTerms, showTab,
 	targetWindow, terminalHasFocus, windowIndex, windowOf, type Term, type TermState,
 } from "./termtabs.ts";
 
@@ -103,34 +97,6 @@ const FG_MS = 1000;
  */
 const FG_SH = 'for p; do t=; c=; read -r s 2>/dev/null </proc/$p/stat && { set -- ${s##*\\) }; t=$6; }; ' +
 	'[ "$t" -gt 0 ] 2>/dev/null && [ "$t" != "$p" ] && read -r c 2>/dev/null </proc/$t/comm; echo "$c"; done';
-
-/** Added to every session's environment (the top of this file). */
-const SESSION_ENV = { COLORTERM: "truecolor", CLAUDE_CODE_NO_FLICKER: "1" };
-
-/**
- * While a window's edge is dragged (wm.ts WM_RESIZE), keep its terminal box
- * (.term-stack) at its size, so that the grids, and the programs in them
- * (SIGWINCH), change once, when it is let go: a program that redraws its
- * whole screen on every SIGWINCH (Claude Code) lags behind a live drag. Not
- * with Resize live on (Settings; store.ts liveResize), read when a drag starts.
- * Two drags of one window (touch) hold it until both end.
- */
-function holdDuringDrags(): void {
-	const drags = new Map<string, number>();
-	document.addEventListener(WM_RESIZE, (e) => {
-		const { id, on } = (e as CustomEvent<WmResize>).detail;
-		const n = (drags.get(id) ?? 0) + (on ? 1 : -1);
-		if (n > 0) drags.set(id, n);
-		else drags.delete(id);
-		const box = document.getElementById(`win-${id}`)?.querySelector<HTMLElement>(".term-stack");
-		if (!box) return;
-		if (on && n === 1 && !ui$().get().liveResize) {
-			const cs = getComputedStyle(box);
-			box.style.width = cs.width;
-			box.style.height = cs.height;
-		} else if (n <= 0) box.style.width = box.style.height = "";
-	});
-}
 
 /** wterm's font: it takes the row height from --term-row-height, not from the font, so set both, at wterm's own ratio. */
 export function setTermFont(el: HTMLElement, px: number): void {
@@ -162,12 +128,8 @@ export function clipboardFor(el: HTMLElement, n: number): (text: string) => void
 	};
 }
 
-/**
- * The options every terminal on the page has (the console's in boot.ts too,
- * each with its clipboardFor() and onBell). The cursor blinks as the program
- * asks (DECSCUSR), steady by default.
- */
-export const TERM_OPTIONS = { scrollbackLines: 5000 } as const;
+/** The options every terminal on the page has (the console's in boot.ts too). */
+export const TERM_OPTIONS = { scrollbackLines: 5000, cursorBlink: true } as const;
 
 /**
  * On Apple devices Ctrl-C is never copy (⌘C is), but wterm leaves it to the
@@ -242,8 +204,6 @@ interface OpenTerm {
 	abort: AbortController;
 	pending: Array<string | Uint8Array>;
 	pendingBytes: number;
-	/** Only during a synchronous write of history following ATTACH. */
-	replaying: boolean;
 	gone: boolean;
 }
 
@@ -299,7 +259,6 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 	const terms = new Map<number, OpenTerm>();
 	const el0 = opts.term0.element;
 	const current = currentTerminal;
-	holdDuringDrags();
 	const termOf = (n: number): WTerm | null => (n === 0 ? opts.term0 : terms.get(n)?.term ?? null);
 	/** The terminals' font size (setFont follows the setting). */
 	let fontPx = KW.config.fontSize;
@@ -439,22 +398,13 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 	/** Read the session's output for as long as it lasts (see the top of this file). */
 	async function pump(t: OpenTerm, s: Pty) {
 		const reader = s.output.getReader();
-		let history = s.replayBytes ?? 0;
 		let since = performance.now(), bytes = 0;
 		try {
 			for (;;) {
 				const r = await reader.read();
 				if (r.done) return;
 				if (t.gone) { void reader.cancel(); return; } // closed: discard the rest, so `ended` settles
-				let data = r.value;
-				if (history) {
-					const n = Math.min(history, data.length);
-					t.replaying = true;
-					try { t.term?.write(data.subarray(0, n)); } finally { t.replaying = false; }
-					history -= n;
-					data = data.subarray(n);
-				}
-				if (data.length) t.term?.write(data);
+				t.term?.write(r.value);
 				bytes += r.value.length;
 				if (bytes >= SLICE_BYTES || performance.now() - since >= SLICE_MS) {
 					await yieldTask();
@@ -514,11 +464,10 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 		const el = document.createElement("div");
 		el.id = `term-${n}`;
 		el.className = "term-pty";
-		el.setAttribute("aria-label", `Terminal ${n}, ${name}`); // wterm names its input after it
 		setTermFont(el, fontPx);
 		const t: OpenTerm = {
 			n, name, tty, fg: "", el, bottom: null as unknown as Bottom, term: null, core: undefined, state: "opening", note: "", session: null,
-			abort: new AbortController(), pending: [], pendingBytes: 0, replaying: false, gone: false,
+			abort: new AbortController(), pending: [], pendingBytes: 0, gone: false,
 		};
 		// Its tab, not shown (select() shows it), in its window's box (a new window is behind the others
 		// and mounted at once), so wterm measures it in place. Where React cannot render now, the box waits until it can.
@@ -538,13 +487,13 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 		t.core = core;
 		let term: WTerm;
 		const copyOut = clipboardFor(el, n);
+		let canCopy = true;
 		try {
 			term = t.term = new WTerm(el, {
 				...TERM_OPTIONS,
 				core,
-				onClipboardWrite: (text) => { if (!t.replaying) copyOut(text); },
-				onBell: () => { if (!t.replaying) ringBell(n); },
-				onData: (d) => { if (!t.replaying) input(t, KW.ui ? KW.ui.applyCtrl(d) : d); },
+				onClipboardWrite: (text) => { if (canCopy) copyOut(text); },
+				onData: (d) => input(t, KW.ui ? KW.ui.applyCtrl(d) : d),
 				onBinary: (d) => input(t, d),
 				onResize: (cols, rows) => { const px = pixels(t); t.session?.resize(cols, rows, px.x, px.y); },
 			});
@@ -586,11 +535,13 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 			const px = pixels(t);
 			const size = { cols: term.cols, rows: term.rows, xpixel: px.x, ypixel: px.y, timeout: OPEN_TIMEOUT, signal: t.abort.signal };
 			// Detachable: the session outlives a suspend (see the top).
-			const spawn = () => vm.spawn(file, args ?? [], { ...size, detachable: true, env: SESSION_ENV });
+			const spawn = () => vm.spawn(file, args ?? [], { ...size, detachable: true, env: core ? { COLORTERM: "truecolor" } : undefined });
 			if (attach === undefined) s = await spawn();
 			else {
 				try {
 					s = await vm.attach(attach, size);
+					// Only a guest and SDK with a known replay boundary can suppress old copies.
+					canCopy = "replayBytes" in s && typeof s.replayBytes === "number";
 				} catch (e) {
 					// Gone (kwtty hung it up, or the guest cannot reattach): a tty N terminal gets a new shell.
 					if (!(e instanceof PtyError && e.code === "ENOENT") || !tty || t.gone) throw e;

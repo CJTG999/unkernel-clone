@@ -8,7 +8,7 @@
 //   node --test test/tty.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
-import { TTY_PORT, PtyError, attachOn, attachPty, connectGuest, connectOn, encodeTtyAttach, encodeTtyOpen, execOn, execSubprocess, spawnOn, spawnPty, spawnSubprocess, ttySessions, type PtyOptions, type Pty, type Subprocess } from "../js/core/tty.ts";
+import { TTY_PORT, PtyError, attachOn, attachPty, connectGuest, connectOn, encodeTtyAttach, encodeTtyOpen, execOn, execSubprocess, spawnOn, spawnPty, spawnSubprocess, ttySessions, ttyStartFailure, type PtyOptions, type Pty, type Subprocess } from "../js/core/tty.ts";
 import type { ByteDuplex } from "../js/core/http.ts";
 import { VsockError, type Vsock, type VsockConnection, type VsockListener } from "../js/core/vsock.ts";
 
@@ -416,8 +416,54 @@ test("ERROR: a PtyError EREMOTE with the guest's message, before or after OPENED
 	await c2.waitFrames(1);
 	c2.send(ERROR("exec /bin/ash: No such file or directory"));
 	c2.end();
-	await assert.rejects(p, isPtyError("EREMOTE", /exec \/bin\/ash: No such file/));
+	await assert.rejects(p, (e) => isPtyError("EREMOTE", /exec \/bin\/ash: No such file/)(e) && (e as PtyError).stage === "exec" && (e as PtyError).guestCode === "ENOENT");
 	assert.equal(c2.hostEnd, "reset");
+	// After OPENED, or not a start failure: no stage.
+	await assert.rejects(s.ended, (e: PtyError) => e.stage === undefined && e.guestCode === undefined);
+});
+
+test("ERROR of a program that cannot start: stage and guestCode from kwtty's messages (musl and glibc), none for other messages", async () => {
+	const cases: [string, ReturnType<typeof ttyStartFailure>][] = [
+		["exec /no/such: No such file or directory", { stage: "exec", guestCode: "ENOENT" }],
+		["exec /tmp/f: Permission denied", { stage: "exec", guestCode: "EACCES" }],
+		["exec /tmp/x: Exec format error", { stage: "exec", guestCode: "ENOEXEC" }],
+		["exec a: b: Text file busy", { stage: "exec", guestCode: "ETXTBSY" }],
+		["exec : No such file or directory", { stage: "exec", guestCode: "ENOENT" }],
+		["exec /l: Symbolic link loop", { stage: "exec", guestCode: "ELOOP" }],
+		["exec /l: Too many levels of symbolic links", { stage: "exec", guestCode: "ELOOP" }],
+		["exec /x: Out of memory", { stage: "exec", guestCode: "ENOMEM" }],
+		["exec /x: Cannot allocate memory", { stage: "exec", guestCode: "ENOMEM" }],
+		["exec /x: Unknown error 4095", { stage: "exec" }],
+		["chdir /no/such: No such file or directory", { stage: "chdir", guestCode: "ENOENT" }],
+		["chdir /etc/passwd: Not a directory", { stage: "chdir", guestCode: "ENOTDIR" }],
+		["chdir /root: Permission denied", { stage: "chdir", guestCode: "EACCES" }],
+		["no user nobody2", { stage: "user" }],
+		["cannot become user: Operation not permitted", { stage: "user", guestCode: "EPERM" }],
+		["exec /x", undefined],
+		["forkpty: Out of memory", undefined],
+		["ENOENT: no detachable session 00", undefined],
+		["unknown critical OPEN option", undefined],
+		["kwtty: exec /x: No such file or directory", undefined],
+	];
+	for (const [text, want] of cases) assert.deepEqual(ttyStartFailure(text), want, text);
+	// Cut short at 255 bytes: the stage, but no errno from what may be part of the name.
+	assert.deepEqual(ttyStartFailure(`exec /${"a".repeat(220)}: Permission denied`, true), { stage: "exec" });
+	assert.deepEqual(ttyStartFailure(`exec /${"a".repeat(250)}`, true), { stage: "exec" });
+
+	const f = fakeVsock();
+	const long = `/${"d".repeat(260)}`;
+	for (const [msg, stage, guestCode] of [
+		[`chdir ${long}`.slice(0, 255), "chdir", undefined],
+		["no user nobody2", "user", undefined],
+		["exec /tmp/f: Permission denied", "exec", "EACCES"],
+	] as const) {
+		const p = spawnSubprocess(f.vsock, "x");
+		const c = await f.next();
+		await c.waitFrames(1);
+		c.send(ERROR(msg));
+		c.end();
+		await assert.rejects(p, (e: PtyError) => e.code === "EREMOTE" && e.message === `kwtty: ${msg}` && e.stage === stage && e.guestCode === guestCode);
+	}
 });
 
 test("EOF or a reset without EXIT: ended {lost}", async () => {
@@ -885,10 +931,9 @@ test("attach(): OPEN with the size, a critical ATTACH and REPLAY; a live Pty wit
 	const c = await f.next();
 	const [open] = await c.waitFrames(1);
 	assert.deepEqual([...open!.payload], [...le16(1), ...le16(40), ...le16(120), ...le16(960), 0, 0, ...tlvBytes(9 | 0x80, enc.encode("abc.DEF_1-2")), ...tlvBytes(10, [])]);
-	c.send(frame(1, [...le16(1), ...le32(FEAT_DETACH | 7), ...le32(9), ...le32(4), ...le32(8)]), DATA("replayed"));
+	c.send(OPENED(9, 4, 1, FEAT_DETACH | 7), DATA("replayed"));
 	const s = await p;
 	assert.equal(s.sessionId, "abc.DEF_1-2");
-	assert.equal(s.replayBytes, 8);
 	assert.equal(s.pid, 9);
 	assert.deepEqual([s.cols, s.rows], [120, 40]);
 	assert.deepEqual(ttySessions(f.vsock).map((t) => t.id), ["abc.DEF_1-2"]);
@@ -904,9 +949,7 @@ test("attach(): OPEN with the size, a critical ATTACH and REPLAY; a live Pty wit
 	const [open2] = await c2.waitFrames(1);
 	assert.deepEqual([...open2!.payload], [...le16(1), ...le16(5), ...le16(10), 0, 0, 0, 0, ...tlvBytes(9 | 0x80, enc.encode("s1"))]);
 	c2.send(OPENED(1, 2, 1, FEAT_DETACH));
-	const legacy = await p2;
-	assert.equal(legacy.replayBytes, undefined);
-	await legacy.close();
+	await (await p2).close();
 
 	const answer = async (...reply: Uint8Array[]) => {
 		const h = fakeVsock();

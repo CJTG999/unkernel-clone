@@ -5,8 +5,8 @@
 // needs to show the keys (keyFor(): a command's key, by id, for the hints on
 // the Dock, the top bar, the tabs and the menus, KeyHint.tsx;
 // prefixBindings(): every bound key, for the shortcuts HUD, KeysHud.tsx;
-// Settings' Keyboard section lists the table). Terminal tab and window
-// actions live in terminals.ts; termfind.ts handles find.
+// Settings' Keyboard section lists the table). What the terminal commands do
+// is terminals.ts's.
 // - the prefix: Ctrl-A as in GNU screen, then a key (COMMANDS). Ctrl-A
 //   twice sends one Ctrl-A on to the guest (readline's start of line, or a
 //   screen or tmux in the guest); in a text field of the page's with text
@@ -58,7 +58,6 @@ import { togglePreview } from "./preview.ts";
 import { appOf, closeApp, openSection, openSettings } from "./sysapps.ts";
 import { ui$ } from "./store.ts";
 import { closeTerminal, newTerminal, newTerminalWindow, selectTerminal } from "./terminals.ts";
-import { terminalHasFocus } from "./termtabs.ts";
 import { waylandFocused } from "./wayland.ts";
 import { toggleWayland } from "./winmenu.tsx";
 import { wm } from "./wm.ts";
@@ -76,7 +75,7 @@ export const CHORD = "Ctrl-Shift";
 
 /** A command's stable name: the chrome finds its key by it (keyFor()). */
 export type CommandId =
-	| "console" | "new-tab" | "new-window" | "close-tab" | "find"
+	| "console" | "new-tab" | "new-window" | "close-tab"
 	| "system" | "settings" | "storage" | "env" | "log" | "errors" | "keys"
 	| "display" | "wayland" | "launcher" | "preview" | "copy" | "reboot" | "suspend" | "about"
 	| "snap-left" | "snap-right" | "snap-up" | "snap-down";
@@ -102,8 +101,6 @@ export interface Command {
 	brief: string;
 	/** Left off the HUD (none is, so far); its key still runs it. */
 	hidden?: boolean;
-	/** Its ⌘ key and chord run it only while this holds (else they are the browser's or the guest's); after the prefix it always runs. */
-	when?: () => boolean;
 	run: () => void;
 }
 
@@ -117,9 +114,6 @@ export const COMMANDS: Command[] = [
 	{ id: "new-tab", group: "term", keys: ["n", "c"], label: "New terminal tab (1 to 9: its own shell) in the current Terminal window", brief: "new tab", run: () => newTerminal() },
 	{ id: "new-window", group: "term", keys: ["N"], label: "New Terminal window, with a new terminal in it", brief: "new window", run: () => newTerminalWindow() },
 	{ id: "close-tab", group: "term", keys: ["x"], label: "Close the current terminal tab (asks first)", brief: "close", run: () => void closeTerminal() },
-	{ id: "find", group: "term", keys: ["f"], chord: "KeyF", meta: "KeyF", label: "Find in the current terminal's history", brief: "find",
-		when: () => terminalHasFocus() || !!document.activeElement?.closest(".term-find"),
-		run: () => KW.term ? KW.term.find() : KW.ui!.toast("Find works once the system starts") },
 	{ id: "system", group: "app", keys: ["s"], label: "System: the state, the boot, the environment", brief: "system", run: () => openSection("status") },
 	{ id: "settings", group: "app", keys: [","], label: "Settings: the machine, distro, storage, network, display, session", brief: "settings", run: () => openSettings() },
 	{ id: "storage", group: "app", keys: ["g"], label: "Settings, Storage: the data disk", brief: "disk", run: () => openSection("storage") },
@@ -239,7 +233,7 @@ export function installShortcuts(): () => void {
 			}
 		}
 		if (APPLE && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
-			const cmd = COMMANDS.find((c) => c.meta === e.code && (!c.when || c.when()));
+			const cmd = COMMANDS.find((c) => c.meta === e.code);
 			if (cmd) { swallow(e); if (!e.repeat) cmd.run(); return; }
 		}
 		if (isPrefix(e) && (APPLE || (!e.repeat && !hasText(e.target)))) { // Ctrl-A in a field with text is select all
@@ -248,7 +242,7 @@ export function installShortcuts(): () => void {
 			return;
 		}
 		if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
-			const cmd = COMMANDS.find((c) => c.chord === e.code && (!c.when || c.when()));
+			const cmd = COMMANDS.find((c) => c.chord === e.code);
 			if (cmd) { swallow(e); if (!e.repeat) cmd.run(); return; }
 			const digit = /^Digit([1-9])$/.exec(e.code);
 			if (digit) { swallow(e); if (!e.repeat) selectTerminal(Number(digit[1])); return; }
