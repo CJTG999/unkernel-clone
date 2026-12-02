@@ -1952,6 +1952,93 @@ The balanced executor passes 210 physical comparisons in each normal and
 atomics x86 build, plus 103 Wasm tests per SIMD setting. Rebuilt UP/SMP
 kernels pass all 79 kernel cases and five patch and bundle checks.
 
+### Native AArch64 comparison
+
+The same driver can compare the native AArch64 and x86-64 front ends in
+one kernel. An engine's optional `roots` mapping selects its architecture's
+Python or Node chroot without changing workload arguments, inputs or
+physical x86-64 reference checks. Both front ends run directly; no user-space
+emulator participates in this comparison.
+
+`isa-perf-workloads.py` derives the eleven application workloads from a
+prepared one-kernel specification. It requires Python and Node platform
+roots from matching pinned image indexes, checks ELF machine types and
+the versions of libc, zlib, coreutils, dash and gzip, and compiles both
+CoreMark binaries from the same clean pinned source with Zig `-O2` and
+baseline target CPUs. Each boot checks that both Python/zlib version
+strings and both Node `process.versions` objects agree before timing.
+Setup outputs remain in the report. AArch64 roots retain their own
+distribution libraries; x86 roots receive only the additional AArch64
+libraries needed by the common command wrapper.
+
+After preparing the x86 inputs above, use a one-kernel application
+specification and the matching AArch64 images. Prepare the amd64 roots
+from these same image indexes with `--arch amd64` as well:
+
+```sh
+test/x86-perf-image.py python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 \
+  vendor/perf-python-arm64 --arch arm64
+test/x86-perf-image.py node@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 \
+  vendor/perf-node-arm64 --arch arm64
+python3 test/x86-perf-workloads.py vendor/build/x86-perf \
+  vendor/perf-python-amd64 vendor/perf-node-amd64 vendor/build/kernel/vmlinux32.wasm
+python3 test/isa-perf-workloads.py vendor/build/x86-perf/applications.json \
+  vendor/build/isa-perf --python-arm64 vendor/perf-python-arm64 \
+  --node-arm64 vendor/perf-node-arm64 --coremark-source vendor/src/coremark-perf
+taskset -c 0-7 node test/x86-kernel-bench.mjs \
+  vendor/build/isa-perf/applications.json vendor/build/isa-perf/results.json
+python3 test/isa-perf-compare.py vendor/build/isa-perf/results.json \
+  --json vendor/build/isa-perf/summary.json
+```
+
+Use three rotated boots and retain first and immediately repeated runs
+separately. These first runs follow the version preflight, which already
+executes both language runtimes; they do not represent completely cold
+interpreter startup. The comparison measures complete programs under the
+two front ends, including the architecture's compiler output, libraries
+and guest JIT. It does not isolate an instruction's implementation cost
+or compare physical AArch64 and x86 processors.
+
+2026-12-02, Intel Core Ultra 7 270K Plus, host Node 24.21.0, affinity
+`0-7`, one guest CPU and 2 GiB, ordinary balanced-search kernel, no
+concurrent builds, tests, profiling or analysis. All 132 executions across
+three boots match eleven physical references, with zero host warnings or
+JIT failures. The report retains 21,457 input hashes. Both roots run
+Python 3.13.18 with zlib 1.3.1, and Node 24.22.3 with matching V8
+13.6.233.17-node.63 and OpenSSL 3.5.9. The Python roots use coreutils
+9.7-3, gzip 1.13-1+deb13u1 and dash 0.5.12-12. Their libc versions agree
+within each pair: 2.41-12+deb13u5 for Python and 2.36-9+deb12u14 for Node.
+The Node AArch64 platform manifest is
+`221646a62126710eec41d5acdb3e220ce1f16fa0a5ae223ebe339853a78b4824`.
+
+First/later medians in milliseconds; a time ratio above one favors AArch64:
+
+| Workload | AArch64 | x86-64 | x86-64 / AArch64 time |
+| --- | ---: | ---: | ---: |
+| CoreMark 3000 | 675.44 / 648.84 | 1177.38 / 1128.83 | 1.74 / 1.74 |
+| gzip -6, 8 MiB | 635.07 / 640.51 | 761.02 / 762.50 | 1.20 / 1.19 |
+| SHA256, 4 MiB | 28.02 / 28.29 | 41.59 / 40.99 | 1.48 / 1.45 |
+| numeric sort, 200k | 706.00 / 699.96 | 873.56 / 876.44 | 1.24 / 1.25 |
+| Python loop | 6062.80 / 6083.85 | 10745.95 / 11756.36 | 1.77 / 1.93 |
+| Python mix | 6019.20 / 4982.95 | 9187.09 / 9581.74 | 1.53 / 1.92 |
+| Python startup | 136.77 / 135.42 | 256.25 / 263.66 | 1.87 / 1.95 |
+| dash spawning 40 true | 33.42 / 33.52 | 91.56 / 91.48 | 2.74 / 2.73 |
+| Node 24 CPU | 1651.51 / 1445.69 | 4105.28 / 3155.00 | 2.49 / 2.18 |
+| Node 24 crypto | 1208.27 / 1085.63 | 5165.21 / 4992.46 | 4.27 / 4.60 |
+| Node 24 startup | 155.90 / 148.00 | 395.76 / 439.42 | 2.54 / 2.97 |
+
+AArch64 leads every first/later median in this set. The repeated-run
+ratios span 1.19–4.60; startup and Node crypto retain substantial gaps.
+The Box64 comparison above remains a separate experiment with its own
+process history.
+All ranges and individual samples remain in the raw report. The summary
+tool rejects incomplete or duplicate sample matrices, ineligible or
+instrumented timings, incorrect outputs or exit codes, missing physical
+references, JIT warnings or failures, incomplete setup and missing or
+troubled boot consoles. Fifteen separate corrupted-report controls are
+rejected. Supplying an amd64 Node root as the AArch64 input is also
+rejected before compilation or output creation.
+
 ### Deferred operand lifetime
 
 A separate statistics build based on the linear search counts writes of

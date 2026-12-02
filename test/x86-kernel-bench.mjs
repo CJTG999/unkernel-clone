@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Jeremy Su
-// Native x86 and Box64 on the same unified kernel, using disposable RAM
+// Native ISA front ends and Box64 on the same unified kernel, using disposable RAM
 // files only. The JSON specification describes every input and engine flag.
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { resolve, dirname, join, sep } from "node:path";
@@ -27,7 +27,7 @@ const compare = (bytes, w) => w.compareLines
 const report = { date: new Date().toISOString(), node: process.version, v8: process.versions.v8,
 	host: { hostname: hostname(), release: release(), cpus: cpus() }, spec,
 	specSha256: hash(await readFile(specFile)), timingEligible: !spec.diagnostic && !spec.profiles,
-	inputs: [], references: [], samples: [], consoles: [] };
+	inputs: [], references: [], samples: [], consoles: [], setups: [] };
 const save = () => writeFile(output, JSON.stringify(report, null, 2) + "\n");
 const references = new Map();
 for (const file of new Set([spec.initrd, ...spec.kernels.map((k) => k.file), ...spec.workloads.map((w) => w.host.file), ...(spec.inputs ?? [])])) {
@@ -78,13 +78,15 @@ try {
 		try {
 			for (const command of spec.setup ?? []) {
 				const r = await vm.exec(command[0], command.slice(1), { timeout: 120000 });
+				report.setups.push({ kernel: k.name, round, command, status: r.exitCode, stdout: r.stdout, stderr: r.stderr });
 				if (r.exitCode !== 0) throw new Error(`setup failed: ${JSON.stringify(command)}: ${r.stderr}`);
 			}
 			for (const w of spec.workloads) for (let ei = 0; ei < spec.engines.length; ei++) {
 				const engine = spec.engines[(ei + round) % spec.engines.length];
 				for (const phase of ["first", "later"]) {
-					const argv = [...(w.root ? ["chroot", w.root] : []),
-						...(w.root && w.cwd ? ["/usr/bin/kw-arm-sh", "-c", 'cd "$1" && shift && exec "$@"', "kwbench", w.cwd] : []),
+					const guestRoot = engine.roots?.[w.root] ?? w.root;
+					const argv = [...(guestRoot ? ["chroot", guestRoot] : []),
+						...(guestRoot && w.cwd ? ["/usr/bin/kw-arm-sh", "-c", 'cd "$1" && shift && exec "$@"', "kwbench", w.cwd] : []),
 						...(engine.prefix ?? []), ...w.argv];
 					const before = vm.stats();
 					const jitBefore = { ...before.jit };
