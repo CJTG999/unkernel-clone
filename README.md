@@ -537,10 +537,12 @@ account's home unless `cwd` says otherwise. A program that cannot start
 rejects `exec()` and `spawn()` with a `PtyError` whose `code` is
 `"EREMOTE"` and whose message is the guest's: `kwtty: exec NAME: No such
 file or directory` (or `Permission denied`), `kwtty: chdir DIR: ...` for a
-bad `cwd`, `kwtty: no user NAME`. A program that starts and fails is not an
-error: `exec()` resolves with its `exitCode`. A guest that does not run
-unkernel's terminal server rejects with `ETIMEDOUT` after `timeout` (30 s
-by default).
+bad `cwd`, `kwtty: no user NAME`. Its `stage` (`"exec"`, `"chdir"` or
+`"user"`) and `guestCode` (the errno name, such as `"ENOENT"`, `"EACCES"`
+or `"ENOTDIR"`; none for an unknown user) say the same without parsing. A
+program that starts and fails is not an error: `exec()` resolves with its
+`exitCode`. A guest that does not run unkernel's terminal server rejects
+with `ETIMEDOUT` after `timeout` (30 s by default).
 
 On every distro image, `node`, `npm`, `npx`, `bun`, `bunx`, `uv`, `uvx`,
 `claude`, `opencode` and `fx` are shims at the end of `PATH` (a version the

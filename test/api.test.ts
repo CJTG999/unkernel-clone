@@ -1908,6 +1908,25 @@ console.log(stdout.trim());
 			await assert.rejects(k.vm.spawn(undefined, [], { cwd: "/no/such/dir" }), isRemote(/chdir \/no\/such\/dir: No such file/));
 		});
 
+		test("exec() and spawn() of a program that cannot start: EREMOTE with stage and guestCode", async () => {
+			const f = "/tmp/kwtty-noexec";
+			assert.equal((await k.vm.exec("sh", ["-c", `echo x > ${f}; chmod 644 ${f}`])).exitCode, 0);
+			const cases = [
+				["/no/such/program", {}, "exec", "ENOENT", /^kwtty: exec \/no\/such\/program: No such file or directory$/],
+				[f, {}, "exec", "EACCES", /^kwtty: exec \/tmp\/kwtty-noexec: Permission denied$/],
+				["true", { cwd: "/no/such/dir" }, "chdir", "ENOENT", /^kwtty: chdir \/no\/such\/dir: No such file or directory$/],
+				["true", { cwd: f }, "chdir", "ENOTDIR", /^kwtty: chdir \/tmp\/kwtty-noexec: Not a directory$/],
+				["true", { user: "kwtty-nobody" }, "user", undefined, /^kwtty: no user kwtty-nobody$/],
+			] as const;
+			for (const [file, opts, stage, guestCode, message] of cases) {
+				const want = (e: Error & { code?: string; stage?: string; guestCode?: string }) =>
+					e.name === "PtyError" && e.code === "EREMOTE" && message.test(e.message) && e.stage === stage && e.guestCode === guestCode;
+				await assert.rejects(k.vm.exec(file, [], opts), want, `exec ${file} ${JSON.stringify(opts)}`);
+				await assert.rejects(k.vm.spawn(file, [], opts), want, `spawn ${file} ${JSON.stringify(opts)}`);
+				await assert.rejects(k.vm.spawn(file, [], { ...opts, pty: false }), want, `spawn (pipes) ${file} ${JSON.stringify(opts)}`);
+			}
+		});
+
 		test("kill(): TERM to the program, ended reports the signal", async () => {
 			const s = await k.vm.spawn("sleep", ["100"]);
 			const sc = termScreen(s);
