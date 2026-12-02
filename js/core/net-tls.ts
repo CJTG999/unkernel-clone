@@ -573,6 +573,9 @@ export function tlsIntercept(inner: NetBackend | undefined, opts: TlsInterceptOp
 		guestEnv: GUEST_ENV,
 		close() {
 			closed = true;
+			// The trust was this guest's: an object used again for another guest (which attachGuest() no longer
+			// sets up once closed) must not intercept for it.
+			if (opts.install !== false) status.armed = false;
 			installCtl.abort();
 			for (const abort of [...conns]) abort();
 			inner?.close?.();

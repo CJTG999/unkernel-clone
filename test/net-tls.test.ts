@@ -415,6 +415,12 @@ test("attachGuest: nothing intercepted until the install script succeeded; a fai
 	await ok.ready;
 	assert.equal(ok.status.armed, true);
 	assert.ok(script.includes((await ok.certificate()).split("\n")[1]!));
+	// Closed (the guest stopped): no longer armed, and another guest given the same object is not set up.
+	const reused = tlsIntercept(undefined, { ca, hosts: ["svc.test"] });
+	reused.attachGuest!(async () => ({ exitCode: 0, stdout: "kw-ca: ok\n", stderr: "" }));
+	await reused.ready;
+	reused.close();
+	assert.equal(reused.status.armed, false);
 	const bad = tlsIntercept(undefined, { ca, hosts: ["svc.test"], log: () => {} });
 	bad.attachGuest!(async () => ({ exitCode: 4, stdout: "", stderr: "mount: permission denied" }));
 	await assert.rejects(bad.ready, /exited 4: mount: permission denied/);
