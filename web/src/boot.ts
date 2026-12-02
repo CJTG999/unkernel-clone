@@ -695,10 +695,11 @@ export function start(): void {
 		appCursor: () => !!terminals.currentTerm().bridge?.cursorKeysApp(),
 		setFontSize: (px) => { setTermFont(termEl, px); terminals.setFont(px); },
 		find: () => {
+			const n = currentTerminal(), term = terminals.currentTerm();
+			if (!term) { ui.toast("The terminal is still opening"); return; }
 			autoHide.used();
-			const n = currentTerminal();
 			terminals.select(n);
-			openFind(n, terminals.currentTerm());
+			openFind(n, term);
 		},
 		notice: (m) => { autoHide.needed(); write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`); }, // the console's (shown again if it hid itself)
 	};
