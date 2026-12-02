@@ -46,6 +46,8 @@ const MAX_CIPHER = MAX_PLAIN + 256;
 const MAX_EARLY_SKIP = 256 * 1024;
 /** A handshake message larger than this is refused. */
 const MAX_HANDSHAKE = 64 * 1024;
+/** Plaintext queued for encryption past which the plaintext side is paused (resumed below half of it). */
+const OUT_HIGH = 256 * 1024;
 
 const enum_ = {
 	// content types
@@ -358,6 +360,10 @@ export class TlsServerConnection implements NetConnection {
 	#appEnded = false;
 	#guestEnded = false;
 	#paused = false;
+	/** Plaintext bytes queued on the output chain and not yet handed to `ev`. */
+	#outQueued = 0;
+	/** The plaintext side is paused because of #outQueued (besides #paused, NetStack's). */
+	#backlog = false;
 	#closeNotifyIn = false;
 
 	constructor(ev: NetConnectionEvents, opts: TlsServerOptions) {
@@ -407,7 +413,7 @@ export class TlsServerConnection implements NetConnection {
 
 	resume(): void {
 		this.#paused = false;
-		this.#app?.resume();
+		if (!this.#backlog) this.#app?.resume();
 	}
 
 	get buffered(): number {
@@ -733,6 +739,7 @@ export class TlsServerConnection implements NetConnection {
 		}
 		for (let o = 0; o < data.length || (o === 0 && !data.length); o += MAX_PLAIN) {
 			const part = data.slice(o, o + MAX_PLAIN);
+			this.#outQueued += part.length;
 			this.#outChain = this.#outChain.then(async () => {
 				if (this.#dead) return;
 				const k = this.#write;
@@ -745,11 +752,23 @@ export class TlsServerConnection implements NetConnection {
 					const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce(k, seq), additionalData: header }, k.key, inner));
 					rec = cat([header, ct]);
 				}
-				if (!this.#dead) this.#ev.onData(rec);
+				if (this.#dead) return;
+				this.#outQueued -= part.length;
+				this.#ev.onData(rec);
+				if (this.#backlog && this.#outQueued < OUT_HIGH / 2) {
+					this.#backlog = false;
+					if (!this.#paused) this.#app?.resume();
+				}
 			});
 			if (!data.length) break;
 		}
 		this.#outChain = this.#outChain.catch((e: unknown) => this.#kill(e instanceof Error ? e : new Error(String(e))));
+		// Encryption is asynchronous: without this, a plaintext side that writes faster than records
+		// go out would queue all of it here, out of reach of NetStack's pause().
+		if (!this.#backlog && this.#outQueued > OUT_HIGH) {
+			this.#backlog = true;
+			this.#app?.pause();
+		}
 	}
 
 	/** After everything queued so far. */
@@ -786,7 +805,7 @@ export class TlsServerConnection implements NetConnection {
 				this.#after(() => { this.#state = "closed"; this.#dead = true; this.#ev.onClose(null); });
 			},
 		});
-		if (this.#paused) this.#app.pause();
+		if (this.#paused || this.#backlog) this.#app.pause();
 		if (this.#guestEnded) this.#app.end();
 	}
 

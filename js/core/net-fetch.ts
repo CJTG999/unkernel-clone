@@ -48,6 +48,8 @@ const RESPONSE_SKIP = new Set(["connection", "keep-alive", "transfer-encoding", 
 const ROUTE_BASE = (198 << 24 | 51 << 16 | 100 << 8) >>> 0;
 const MAX_ROUTES = 254;
 const MAX_HEAD = 16 * 1024;
+/** Requests parsed ahead of the one being answered; past this (or `maxBody` bytes of their bodies) the rest waits unparsed and counts in `buffered`. */
+const MAX_PIPELINE = 16;
 const REASONS: Record<number, string> = {
 	200: "OK", 204: "No Content", 206: "Partial Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified",
 	400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 413: "Content Too Large", 416: "Range Not Satisfiable",
@@ -138,6 +140,7 @@ export function httpServe(ev: NetConnectionEvents, opts: HttpServeOptions): Http
 	const failStatus = opts.failStatus ?? 503;
 	let buf: Uint8Array = new Uint8Array(0);                      // unparsed request bytes
 	const queue: HttpServeRequest[] = [];
+	let queuedBody = 0;                                           // body bytes of the requests in `queue`
 	// A request whose body is being read.
 	let body: { req: HttpServeRequest; parts: Uint8Array[]; size: number; left: number; state: "data" | "chunk" | "crlf" | "size" | "trailers" } | null = null;
 	let guestEnded = false, closing = false, dead = false, running = false, scheduled = false;
@@ -261,6 +264,7 @@ export function httpServe(ev: NetConnectionEvents, opts: HttpServeOptions): Http
 		for (const p of b.parts) { req.body.set(p, o); o += p.length; }
 		body = null;
 		queue.push(req);
+		queuedBody += req.body.length;
 		if (req.close) closing = true;
 		return true;
 	}
@@ -271,6 +275,8 @@ export function httpServe(ev: NetConnectionEvents, opts: HttpServeOptions): Http
 				if (!readBody()) break;
 				continue;
 			}
+			// Enough parsed ahead: the rest stays in `buf` (and in `buffered`, which closes the guest's window).
+			if (queue.length >= MAX_PIPELINE || (maxBody && queuedBody >= maxBody)) break;
 			let s = 0;
 			while (s + 1 < buf.length && buf[s] === 13 && buf[s + 1] === 10) s += 2;
 			if (s) buf = buf.subarray(s);
@@ -301,7 +307,17 @@ export function httpServe(ev: NetConnectionEvents, opts: HttpServeOptions): Http
 		if (running || dead) return;
 		running = true;
 		try {
-			while (!dead && queue.length) await answer(queue.shift()!);
+			while (!dead && queue.length) {
+				const req = queue.shift()!;
+				queuedBody -= req.body?.length ?? 0;
+				// Room in the queue again: parse what waited, and tell the stack the window can open.
+				if (buf.length && !closing) {
+					const had = buf.length;
+					parse();
+					if (buf.length < had) ev.onDrain();
+				}
+				await answer(req);
+			}
 		} finally {
 			running = false;
 		}
@@ -410,7 +426,7 @@ export function httpServe(ev: NetConnectionEvents, opts: HttpServeOptions): Http
 			wake = null;
 			w?.();
 		},
-		buffered: 0,
+		get buffered() { return buf.length; },
 		abort: (err) => finish(err),
 	};
 }

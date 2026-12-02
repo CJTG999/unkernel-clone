@@ -17,6 +17,7 @@ import { createHash, X509Certificate } from "node:crypto";
 import type { NetBackend, NetConnection, NetConnectionEvents } from "../js/core/net.ts";
 import { NetStack, ip4 } from "../js/core/net.ts";
 import { tlsIntercept, installScript, type TlsInterceptOptions } from "../js/core/net-tls.ts";
+import { httpServe } from "../js/core/net-fetch.ts";
 import { generateTlsCa, loadTlsCa } from "../js/core/tls-cert.ts";
 import { directBackend } from "../js/node/net.ts";
 import { GUEST, ipv4, until } from "./net-helpers.ts";
@@ -596,4 +597,75 @@ test("through NetStack: an intercepted name answered by the handler, and another
 	assert.equal(ti.status.intercepted, 1);
 	assert.equal(ti.status.passed, 1);
 	void enc;
+});
+
+test("httpServe: pipelined requests are parsed only a bounded way ahead of the answer; the rest waits in buffered (the guest's window) and is answered in order", async () => {
+	const answers: (() => void)[] = [];
+	const order: string[] = [];
+	let drains = 0;
+	const c = httpServe({ onConnect() {}, onData() {}, onEnd() {}, onDrain: () => { drains++; }, onClose() {} }, {
+		maxBody: 1 << 20, copyHeaders: "all", url: "https://x", failStatus: 502,
+		answer: (req) => new Promise((r) => { order.push(req.path); answers.push(() => r(new Response("ok"))); }),
+	});
+	const body = "x".repeat(1000);
+	for (let i = 0; i < 60; i++) c.write(enc.encode(`POST /${i} HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n${body}`));
+	await until(() => answers.length === 1);
+	assert.ok(c.buffered > 30_000, `the requests past the pipeline limit wait unparsed (buffered ${c.buffered})`);
+	// Big bodies: no more than maxBody of them is parsed ahead.
+	const d = httpServe({ onConnect() {}, onData() {}, onEnd() {}, onDrain() {}, onClose() {} }, {
+		maxBody: 1 << 20, copyHeaders: "all", url: "https://x", failStatus: 502, answer: () => new Promise(() => {}),
+	});
+	const mib = new Uint8Array(1 << 20);
+	for (let i = 0; i < 8; i++) { d.write(enc.encode(`POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${mib.length}\r\n\r\n`)); d.write(mib); }
+	assert.ok(d.buffered >= 4 * mib.length, `bodies past maxBody wait unparsed (buffered ${d.buffered})`);
+	d.destroy();
+	for (let i = 0; i < 60; i++) {
+		await until(() => answers.length > i);
+		answers[i]!();
+	}
+	assert.deepEqual(order, Array.from({ length: 60 }, (_, i) => `/${i}`));
+	assert.equal(c.buffered, 0);
+	assert.ok(drains > 0, "onDrain once the waiting requests were taken");
+	c.destroy();
+});
+
+test("output backpressure: a paused connection stops the response's body at a bounded backlog (records are encrypted asynchronously), and resume() delivers the rest", async () => {
+	const ca = await caP;
+	const total = 32 << 20;
+	let produced = 0;
+	const t = tlsIntercept(undefined, {
+		hosts: ["svc.test"], install: false, ca,
+		handler: () => new Response(new ReadableStream({
+			pull(c) { if (produced >= total) return c.close(); produced += 1 << 16; c.enqueue(new Uint8Array(1 << 16)); },
+		})),
+	});
+	let flowing = true, paused = false, toGuest = 0;
+	const held: Buffer[] = [];
+	const client: Duplex = new Duplex({ read() {}, write(chunk: Buffer, _e, cb) { conn.write(chunk); cb(); } });
+	const conn = t.connect({ host: "192.0.2.1", port: 443 }, {
+		onConnect() {}, onEnd: () => client.push(null), onDrain() {}, onClose() {},
+		onData(d: Uint8Array) {
+			if (flowing) return void client.push(Buffer.from(d));
+			held.push(Buffer.from(d));                              // the guest stopped reading: NetStack queues and pauses
+			toGuest += d.length;
+			if (!paused && toGuest >= 512 << 10) { paused = true; conn.pause(); }
+		},
+	});
+	const s = tls.connect({ socket: client, servername: "svc.test", ca: ca.cert });
+	let got = 0;
+	s.on("data", (d: Buffer) => { got += d.length; });
+	await new Promise<void>((r) => s.once("secureConnect", r));
+	s.write("GET /big HTTP/1.1\r\nHost: svc.test\r\nConnection: close\r\n\r\n");
+	await new Promise((r) => setTimeout(r, 30));
+	flowing = false;
+	await until(() => paused);
+	await new Promise((r) => setTimeout(r, 300));
+	assert.ok(produced < 4 << 20, `the handler's stream was read only a bounded way past the pause (${produced} bytes)`);
+	flowing = true;
+	for (const b of held.splice(0)) client.push(b);
+	conn.resume();
+	await new Promise<void>((r) => s.on("end", r));
+	assert.equal(produced, total);
+	assert.ok(got > total, `the whole body arrived (${got} bytes with the head and chunk framing)`);
+	t.close();
 });

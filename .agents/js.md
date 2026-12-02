@@ -2318,7 +2318,7 @@ parts that are easy to get wrong.
   `tls-cert.ts` writes the DER (the CA's key non-extractable by default, a
   leaf per name cached until a day before its 7 days end). The plaintext
   side is `httpServe()` (`net-fetch.ts`, shared with `fetchRoutes`, which
-  runs it with `maxBody: 0`: GET and HEAD only).
+  runs it with `maxBody: 0`: GET and HEAD only; it parses at most 16 requests, or `maxBody` bytes of their bodies, ahead of the one being answered, and the rest waits in `buffered`, which closes the guest's window). The TLS server pauses the plaintext side while more than 256 KiB wait for encryption (WebCrypto is asynchronous, so NetStack's pause() alone would not hold it).
 - The CA reaches the guest through `NetBackend.attachGuest(exec)`, which
   createKernel calls (inline mode with vsock, after `commands`) with
   `exec` as root through kwtty; wrappers forward it. tlsIntercept's script
