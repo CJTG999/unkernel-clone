@@ -267,13 +267,14 @@ other import or export is needed.
 needed), chosen from a stats kernel's counts: FMOV between general and FP
 registers (W/S, X/D, X/V.D[1]), UMOV, INS (general) of a 64-bit lane, DUP
 (general), MOVI/MVNI (and FMOV vector immediate), AND/BIC/ORR/ORN/EOR
-(vector), MRS of FPCR, FPSR, NZCV and DCZID_EL0, FCMP/FCMPE (hands back on
-a NaN operand or a subnormal operand with FPCR.FZ set). musl's soft long double in printf and its
+(vector), MRS of FPCR, FPSR, NZCV and DCZID_EL0, FCMP/FCMPE and
+FCCMP/FCCMPE (an executed comparison hands back on a NaN operand or a
+subnormal operand with FPCR.FZ set). musl's soft long double in printf and its
 memset are the main users.
 
-**Scalar FP fast paths** (`fpFast`, `cvtz`): FADD, FSUB, FMUL, FDIV, FSQRT,
+**Scalar FP fast paths** (`fpFast`, `fpToInt`): FADD, FSUB, FMUL, FDIV, FSQRT,
 FMAX, FMIN, FMAXNM, FMINNM, FMADD, FMSUB, FNMADD, FNMSUB (S, D), SCVTF, UCVTF
-(W/X to S/D), FCVTZS, FCVTZU (S/D to W/X), FCVT (S to D, D to S) inline,
+(W/X to S/D), FCVTZS, FCVTZU (S/D to W/X), FCVTAS/FCVTAU (S to W), FCVT (S to D, D to S) inline,
 bit-exact with fparith.zig, with the interpreter call on the rest; FMOV,
 FABS, FNEG (register), FMOV (immediate) and FCSEL need no slow path. The
 arithmetic fast path needs FPCR.RMode = nearest. With FZ set, it also
@@ -379,11 +380,17 @@ exactly that meaning.
   by-element: 2S/4S promoted to f64x2, 2D uses the scalar TwoProd and
   TwoSum method lane by lane. Where the host multiply-adds are fused,
   all three use `relaxed_madd`/`relaxed_nmadd`), and
-  2S/4S SCVTF/UCVTF (FPCR and FPSR.IXC checks only) and FCVTZS/FCVTZU
+  2S/4S SCVTF/UCVTF (when IXC is clear, all active integer magnitudes
+  must be at most 2^24) and FCVTZS/FCVTZU
   (per-lane range checks); the arithmetic checks each lane for a normal
   exponent or an exact zero, and checks active operand lanes for
   subnormals with FPCR.FZ set. FADDP shuffles adjacent pairs into
   the same add path. Q = 0 keeps inactive source lanes out of the checks.
+  Fused FMLA/FMLS also admits exact power-of-two scaling with a zero addend
+  with IXC clear. Runs of 3–16 full-width single-precision adds, pairwise
+  adds, subtracts and fused multiply-adds share one input range check when
+  IXC is sticky. Each multiply takes its factors from outside the run.
+  Other input ranges and FP modes execute the individual checked operations.
   Off the fast path, `vecFpSlow`
   stores only the V registers read and calls `opexec.jitGeneric` without
   spilling unrelated locals.

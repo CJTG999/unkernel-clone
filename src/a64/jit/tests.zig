@@ -213,6 +213,96 @@ test "a64 jit: vector FADDP respects flush-to-zero and rounding flags" {
     }
 }
 
+test "a64 jit: FCVTA preserves ties, saturation and exception flags" {
+    for ([_]u32{ 0x3eff_ffff, 0x3f00_0000, 0xbf00_0000, 0xc020_0000, 0x4020_0000, 0x4eff_ffff, 0x4f00_0000, 0x4f80_0000, 0x7f80_0001, 1 }) |bits| {
+        for ([_]u32{ 0x1e24_0020, 0x1e25_0020 }) |word| { // FCVTAS/U W0, S1
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.code(0x10000, &.{ word, svc });
+            m.regs.v[1] = bits;
+            m.regs.fpcr = c.FPCR_FZ | (2 << c.FPCR_RMODE_SHIFT);
+            const saved = m.regs;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+            const expected = m.regs;
+            m.regs = saved;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            try t.expectEqual(expected.x[0], m.regs.x[0]);
+            try t.expectEqual(expected.fpsr, m.regs.fpsr);
+        }
+    }
+}
+
+test "a64 jit: conditional FP compare only signals on the taken arm" {
+    for ([_]u32{ 0, c.Z }) |initial| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x1e22_0435, svc }); // FCCMPE S1, S2, #5, EQ
+        m.regs.v[1] = 0x7fc0_0001;
+        m.regs.nzcv = initial;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(if (initial == 0) @as(u32, 5 << 28) else c.C | c.V, m.regs.nzcv);
+        try t.expectEqual(if (initial == 0) @as(u32, 0) else c.FPSR_IOC, m.regs.fpsr);
+    }
+}
+
+test "a64 jit: exact widened integers and power-of-two scaling leave IXC clear" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const words = [_]u32{ 0x4e21_d821, 0x4e22_cc20 }; // SCVTF V1.4S,V1.4S; FMLA V0.4S,V1.4S,V2.4S
+    m.code(0x10000, &.{ words[0], words[1], svc });
+    m.regs.v[1] = @bitCast([4]i32{ -32768, 0, 32767, 1 << 24 });
+    m.regs.v[2] = @bitCast([4]f32{ 1, -1, 2, 0.5 });
+    m.regs.fpcr = c.FPCR_FZ;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual([4]f32{ -32768, 0, 65534, 1 << 23 }, @as([4]f32, @bitCast(m.regs.v[0])));
+    try t.expectEqual(@as(u32, 0), m.regs.fpsr);
+    if (jc.enabled and jc.fma_ok and kwemu.stats_on) {
+        const generic = &m.cpu.priv.stats.jit.gen_words;
+        for (words) |word| {
+            const key = @as(u64, word & 0xffff_fc00) | (1 << 32);
+            for (0..kwemu.gen_words_n) |entry| {
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
+test "a64 jit: adjacent vector adds and multiply-adds match per-instruction rounding" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x4e22_d423, // FADD V3.4S,V1.4S,V2.4S
+        0x6e23_d463, // FADDP V3.4S,V3.4S,V3.4S
+        0x4e22_cc23, // FMLA V3.4S,V1.4S,V2.4S
+        0x4e22_cc63, // FMLA V3.4S,V3.4S,V2.4S (uses an intermediate as a factor)
+        svc,
+    });
+    const initial = m.regs;
+    for ([_][4]u32{
+        .{ 0x2f80_0000, 0x4f7f_ffff, 0x8000_0000, 0x3f80_0001 },
+        .{ 0xaf80_0001, 0xaf80_0000, 0x3f7f_ffff, 0x8000_0000 },
+        .{ 0x2f7f_ffff, 0x4f80_0000, 1, 0x8000_0001 },
+        .{ 0x7f80_0001, 0x7f80_0000, 0xff7f_ffff, 0x7fc0_0001 },
+    }) |lanes| {
+        for ([_]u32{ 0, c.FPCR_FZ, c.FPCR_FZ | (1 << c.FPCR_RMODE_SHIFT) }) |fpcr| {
+            for ([_]u32{ 0, c.FPSR_IXC }) |fpsr| {
+                m.regs = initial;
+                m.regs.v[1] = @bitCast(lanes);
+                m.regs.v[2] = @bitCast([4]u32{ 0xaf80_0000, 0x2f80_0000, 0xbf7f_ffff, 0x8000_0000 });
+                m.regs.fpcr = fpcr;
+                m.regs.fpsr = fpsr;
+                const saved = m.regs;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+                const expected = m.regs;
+                m.regs = saved;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                try t.expectEqual(expected.v, m.regs.v);
+                try t.expectEqual(expected.fpsr, m.regs.fpsr);
+            }
+        }
+    }
+}
+
 /// movz x0, #7; b . - 4: a self-loop of two instructions at 0x10000.
 fn selfLoop(m: *Machine) void {
     m.code(0x10000, &.{ movz_x0_7, b(0x10004, 0x10000) });
