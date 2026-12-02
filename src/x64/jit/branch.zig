@@ -267,6 +267,34 @@ pub fn targets(o: Op, b: *const Block) [2]?u64 {
     };
 }
 
+fn indirectTargets(e: *Emit, rg: *Region) void {
+    // Sort indexes at emission time, keeping each member's dispatch slot.
+    // An unsigned comparison includes the compat tag and all PC bits.
+    var ordered: [jc.max_members]usize = undefined;
+    for (0..rg.n) |i| {
+        var pos = i;
+        while (pos > 0 and rg.block(ordered[pos - 1]).pc > rg.block(i).pc) : (pos -= 1) {
+            ordered[pos] = ordered[pos - 1];
+        }
+        ordered[pos] = i;
+    }
+    targetTree(e, rg, ordered[0..rg.n]);
+}
+
+fn targetTree(e: *Emit, rg: *Region, members: []const usize) void {
+    // A nonmember can reach any leaf. Enter only on full equality.
+    if (members.len == 1) return e.targetIf(rg, members[0]);
+    const mid = members.len / 2;
+    e.get(cm.l_npc);
+    e.k64(rg.block(members[mid]).pc);
+    e.op(W.i64_lt_u);
+    e.open(W.@"if", W.void_t);
+    targetTree(e, rg, members[0..mid]);
+    e.op(W.@"else");
+    targetTree(e, rg, members[mid..]);
+    e.close();
+}
+
 pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
     switch (last.h) {
         .jmp_f, .call_f, .goto => if (rg.memberAt(keyOf(b, last.imm))) |t| e.toMember(rg, t),
@@ -275,7 +303,7 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
                 if (rg.memberAt(pt)) |t| e.targetIf(rg, t);
             }
         },
-        .ret_op, .jmp_r, .call_r, .jmp_m, .call_m => for (0..rg.n) |t| e.targetIf(rg, t),
+        .ret_op, .jmp_r, .call_r, .jmp_m, .call_m => indirectTargets(e, rg),
         else => {},
     }
     // Member targets above preserve deferred flags. An unmatched target

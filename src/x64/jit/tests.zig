@@ -4687,3 +4687,117 @@ test "x64 jit: deferred loop flags survive a later MXCSR change before a head fa
         }
     };
 }
+
+test "x64 jit: indirect region search keeps full targets, exact exits and every entry guard" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const endings = [_][]const u8{
+        &.{ 0xff, 0xe0 }, // JMP AX
+        &.{ 0xff, 0x20 }, // JMP [AX]
+        &.{ 0xff, 0xd0 }, // CALL AX
+        &.{ 0xff, 0x10 }, // CALL [AX]
+        &.{0xc3}, // RET
+    };
+    for ([_]bool{ false, true }) |compat| for ([_]usize{ 2, 3, 7, 8, 15, 16 }) |count| for (endings, 0..) |ending, form| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        // The owner is in the middle of the PC order. Membership order
+        // must not be treated as a sorted target list.
+        const start: u64 = 0x10000 + (count / 2) * 64;
+        for (&ms) |*m| {
+            for (0..count) |i| {
+                const pc = 0x10000 + i * 64;
+                if (pc == start) {
+                    var code: [5]u8 = .{ 0x83, 0xc3, 1, 0, 0 };
+                    @memcpy(code[3..][0..ending.len], ending);
+                    m.code(pc, code[0 .. 3 + ending.len]);
+                } else m.code(pc, &.{ 0x83, 0xc2, 1, 0xff, 0xe5 });
+            }
+        }
+        // Calls must use actual fast writable frames, even when earlier
+        // machines left shared code marks on allocator-reused pages.
+        for ([_]u64{ 0x30000, 0x40000 }) |va| while (true) {
+            var fast = true;
+            for (&ms) |*m| {
+                try t.expect(m.next + 4096 <= m.mem.len);
+                const pa = m.frame();
+                m.slot(va).* = ((pa >> 12) << 10) | PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
+                m.cpu.flushRange(va, va + 4096);
+                _ = try m.cpu.storeChk(u64, va, 0);
+                m.cpu.finishSmc();
+                fast = (m.cpu.writeFast(va, 8) != null) and fast;
+            }
+            if (fast) break;
+        };
+        // Match run's entry housekeeping before bypassing its dispatcher.
+        // Preparing allocator-reused data frames can publish an epoch;
+        // direct entry must begin with validated decoded blocks.
+        for (&ms) |*m| try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(0));
+        const source = try ms[0].cpu.lookupIn(tier.Blocks, start | key);
+        for (0..count) |i| _ = try ms[0].cpu.lookupIn(tier.Blocks, (0x10000 + i * 64) | key);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, source) == .compiled);
+        const members = ms[0].cpu.priv.jit.members[jc.slotIndex(source)];
+        var member_count: usize = 0;
+        for (members) |member| member_count += @intFromBool(member != 0);
+        try t.expectEqual(count, member_count);
+        for (0..count + 7) |which| {
+            const external = [_]u64{ 0xffff, 0x10001, 0x10020, 0x10000 + count * 64, 0x10400, 0x20000, if (compat) 0x20040 else 0x1_0000_0000 + start };
+            const pc: u64 = if (which < count) 0x10000 + which * 64 else external[which - count];
+            const target = if (which < count) try ms[0].cpu.lookupIn(tier.Blocks, pc | key) else null;
+            for (0..6) |guard| {
+                if (target == null and guard != 0) continue;
+                if (target == source and (guard == 2 or guard == 3)) continue;
+                for (&ms) |*m| {
+                    moveTestRegs(&m.regs);
+                    m.regs.rip = start;
+                    m.regs.gpr[state.RAX] = if (form == 1 or form == 3) 0x30000 else pc;
+                    m.regs.gpr[state.RBP] = start;
+                    m.regs.gpr[state.RBX] = 0xffff_ffff;
+                    m.regs.gpr[state.RSP] = 0x40800;
+                    m.cpu.icount = 0;
+                    for ([_]u64{ 0x30000, 0x407f0, 0x407f8, 0x40800, 0x40808 }) |va| {
+                        _ = try m.cpu.storeChk(u64, va, pc);
+                        m.cpu.finishSmc();
+                        _ = try m.cpu.load(u64, va);
+                        try t.expect(m.cpu.writeFast(va, 8) != null);
+                    }
+                    if (compat) {
+                        _ = try m.cpu.storeChk(u32, 0x40804, @intCast(pc));
+                        m.cpu.finishSmc();
+                    }
+                }
+                for (&ms) |*m| try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(0));
+                for (0..count) |i| _ = try ms[0].cpu.lookupIn(tier.Blocks, (0x10000 + i * 64) | key);
+                const old_op = if (target) |b| b.op else 0;
+                const old_gen = if (target) |b| b.tgen else 0;
+                if (guard == 2) target.?.op +%= 1;
+                if (guard == 3) target.?.tgen = std.math.maxInt(u64);
+                var irq: u32 = @intFromBool(guard == 1);
+                ms[0].cpu.irq_pending = &irq;
+                const old_epoch_ptr = ms[0].cpu.priv.x64.epoch_ptr;
+                var changed_epoch = ms[0].cpu.priv.x64.seen_epoch +% 1;
+                if (guard == 5) ms[0].cpu.priv.x64.epoch_ptr = @intFromPtr(&changed_epoch);
+                const extra: u64 = if (guard == 0) 0 else if (guard == 4) 2 else 100;
+                const ret = jc.enter(ms[0].cpu, source, &ms[0].regs.gpr, extra);
+                ms[0].cpu.irq_pending = null;
+                ms[0].cpu.priv.x64.epoch_ptr = old_epoch_ptr;
+                if (target) |b| {
+                    b.op = old_op;
+                    b.tgen = old_gen;
+                }
+                const retired: u64 = if (guard == 4) 4 else 2;
+                try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), ms[1].runRef(retired));
+                const expected: u64 = if (target == null) jc.code_done else jc.code_done_stop;
+                errdefer std.debug.print("indirect search compat={} count={} form={} target={x} guard={} ret={x} source/op/gen={x}/{x}/{x} target_ninsn/op/gen={x}/{x}/{x} epoch/seen={x}/{x}\n", .{ compat, count, form, pc, guard, ret, source.pc, source.op, source.tgen, if (target) |b| b.ninsn else 0, old_op, old_gen, kwemu.x64_code_epoch.v, ms[0].cpu.priv.x64.seen_epoch });
+                try t.expectEqual(expected, ret & 0xff);
+                try t.expectEqual(extra - (retired - 2), ret >> 8);
+                try t.expectEqual(@as(u64, 0), ms[0].cpu.icount);
+                try t.expectEqual(retired, ms[1].cpu.icount);
+                try t.expectEqual(if (guard == 4) target.? else source, jc.lastBlock(ms[0].cpu));
+                try t.expectEqualSlices(u8, std.mem.asBytes(&ms[1].regs), std.mem.asBytes(&ms[0].regs));
+                try t.expectEqualSlices(u8, ms[1].mem, ms[0].mem);
+            }
+        }
+        try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+    };
+}

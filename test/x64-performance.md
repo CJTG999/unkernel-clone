@@ -9,12 +9,12 @@ workload running through the AArch64 front end in the same kernel.
 It is never part of the native executor.
 
 The acceptance target is the fastest correct result from Box64 0.3.4 and
-0.4.3 for every comparable workload in upstream PR #100, while preserving
-startup and compatibility. This target is not yet met. The original
-maintainer's scripts and input files are unavailable; reconstructed
-workloads cover the published categories and sizes, but cannot establish
-an exact reproduction of that table. PR #111 and `test/x64-audit.md`
-define the correctness baseline.
+0.4.3 for every comparable workload in [upstream PR #100](https://github.com/pithings/unkernel/pull/100),
+while preserving startup and compatibility. This target is not yet met.
+The original maintainer's scripts and input files are unavailable. The
+reconstructed workloads cover the published categories and sizes.
+[Upstream PR #111](https://github.com/pithings/unkernel/pull/111) and
+`test/x64-audit.md` define the correctness baseline.
 
 ## Measurement rules
 
@@ -151,6 +151,22 @@ Node startup, and dash spawning 40 external `true` processes. It tests
 both Box64 releases with their defaults and with `DYNAREC_CALLRET=1`.
 This is an explicit set of measured settings, not an exhaustive search
 of Box64's configuration space.
+
+For the same-kernel comparison, pass one kernel path to
+`x86-perf-workloads.py`. Run the complete specification and retain its
+JSON even if one of the Box64 configurations fails a compatibility or
+output check. Then run the comparison on the test host:
+
+```sh
+python3 test/x86-perf-compare.py vendor/build/x86-perf/applications-results.json
+```
+
+The summary requires a complete sample matrix, eligible timings, every
+native output check to pass, and zero host warnings or JIT failures.
+It reports both the best median among configurations that pass every
+sample in that phase and the fastest individual correct Box64 sample.
+They answer different questions when the timing ranges overlap or a Box64
+configuration intermittently produces invalid output.
 
 For a CPU-only comparison, write a specification such as:
 
@@ -1690,6 +1706,16 @@ identity-only helper. Those modules total 1,035,496 bytes; that is not
 the helpers' combined size. This motivates the isolated helper-pruning
 control below.
 
+A separate memory64 diagnostic with inspector and V8 compilation tracing
+passes all six Python mix output checks. In its later samples, generated
+code accounts for 49.78–53.02% of sampled weight, `kw_x64_run` for
+14.51–16.63%, decoded execution in `runOps` for 8.03–10.23%, decode and
+reference execution for 1.98–2.01% and 1.54–1.96%, and `enter` for
+1.73–1.92%. `stepCross` accounts for 0.73–0.80%. Memory lowering and
+inlining can change this attribution, so the `kw_x64_run` share does not
+measure block lookup alone. Retain 3,586 original module hashes and
+53,425,925 bytes of original modules. All timings are excluded.
+
 ### Safe loop heads and necessary helpers
 
 Only a proven nonfaulting GPR prefix followed by a complete flag overwrite
@@ -1778,6 +1804,175 @@ The regenerated XED inventory remains identical, with 194,147 successful
 dispatch checks. The physical VEX audit retains zero mismatches across
 71,168 combinations over 139 forms, including 58,152 #UD cases and the
 1,536/6,144 unmapped-prefix checks.
+
+## Indirect region target selection
+
+An indirect return, call or jump currently compares the full target PC
+with each member's PC in emission order. A private statistics build
+counts the matching index, misses, and misses that disagree with a bit
+shared by every member PC. A match at index `i` costs `i + 1` comparisons
+in the linear emitter. A miss costs the full region size. The observer
+counts before checked entry, including matches rejected by an entry
+guard. Its emitted counters can change which members fit in the module.
+
+All 18 diagnostic samples pass their output checks. Estimated fractions
+of linear comparisons that a common-bit prefilter would skip range from
+3.63–4.61% for CoreMark, 10.36–14.86% for gzip, and 54.45–75.05% for
+Python mix. These fractions count comparisons on the instrumented
+regions. Every diagnostic timing is excluded.
+
+The normal-code control compares the linear search with two variants
+on the same kernel configuration. The prefilter finds all varying
+bits by OR-ing each member PC XOR the first PC. An indirect target
+that disagrees with the first PC on any remaining bit can skip the
+search. A target that passes still goes through full PC comparisons.
+The balanced search sorts member indexes by full unsigned PC at
+emission time, then emits comparisons that lead to one full equality
+check. Both preserve the original checked entries and the architectural
+state on an unmatched exit.
+
+The decoded engine and all existing tests are common to the three
+variants. An additional full-state differential uses all five indirect
+forms and six region sizes in both modes. It targets every member and
+nearby, distant and aliasing nonmembers, then checks returned budget,
+last member and full register and memory state against the reference.
+It also exercises IRQ, stale-op, generation and code-epoch rejections.
+All three builds pass 103 Wasm units per SIMD setting, with no module
+failures or leaks. Controls that omit the tree's final equality or
+falsely reject a valid member fail in both SIMD settings. The initial
+fixture failed on the unmodified search too. It bypassed normal entry
+housekeeping after setup had changed the code epoch. The corrected
+fixture performs that housekeeping without retiring a guest
+instruction and tests the changed epoch separately.
+
+2026-12-02, 06:31–06:42 UTC, Node 24.21.0 pinned to CPUs 0–7 on the
+same physical host. All 432 samples are correct and eligible, with zero
+warnings or JIT failures. This includes retained warmups. CPU and
+CoreMark harnesses use five measured rounds. The focused application
+sequence uses three rotated boots and the startup sequence uses nine.
+
+| CPU harness | Linear (ms) | Prefilter (ms) | Balanced (ms) |
+| --- | --- | --- | --- |
+| x64 memory 2 | 11.79 | 11.86 | 12.13 |
+| x64 fib 34 | 102.73 | 103.36 | 103.84 |
+| x64 SHA 1 | 23.90 | 23.71 | 23.78 |
+| x64 interpreter 5 | 86.51 | 87.60 | 86.68 |
+| x64 FP 1 | 16.65 | 16.59 | 16.76 |
+| i386 memory 2 | 186.90 | 188.22 | 186.46 |
+| i386 fib 34 | 215.42 | 231.06 | 197.17 |
+| i386 SHA 1 | 120.92 | 120.75 | 121.44 |
+| i386 interpreter 5 | 178.97 | 178.47 | 181.61 |
+| i386 FP 1 | 291.50 | 290.82 | 294.16 |
+| x64 FP 8 | 78.75 | 78.93 | 79.13 |
+| CoreMark 3000 | 1202.23 | 1202.59 | 1196.48 |
+
+| Application | Linear first / later (ms) | Prefilter first / later (ms) | Balanced first / later (ms) |
+| --- | --- | --- | --- |
+| CoreMark 3000 | 1237.66 / 1201.48 | 1195.18 / 1202.40 | 1220.17 / 1154.90 |
+| gzip -6, 8 MiB | 763.79 / 764.24 | 766.63 / 762.86 | 764.27 / 764.87 |
+| Python mix | 9331.20 / 9439.16 | 9252.90 / 9069.41 | 8971.25 / 9260.25 |
+| Python startup | 246.31 / 244.97 | 244.88 / 243.27 | 248.09 / 248.55 |
+| dash spawning 40 true | 95.56 / 90.71 | 95.86 / 90.24 | 97.38 / 90.59 |
+| Node 24 startup | 444.81 / 405.70 | 436.05 / 378.72 | 454.09 / 402.01 |
+
+The balanced search reduces i386 fib median time by 8.5%, first Python
+mix by 3.9%, and later CoreMark by 3.9%. All five i386 fib samples for
+the prefilter lose to the linear search, with a 7.3% higher median.
+Several CPU and startup medians also regress with the balanced search.
+The raw runs include a correct 2031.70 ms later CoreMark sample for
+the prefilter. Balanced gzip later spans 651.06–850.81 ms. Retain these
+alongside the other samples. The measured tradeoffs favor advancing
+the balanced variant to the full comparison for its i386 fib,
+CoreMark and Python mix results.
+
+### Full comparison with balanced target search
+
+2026-12-02, three rotated boots, identical benchmark inputs and the same
+physical host, Node version and CPU affinity as above. The balanced-search
+kernel runs the native executor and four Box64 configurations. All 66
+native outputs match the physical reference. The complete report contains
+330 samples, 246 valid, with zero host warnings or JIT failures. All
+11,270 non-kernel input hashes match the earlier full comparison.
+Physical reference status and checked output hashes also match. An initial
+invocation used an invalid affinity option and produced zero samples.
+The corrected run uses `taskset -c 0-7`. The timed UP image and the
+subsequent integration build differ only in their four embedded
+build-stamp strings.
+
+Times are first/later milliseconds. The Box64 medians require three
+valid samples per phase. The last column includes the fastest individual
+valid sample from any tested configuration.
+
+| Workload | Native median | Best Box64 median | Fastest valid Box64 sample |
+| --- | --- | --- | --- |
+| CoreMark 3000 | 1201.72 / 1134.76 | 1260.38 / 1249.84 (0.3.4 CALLRET) | 1253.70 / 1247.67 |
+| gzip -6, 8 MiB | 773.15 / 759.36 | 915.87 / 909.21 (0.4.3 CALLRET) | 908.37 / 907.23 |
+| SHA256, 4 MiB | 41.76 / 41.11 | 81.38 (0.4.3 CALLRET) / 78.23 (0.4.3) | 80.95 / 76.92 |
+| numeric sort, 200k | 880.55 / 886.54 | 1218.45 / 1189.28 (0.4.3 CALLRET) | 1158.13 / 1156.18 |
+| Python loop | 10896.41 / 12171.94 | 18193.27 / 16634.05 (0.3.4 CALLRET) | 16288.84 / 16590.95 |
+| Python mix | 9304.36 / 9394.64 | 10045.45 / 9463.87 (0.4.3 CALLRET) | 9877.87 / 9119.01 |
+| Python startup | 267.06 / 262.38 | 805.52 / 540.81 (0.4.3 CALLRET) | 765.61 / 514.03 |
+| dash spawning 40 true | 90.48 / 90.00 | 1113.63 / 1093.19 (0.3.4) | 1078.25 / 1077.57 |
+| Node 24 CPU | 3516.33 / 3235.79 | — | — |
+| Node 24 crypto | 4822.52 / 4700.39 | — | — |
+| Node 24 startup | 382.78 / 397.09 | — | — |
+
+Both 0.3.4 configurations produce incorrect Python mix output in all
+twelve executions despite exit status zero. All 72 Box64 Node 24 samples
+fail execution, leaving no valid speed comparison for those workloads.
+Native medians lead in all sixteen comparable workload phases against
+Box64 medians. Against the fastest valid single samples, native leads
+in fifteen phases. Later Python mix still takes 3.0% longer, while
+first CoreMark and first Python mix lead by only 4.3% and 6.2% in the
+Box64-to-native time ratio. The requirement for a substantial lead on
+every comparable workload remains unmet.
+
+A separate six-boot native comparison runs the original ISA-audited
+kernel and the balanced-search kernel with the same inputs. All 132
+samples are correct and eligible with zero warnings or JIT failures.
+First/later medians in milliseconds improve in every workload:
+
+| Workload | Original | Balanced search and preceding optimizations |
+| --- | --- | --- |
+| CoreMark 3000 | 7745.62 / 7664.73 | 1204.61 / 1155.51 |
+| gzip -6, 8 MiB | 4158.04 / 4155.82 | 763.15 / 756.46 |
+| SHA256, 4 MiB | 114.82 / 114.08 | 42.02 / 41.35 |
+| numeric sort, 200k | 3177.48 / 3189.32 | 867.07 / 866.78 |
+| Python loop | 35714.09 / 34128.49 | 10934.87 / 10714.17 |
+| Python mix | 46219.09 / 46050.95 | 9647.01 / 9303.66 |
+| Python startup | 427.67 / 419.48 | 253.45 / 254.75 |
+| dash spawning 40 true | 120.72 / 116.75 | 96.04 / 94.13 |
+| Node 24 CPU | 6836.52 / 6816.68 | 3153.22 / 3267.48 |
+| Node 24 crypto | 11715.50 / 11664.43 | 4757.64 / 4649.99 |
+| Node 24 startup | 801.88 / 738.61 | 432.07 / 376.88 |
+
+The before/after improvements describe the complete optimization series.
+The isolated three-way control above measures the search change on its own.
+The balanced executor passes 210 physical comparisons in each normal and
+atomics x86 build, plus 103 Wasm tests per SIMD setting. Rebuilt UP/SMP
+kernels pass all 79 kernel cases and five patch and bundle checks.
+
+### Deferred operand lifetime
+
+A separate statistics build based on the linear search counts writes of
+new pending state and recoveries that actually call the flag helper.
+It distinguishes condition codes and separates those calls from recovery
+for another consumer or exit. All eighteen CoreMark, gzip and Python mix
+results are correct. Every timing is excluded. The added counter code
+can change which members fit in a region.
+
+| Workload | Pending saves per run | Pending recoveries per run | Pending ZF/PF condition reads |
+| --- | --- | --- | --- |
+| CoreMark 3000 | 79.8–87.0 million | 5.30–5.47 million | 874–875 thousand |
+| gzip -6, 8 MiB | 62.9–70.5 million | 3.59–6.83 million | 0 |
+| Python mix | 222.9–224.3 million | 39.9–53.2 million | 89.8–90.0 thousand |
+
+The counts favor examining the cost of saving operands. In the current
+emitter, the three arithmetic operand locals are private to ALU production
+and recovery. A partial flag producer consumes incoming state before
+writing them. Memory producers finish all faulting checks before replacing
+the values. This permits a controlled comparison of letting those locals
+retain the operands across checked transfers and saving only the mode.
 
 ## PALIGNR feature checks
 

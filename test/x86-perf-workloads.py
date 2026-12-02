@@ -4,7 +4,7 @@
 """Prepare deterministic application inputs and a same-kernel Box64 comparison.
 
 Requires x86-perf-prepare.sh and three roots from x86-perf-image.py. Arguments:
-OUTPUT PYTHON_AMD64 NODE_AMD64 BEFORE_KERNEL AFTER_KERNEL
+OUTPUT PYTHON_AMD64 NODE_AMD64 KERNEL [AFTER_KERNEL]
 This reconstructs workload categories, not unpublished PR #100 input files.
 """
 import argparse
@@ -17,8 +17,8 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("out", type=Path)
 p.add_argument("python", type=Path)
 p.add_argument("node", type=Path)
-p.add_argument("before", type=Path)
-p.add_argument("after", type=Path)
+p.add_argument("kernel", type=Path, help="common kernel, or the first of two kernels")
+p.add_argument("after", nargs="?", type=Path, help="second kernel for a before/after comparison")
 a = p.parse_args()
 root = Path(__file__).resolve().parent.parent
 assets = a.out / "assets"
@@ -95,7 +95,10 @@ assert (bench / "data8m.bin").stat().st_size == 8 << 20
 (bench / "numbers.txt").write_text(''.join(str((i * 48271) % 2147483647 - 1073741824) + '\n' for i in range(200000)))
 
 spec = json.loads((root / "test/x86-kernel-bench.example.json").read_text())
-spec["kernels"] = [dict(name="before", file=str(a.before)), dict(name="after", file=str(a.after))]
+if a.after is None:
+    spec["kernels"] = [dict(name="common", file=str(a.kernel))]
+else:
+    spec["kernels"] = [dict(name="before", file=str(a.kernel)), dict(name="after", file=str(a.after))]
 spec["inputManifest"] = str(a.out / "inputs.sha256")
 spec["mounts"] = {"/mnt/assets": str(assets), "/mnt/python": str(a.python), "/mnt/node": str(a.node)}
 spec["env"].update(LC_ALL="C", PYTHONHASHSEED="0")
