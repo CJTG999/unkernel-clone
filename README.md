@@ -405,6 +405,20 @@ named hosts with the host's `fetch()` and passes everything else to `inner`
 (`undefined`: nothing else). The page uses it to fetch Debian packages from
 a CORS mirror instead of through its Wisp proxy.
 
+```js
+const allowed = new Set(["example.org", "registry.npmjs.org"]);
+const net = policyBackend(wispBackend("wss://wisp.example/"),
+  ({ transport, name }) => transport === "tcp" && !!name && allowed.has(name),
+  { connectByName: true });
+```
+
+`policyBackend(inner, policy)` asks `policy` before each connection and UDP
+flow reaches `inner`: allow, refuse, or `{ host, port }` to send it
+elsewhere. On ports 443 and 80 it reads the name from the guest's TLS
+ClientHello (SNI) or HTTP `Host` first. That name is whatever the guest
+sent, so with `connectByName` the connection goes to the name that was
+checked rather than to the address the guest chose.
+
 ### Join a tailnet
 
 ```js
