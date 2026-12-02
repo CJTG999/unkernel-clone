@@ -1125,7 +1125,8 @@ parts that are easy to get wrong.
   computation or not. `stats`: `running` programs, `threads` running
   besides them, live `workers` (Node: until its exit event), `idle` ones,
   `channels` whose owner loop still runs (shared path; 0 a task turn after
-  the program ended). `close()` stops listening and ends the idle workers.
+  the program ended). `close()` stops listening and ends the idle workers;
+  the kernel's exit (or `stop()`) does the same.
 - Snapshots: programs are not in them and do not hold the snapshot point
   up (no `hostBusy`, no `keep`), so the restored kernel resets kwwasi's
   connection and kwwasi exits 126 ("lost the connection to the host"); it
