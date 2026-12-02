@@ -43,6 +43,8 @@ import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
 import { isRunning, isStopped, ui$ } from "./store.ts";
 import { currentTerminal } from "./termtabs.ts";
+import { openFind } from "./termfind.ts";
+import { writeHistory } from "./termreplay.ts";
 import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
@@ -692,6 +694,12 @@ export function start(): void {
 		send: (d) => { autoHide.used(); terminals.sendCurrent(d); },
 		appCursor: () => !!terminals.currentTerm().bridge?.cursorKeysApp(),
 		setFontSize: (px) => { setTermFont(termEl, px); terminals.setFont(px); },
+		find: () => {
+			autoHide.used();
+			const n = currentTerminal();
+			terminals.select(n);
+			openFind(n, terminals.currentTerm());
+		},
 		notice: (m) => { autoHide.needed(); write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`); }, // the console's (shown again if it hid itself)
 	};
 	KW.screenText = () => termText(term);
@@ -800,7 +808,7 @@ export function start(): void {
 				// Else (the boot lines showed after all: a plain load whose session took long to read) a line too.
 				if (quietResume) { quietResume = false; held = ""; }
 				else write(okLine(resumed.note) + "\r\n\r\n" + summary() + "\r\n");
-				if (resumed.screen?.length) write(resumed.screen); // the console as it was (the guest does not redraw it)
+				if (resumed.screen?.length) writeHistory(term, resumed.screen); // the guest does not redraw the console
 				write(replay);
 			} else {
 				unquiet(); // not the resume asked for (a fresh boot): its lines after all
