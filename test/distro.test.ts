@@ -18,7 +18,8 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createKernel, createImageFromKwsparse, bundledBoot, decodeSnapshot, encodeSnapshot, openDistroDisk, snapshotDiskMismatch } from "../js/node.ts";
+import { SMP_PATCH_SECTION } from "../js/core/kpatch.ts";
+import { createKernel, createImageFromKwsparse, bundledBoot, loadKernelModule, decodeSnapshot, encodeSnapshot, openDistroDisk, snapshotDiskMismatch } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernelFile = path.resolve(process.env.UNKERNEL_TEST_BASE_KERNEL ?? path.join(root, "vendor/build/bundle/unkernel.wasm"));
@@ -94,6 +95,23 @@ for (const name of ["alpine", "debian"]) {
 			assert.notEqual(w.exitCode, 0, "a write to the distro's disk fails");
 			await poweroff(vm);
 		});
+
+		if (name === "debian") {
+			const hasSmp = module && (WebAssembly.Module.customSections(module, SMP_PATCH_SECTION).length > 0 ||
+				WebAssembly.Module.imports(module).some((entry) => entry.name === "wasm_cpu_start"));
+			test("reports a sleeping task's wait channel on the SMP kernel", { skip: !hasSmp && "no SMP kernel" }, async (t) => {
+				const kernel = await loadKernelModule(kernelBytes!, { smp: true });
+				const vm = await boot(t, { kernel, distro: img!.file, cpus: 2 });
+				const output = await sh(vm, `
+					sleep 30 & pid=$!
+					trap 'kill "$pid"' EXIT
+					sleep 1
+					cat "/proc/$pid/wchan" && printf '\\n' && ps -p "$pid" -o wchan:64=
+				`);
+				assert.match(output, /^(\w*nanosleep)\n\s*\1$/);
+				await poweroff(vm);
+			});
+		}
 
 		test("the kw layer's shims: fx, claude, opencode, node, npm, npx, bun, bunx, uv and uvx last on PATH; without a network the first call exits 127 and installs nothing (Debian's docker shim too)", async (t) => {
 			const vm = await boot(t, { distro: img!.file });
