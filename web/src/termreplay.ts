@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (C) 2026 Andrey Sukharev
+// Copyright 2026 the unkernel contributors
 import type { WTerm } from "@wterm/dom";
 
 // wterm drains the core's effects synchronously in write(), even for hidden

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (C) 2026 Andrey Sukharev
+// Copyright 2026 the unkernel contributors
 // Browser scenarios for the terminal integration, run by headless.mjs.
 import assert from "node:assert/strict";
 import { PROMPT } from "./lib.mjs";

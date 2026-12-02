@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (C) 2026 Andrey Sukharev
+// Copyright 2026 the unkernel contributors
 import assert from "node:assert/strict";
 import test from "node:test";
 import { writeHistory, writePtyOutput } from "../src/termreplay.ts";
