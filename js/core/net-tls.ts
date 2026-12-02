@@ -197,8 +197,8 @@ export function installScript(pem: string): string {
 
 /** Methods directFetch() carries. */
 const DIRECT_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
-/** Request headers sent if the runtime lets them through, and not missed if not: fetch() negotiates its own encoding (and decodes), and browsers keep their own User-Agent. */
-const BEST_EFFORT = new Set(["accept-encoding", "user-agent"]);
+/** Request headers sent if the runtime lets them through, and not missed if not: browsers keep their own User-Agent. */
+const BEST_EFFORT = new Set(["user-agent"]);
 
 const failure = (status: number, why: string) => new Response(`unkernel tlsIntercept: ${why}\n`, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
@@ -208,9 +208,11 @@ const failure = (status: number, why: string) => new Response(`unkernel tlsInter
  * DIRECT_METHODS, a request header the runtime's fetch() drops or changes
  * (in a browser: Cookie, Origin, Referer, Sec-*, Proxy-*, ...), or a
  * redirect the runtime hides (a browser's opaque redirect). Hop-by-hop
- * headers are the server's own; Accept-Encoding and User-Agent go where the
- * runtime allows. Redirects are not followed, no credentials or cache of
- * the host's go along, and no Referer.
+ * headers are the server's own; User-Agent goes where the runtime allows.
+ * Accept-Encoding is fetch()'s own: it decodes the codings it asks for, and
+ * one it does not know would reach the guest still coded, with its
+ * Content-Encoding dropped (httpServe). Redirects are not followed, no
+ * credentials or cache of the host's go along, and no Referer.
  */
 async function directFetch(raw: HttpServeRequest, url: string, signal: AbortSignal): Promise<Response> {
 	if (!DIRECT_METHODS.has(raw.method)) return failure(502, `the method ${raw.method} is not carried by fetch()`);
@@ -218,7 +220,7 @@ async function directFetch(raw: HttpServeRequest, url: string, signal: AbortSign
 	const want = new Map<string, string>();
 	const headers: [string, string][] = [];
 	for (const [k, v] of raw.headers) {
-		if (HOP_HEADERS.has(k) || named.has(k) || k === "proxy-authorization") continue;
+		if (HOP_HEADERS.has(k) || named.has(k) || k === "proxy-authorization" || k === "accept-encoding") continue;
 		headers.push([k, v]);
 		if (!BEST_EFFORT.has(k)) want.set(k, want.has(k) ? `${want.get(k)}, ${v}` : v);
 	}

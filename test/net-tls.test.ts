@@ -389,6 +389,8 @@ test("direct fetch (the global fetch() stubbed): method, headers and body carrie
 	assert.equal(seen[0]!.headers["x-custom"], "one, two");
 	assert.equal(seen[0]!.headers.connection, undefined);
 	assert.equal(seen[0]!.headers.host, undefined);
+	// The guest asked for gzip; fetch() negotiates its own codings (one it cannot decode would reach the guest still coded).
+	assert.equal(seen[0]!.headers["accept-encoding"], undefined);
 	assert.equal(seen[0]!.body, body);
 	const red = await request(br.port, { servername: "origin.test", ca, raw: get("/redirect", "origin.test") });
 	assert.match(red.text, /^HTTP\/1\.1 302 [^]*\r\nlocation: \/elsewhere\r\n/);
