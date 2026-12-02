@@ -2321,19 +2321,34 @@ parts that are easy to get wrong.
   runs it with `maxBody: 0`: GET and HEAD only; it parses at most 16 requests, or `maxBody` bytes of their bodies, ahead of the one being answered, and the rest waits in `buffered`, which closes the guest's window). The TLS server pauses the plaintext side while more than 256 KiB wait for encryption (WebCrypto is asynchronous, so NetStack's pause() alone would not hold it). A `Host` or absolute-form target naming another host than the SNI is a 421.
 - The CA reaches the guest through `NetBackend.attachGuest(exec)`, which
   createKernel calls (inline mode with vsock, after `commands`) with
-  `exec` as root through kwtty; wrappers forward it. tlsIntercept's script
-  mounts an overlay with a tmpfs upper (`/run/kw-ca`) on `/etc/ssl/certs`
-  and appends the CA to `ca-certificates.crt` there (a block between
-  `# kw-ca:` lines, replaced when run again), so nothing of the trust
-  reaches the data disk; it writes `/etc/profile.d/kw-ca.sh`, which sets
-  NODE_EXTRA_CA_CERTS and REQUESTS_CA_BUNDLE only while
-  `/run/kw-ca/ca.pem` exists (the one file left on the data disk). Until
-  the script succeeded (`ready`, `status.armed`) every connection passes
-  through and `hosts` are refused. Worker mode refuses a backend object, so
-  it does not work there. Tests: `test/net-tls.test.ts` (in `pnpm
-  test:net`; Node's TLS client, openssl and curl) and
+  `exec` as root through kwtty; wrappers forward it. tlsIntercept's script writes the CA to
+  `/usr/local/share/ca-certificates/unkernel.crt` (the one copy, replaced
+  at each install) and runs `update-ca-certificates` (Debian), or where
+  that is missing (Alpine's image) replaces a block between `# kw-ca:`
+  lines at the end of `/etc/ssl/certs/ca-certificates.crt`; it writes
+  nothing when the guest has that CA already. It writes
+  `/etc/profile.d/kw-ca.sh`, which sets NODE_EXTRA_CA_CERTS (the .crt) and
+  REQUESTS_CA_BUNDLE (the bundle) while the .crt exists. All of it stays
+  on the root, so on a data disk (the upper layer: the .crt, the bundle,
+  Debian's `unkernel.pem` and hash link, the profile script), at most one
+  CA. With the default CA, whose key is non-extractable and lives only in
+  the host's process, a CA left behind trusts nothing anyone can sign
+  with; a caller's `ca` or an extractable one stays trusted by that disk
+  after the feature is off. The bundle copied up hides a newer image's
+  bundle after an image change (data-disk.md), until
+  `update-ca-certificates` runs again (each boot with a new CA does, on
+  Debian; Alpine's fallback edits the copy, so keeps the older roots: the
+  image's bundle is at `/run/kw-lower/kw/distro/etc/ssl/certs` if that is
+  ever wanted). The install costs about 4 s on Debian (`update-ca-certificates`
+  and `openssl rehash` in the guest), 0.3 s on Alpine, and 30 ms with
+  the same CA again (2026-12-02). Until the script succeeded (`ready`,
+  `status.armed`) every connection passes through and `hosts` are
+  refused. Worker mode refuses a backend object, so it does not work
+  there. Tests: `test/net-tls.test.ts` (in `pnpm test:net`; Node's TLS
+  client, openssl and curl, the install script under a scratch root) and
   `test/net-tls-distro.test.ts` (`pnpm test:net-tls-distro`: Alpine and
-  Debian; `UNKERNEL_TEST_ONLINE=1` adds apk and apt over https).
+  Debian, two boots on one data disk; `UNKERNEL_TEST_ONLINE=1` adds apk
+  and apt over https).
 - Not implemented: IPv6, IP fragments, ICMP other than echo, SACK,
   timestamps and inbound connections and datagrams (except from a
   tunnel's peers: `NetSpec.tailscale`; the guest then gets the tailnet

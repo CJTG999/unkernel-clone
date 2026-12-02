@@ -398,14 +398,51 @@ test("direct fetch (the global fetch() stubbed): method, headers and body carrie
 	assert.match(trace.text, /^HTTP\/1\.1 502 [^]*the method TRACE is not carried/);
 });
 
-test("the install script: one overlay on /etc/ssl/certs, the bundle rewritten with our block, an inert profile script", () => {
-	const s = installScript("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
-	assert.match(s, /mount -t overlay kw-ca -o lowerdir=\$c,upperdir=\$r\/upper,workdir=\$r\/work \$c/);
-	assert.match(s, /sed '\/\^# kw-ca: begin\/,\/\^# kw-ca: end\/d'/);
-	assert.match(s, /if \[ -s \/run\/kw-ca\/ca\.pem \]; then/);
+test("the install script, run on this host under a scratch root: one CA file, replaced; update-ca-certificates or the marked block; nothing rewritten when unchanged", async (t) => {
+	const fs = await import("node:fs");
+	const pem = (n: string) => `-----BEGIN CERTIFICATE-----\n${n.repeat(8)}\n-----END CERTIFICATE-----\n`;
 	assert.throws(() => installScript("x'; rm -rf /"), /unexpected characters/);
-	const sh = spawnSync("sh", ["-n", "-c", s]);
-	assert.equal(sh.status, 0, String(sh.stderr));
+	const root = fs.mkdtempSync((await import("node:os")).tmpdir() + "/kw-ca-root-");
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const run = (p: string, tool: boolean) => {
+		const s = installScript(p).replaceAll("/usr/local/share/", `${root}/usr/local/share/`).replaceAll("/etc/", `${root}/etc/`);
+		// A stand-in update-ca-certificates: the image's roots, then every local .crt.
+		const bin = `${root}/bin${tool ? "" : "-none"}`;
+		fs.mkdirSync(bin, { recursive: true });
+		if (tool) fs.writeFileSync(`${bin}/update-ca-certificates`, `#!/bin/sh\ncat ${root}/roots.pem ${root}/usr/local/share/ca-certificates/*.crt > ${root}/etc/ssl/certs/ca-certificates.crt\necho run >> ${root}/runs\n`, { mode: 0o755 });
+		const r = spawnSync("sh", ["-c", s], { env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: "utf8" });
+		assert.equal(r.status, 0, r.stderr);
+		assert.match(r.stdout, /kw-ca: ok/);
+	};
+	fs.mkdirSync(`${root}/etc/ssl/certs`, { recursive: true });
+	fs.mkdirSync(`${root}/etc/profile.d`, { recursive: true });
+	fs.writeFileSync(`${root}/roots.pem`, pem("R"));
+	fs.writeFileSync(`${root}/etc/ssl/certs/ca-certificates.crt`, pem("R"));
+	const bundle = () => fs.readFileSync(`${root}/etc/ssl/certs/ca-certificates.crt`, "utf8");
+	const caFile = `${root}/usr/local/share/ca-certificates/unkernel.crt`;
+	// Without the tool (Alpine): the marked block, replaced by the next CA, the image's roots kept.
+	run(pem("A"), false);
+	run(pem("B"), false);
+	assert.equal(bundle(), `${pem("R")}# kw-ca: begin (unkernel tlsIntercept)\n${pem("B")}# kw-ca: end\n`);
+	assert.equal(fs.readFileSync(caFile, "utf8"), pem("B"));
+	assert.deepEqual(fs.readdirSync(`${root}/usr/local/share/ca-certificates`), ["unkernel.crt"]);
+	// With the tool: it builds the bundle; the same CA again writes nothing and does not run it.
+	run(pem("C"), true);
+	assert.equal(bundle(), pem("R") + pem("C"));
+	const stamp = fs.statSync(caFile).mtimeMs;
+	run(pem("C"), true);
+	assert.equal(fs.readFileSync(`${root}/runs`, "utf8"), "run\n");
+	assert.equal(fs.statSync(caFile).mtimeMs, stamp);
+	// The profile script: set only while the CA file is there.
+	const profile = fs.readFileSync(`${root}/etc/profile.d/kw-ca.sh`, "utf8");
+	assert.ok(profile.includes(`if [ -s ${caFile} ]; then`), profile);
+	assert.ok(profile.includes(`NODE_EXTRA_CA_CERTS:-${caFile}}`), profile);
+	// A bundle that does not take the CA (the tool wrote elsewhere): exit 5, so the install counts as failed.
+	fs.writeFileSync(`${root}/bin/update-ca-certificates`, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	const s = installScript(pem("D")).replaceAll("/usr/local/share/", `${root}/usr/local/share/`).replaceAll("/etc/", `${root}/etc/`);
+	const r = spawnSync("sh", ["-c", s], { env: { PATH: `${root}/bin:/usr/bin:/bin` }, encoding: "utf8" });
+	assert.equal(r.status, 5);
+	assert.doesNotMatch(r.stdout, /kw-ca: ok/);
 });
 
 test("attachGuest: nothing intercepted until the install script succeeded; a failed one leaves it off and says why", async () => {

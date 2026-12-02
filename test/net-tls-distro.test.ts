@@ -4,8 +4,8 @@
 // Alpine and Debian images, on the direct backend. The CA is installed at
 // boot (attachGuest), the guest's own clients verify the intercepted
 // connections against it, a host TLS server reached through the gateway
-// shows its own certificate (passthrough), and nothing of it reaches the
-// data disk. Offline; UNKERNEL_TEST_ONLINE=1 adds the package managers over
+// shows its own certificate (passthrough), and a data disk keeps one CA,
+// the last one installed. Offline; UNKERNEL_TEST_ONLINE=1 adds the package managers over
 // https and a real origin answered by the host's fetch().
 //
 //   node --test test/net-tls-distro.test.ts
@@ -21,7 +21,8 @@ import path from "node:path";
 import tls from "node:tls";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
-import { NetStack, createKernel, bundledBoot, createImageFromKwsparse, directBackend, generateTlsCa, tlsIntercept } from "../js/node.ts";
+import { NetStack, createKernel, bundledBoot, createImageFromKwsparse, directBackend, generateTlsCa, tlsIntercept, type NetBackend, type TlsCa } from "../js/node.ts";
+import { installScript } from "../js/core/net-tls.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const kernelFile = path.resolve(process.env.UNKERNEL_TEST_BASE_KERNEL ?? path.join(root, "vendor/build/bundle/unkernel.wasm"));
@@ -73,11 +74,12 @@ for (const name of ["alpine", "debian"]) {
 	const img = noKernel ? undefined : image(name);
 	const skip = noKernel || (!img && `no ${path.join(distroDir, `${name}.erofs`)} (kernel/build.sh distro ${name})`);
 	describe(`tlsIntercept in ${name}`, { skip, concurrency: 1 }, () => {
-		const boot = async (t: { after(fn: () => unknown): void }, intercept: string[], extra: Parameters<typeof createKernel>[0] = {}) => {
+		const boot = async (t: { after(fn: () => unknown): void; diagnostic?(msg: string): void }, intercept: string[], extra: Parameters<typeof createKernel>[0] = {}, more: { ca?: TlsCa; inner?: NetBackend } = {}) => {
 			const seen: string[] = [];
-			const net = tlsIntercept(directBackend(), {
+			const net = tlsIntercept(more.inner ?? directBackend(), {
 				hosts: ["svc.test"],
 				intercept,
+				ca: more.ca,
 				handler: (req) => {
 					const u = new URL(req.url);
 					if (u.hostname !== "svc.test") return undefined;
@@ -89,24 +91,36 @@ for (const name of ["alpine", "debian"]) {
 			// A NetStack of its own for hostLoopback (10.0.2.2 is the host's 127.0.0.1); createKernel finds the backend in it.
 			const vm = await createKernel({ kernel: module, distro: img!, memoryMiB: 1024, net: new NetStack({ backend: net, hostLoopback: true }), log: () => {}, ...extra });
 			t.after(() => vm.stop({ reason: "test cleanup" }));
+			const t0 = performance.now();
 			await net.ready;
+			t.diagnostic?.(`${name}: armed ${Math.round(performance.now() - t0)} ms after createKernel()`);
 			return { vm, net, seen };
 		};
+		const tool = name === "debian";                      // Alpine's image has no update-ca-certificates: the marked block
+		const stat = "ls -l --full-time /usr/local/share/ca-certificates/unkernel.crt /etc/ssl/certs/ca-certificates.crt 2>/dev/null || ls -le /usr/local/share/ca-certificates/unkernel.crt /etc/ssl/certs/ca-certificates.crt";
 
-		test("the CA is installed at boot: an overlay on /etc/ssl/certs with a tmpfs upper, the bundle ends with it, login shells get the env", async (t) => {
+		test("the CA is installed at boot: one file in /usr/local/share/ca-certificates, the system bundle holds it, login shells get the env", async (t) => {
 			const { vm, net } = await boot(t, []);
-			assert.match(await sh(vm, "grep '^kw-ca ' /proc/mounts"), /^kw-ca \/etc\/ssl\/certs overlay .*upperdir=\/run\/kw-ca\/upper/);
 			const pem = (await net.certificate()).trim();
+			assert.equal(await sh(vm, "cat /usr/local/share/ca-certificates/unkernel.crt"), pem);
 			const bundle = await sh(vm, "cat /etc/ssl/certs/ca-certificates.crt");
 			assert.ok(bundle.includes(pem), "the bundle has the CA");
 			assert.ok(bundle.split("BEGIN CERTIFICATE").length > 50, "and the image's own CAs");
-			assert.equal(await sh(vm, "echo $NODE_EXTRA_CA_CERTS $REQUESTS_CA_BUNDLE"), "/run/kw-ca/ca.pem /etc/ssl/certs/ca-certificates.crt");
-			assert.equal(await sh(vm, "cat /run/kw-ca/ca.pem"), pem);
-			// What lands in the root's upper layer (a tmpfs here, the data disk with one): only the inert profile script.
-			assert.equal(await sh(vm, "find /kw/tmp/upper /run/kw-lower/kw/tmp/upper -type f 2>/dev/null | grep -E 'ssl|kw-ca' || true", "root"), "/run/kw-lower/kw/tmp/upper/etc/profile.d/kw-ca.sh");
+			assert.equal(await sh(vm, "echo $NODE_EXTRA_CA_CERTS $REQUESTS_CA_BUNDLE"), "/usr/local/share/ca-certificates/unkernel.crt /etc/ssl/certs/ca-certificates.crt");
+			assert.equal(await sh(vm, "command -v update-ca-certificates >/dev/null && echo tool || echo none"), tool ? "tool" : "none");
+			assert.equal(await sh(vm, "grep -c '^# kw-ca: begin' /etc/ssl/certs/ca-certificates.crt || true"), tool ? "0" : "1");
+			if (tool) {
+				// update-ca-certificates linked it and its subject hash (OpenSSL's CApath lookup).
+				assert.equal(await sh(vm, "readlink /etc/ssl/certs/unkernel.pem; readlink /etc/ssl/certs/$(openssl x509 -hash -noout -in /usr/local/share/ca-certificates/unkernel.crt).0"),
+					"/usr/local/share/ca-certificates/unkernel.crt\nunkernel.pem");
+			}
+			// A second install of the same CA (a repeated attach, a restored snapshot) changes nothing.
+			const before = await sh(vm, stat, "root");
+			assert.match(await sh(vm, installScript(pem), "root"), /kw-ca: ok/);
+			assert.equal(await sh(vm, stat, "root"), before);
 		});
 
-		test("the image's clients verify the intercepted name against the CA (curl or wget, openssl), and fail without it", async (t) => {
+		test("the image's clients verify the intercepted name against the CA (curl or wget, openssl), also after update-ca-certificates", async (t) => {
 			const { vm, net, seen } = await boot(t, []);
 			const port = await hostServer(t);
 			void port;
@@ -119,10 +133,11 @@ for (const name of ["alpine", "debian"]) {
 			}
 			assert.equal(net.status.intercepted >= 1, true);
 			assert.ok(seen.some((s) => s.startsWith("GET /one ")), seen.join("\n"));
-			// Without the overlay the system bundle is the image's: the same request fails verification.
-			await sh(vm, "umount /etc/ssl/certs", "root");
-			const out = await fails(vm, `${client} https://svc.test/three`);
-			assert.match(out, /certificate|verify|SSL|reset/i);
+			if (tool) {
+				// update-ca-certificates run in the guest keeps it (the file is where it reads local CAs).
+				await sh(vm, "update-ca-certificates >/dev/null", "root");
+				assert.equal(await sh(vm, `${client} https://svc.test/four`), "handler: GET /four");
+			}
 		});
 
 		test("passthrough: a name not chosen reaches the host's own TLS server with its own certificate", async (t) => {
@@ -138,24 +153,38 @@ for (const name of ["alpine", "debian"]) {
 			}
 		});
 
-		test("a data disk keeps no trust: after a boot with the feature, a boot without it has the image's bundle and an inert profile script", async (t) => {
+		test("a data disk keeps one CA: after two boots with the feature, only the second boot's CA is there and trusted, the first one's is not, and the guest's own writes under /etc/ssl/certs stay", async (t) => {
 			const tpl = bundled?.datadisk;
 			if (!tpl) return t.skip("the bundle has no data disk template");
 			const file = path.join(tmp, `${name}-data.img`);
 			rmSync(file, { force: true });
 			await createImageFromKwsparse(file, tpl);
+			const first = await generateTlsCa({ id: "first boot" });
 			{
-				const { vm } = await boot(t, [], { disks: [{ kind: "file", path: file }] });
-				assert.match(await sh(vm, "tail -1 /etc/ssl/certs/ca-certificates.crt"), /^# kw-ca: end$/);
+				const { vm } = await boot(t, [], { disks: [{ kind: "file", path: file }] }, { ca: first });
+				await sh(vm, "touch /etc/ssl/certs/kw-probe", "root");
 				vm.write("\npoweroff\n");
 				assert.equal((await vm.exited).code, 0);
 			}
-			const vm = await createKernel({ kernel: module, distro: img!, memoryMiB: 1024, disks: [{ kind: "file", path: file }], net: directBackend(), log: () => {} });
-			t.after(() => vm.stop({ reason: "test cleanup" }));
-			assert.equal(await sh(vm, "grep -c '^kw-ca ' /proc/mounts || true"), "0");
-			assert.equal(await sh(vm, "grep -c 'kw-ca' /etc/ssl/certs/ca-certificates.crt || true"), "0");
-			assert.equal(await sh(vm, "echo \"[$NODE_EXTRA_CA_CERTS]\""), "[]");
-			assert.equal(await sh(vm, "[ -f /etc/profile.d/kw-ca.sh ] && echo kept"), "kept");
+			// The second boot has a new CA; old.test is answered by an interceptor that still signs with the first one
+			// (its second host, so that its address is not svc.test's).
+			const old = tlsIntercept(directBackend(), { ca: first, install: false, hosts: ["unused.test", "old.test"], handler: () => new Response("old CA\n"), log: () => {} });
+			const { vm, net } = await boot(t, [], { disks: [{ kind: "file", path: file }] }, { inner: old });
+			const pem = (await net.certificate()).trim();
+			assert.equal(await sh(vm, "ls /usr/local/share/ca-certificates"), "unkernel.crt");
+			assert.equal(await sh(vm, "cat /usr/local/share/ca-certificates/unkernel.crt"), pem);
+			const bundle = await sh(vm, "cat /etc/ssl/certs/ca-certificates.crt");
+			assert.ok(bundle.includes(pem));
+			assert.ok(!bundle.includes(first.cert.trim()), "the first boot's CA is gone from the bundle");
+			if (tool) assert.equal(await sh(vm, "find /etc/ssl/certs -type l | xargs -n1 readlink | grep -c unkernel"), "2", "unkernel.pem and one hash link");
+			else assert.equal(await sh(vm, "grep -c '^# kw-ca: begin' /etc/ssl/certs/ca-certificates.crt"), "1");
+			const client = tool ? "curl -fsS" : "wget -qO-";
+			assert.equal(await sh(vm, `${client} https://svc.test/now`), "handler: GET /now");
+			// OpenSSL by CApath alone: the hash link of the new CA (the old one's is gone, rehashed).
+			if (tool) assert.match(await sh(vm, "echo | openssl s_client -connect svc.test:443 -servername svc.test -no-CAfile -no-CAstore -CApath /etc/ssl/certs -verify_return_error 2>&1 | grep 'Verify return'"), /Verify return code: 0 \(ok\)/);
+			const refused = await fails(vm, `${client} https://old.test/`);
+			assert.match(refused, /certificate|verif/i, "refused by the client's verification");
+			assert.equal(await sh(vm, "ls /etc/ssl/certs/kw-probe"), "/etc/ssl/certs/kw-probe");
 			vm.write("\npoweroff\n");
 			assert.equal((await vm.exited).code, 0);
 		});

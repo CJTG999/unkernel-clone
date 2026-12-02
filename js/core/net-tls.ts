@@ -25,16 +25,17 @@
 //
 // The guest trusts the CA from attachGuest() on (createKernel() calls it
 // once kwtty answers; it needs vsock and inline mode): a script run as root
-// mounts an overlay with a tmpfs upper (/run/kw-ca) on /etc/ssl/certs and
-// appends the CA to ca-certificates.crt there, so OpenSSL, GnuTLS and
-// everything reading the system bundle trust it until the guest shuts down,
-// and nothing of it reaches the data disk; it also writes
-// /etc/profile.d/kw-ca.sh, which sets NODE_EXTRA_CA_CERTS and
-// REQUESTS_CA_BUNDLE in login shells only while /run/kw-ca/ca.pem exists
-// (it stays on the data disk, inert, once the feature is off). Until that
-// script succeeded nothing is intercepted. `hosts` resolve to addresses of
-// 192.0.2.0/24 (TEST-NET-1, one of NetStack's own ranges) and are refused
-// until then.
+// writes it to /usr/local/share/ca-certificates/unkernel.crt (the one copy,
+// replaced at each install) and runs update-ca-certificates, or, where that
+// is missing, replaces a marked block at the end of ca-certificates.crt, so
+// OpenSSL, GnuTLS and everything reading the system bundle trust it. It
+// persists with the root (on a data disk), at most one such CA; with the
+// default CA, whose key is non-extractable and only in this process, it is
+// of no use once the session ends. /etc/profile.d/kw-ca.sh sets
+// NODE_EXTRA_CA_CERTS and REQUESTS_CA_BUNDLE in login shells while that
+// file exists. Until the script succeeded nothing is intercepted. `hosts`
+// resolve to addresses of 192.0.2.0/24 (TEST-NET-1, one of NetStack's own
+// ranges) and are refused until then.
 
 import type { NetBackend, NetConnection, NetConnectionEvents, NetDatagramEvents, NetDatagramSocket, NetGuestExec } from "./net.ts";
 import { sniffTls } from "./net-policy.ts";
@@ -71,7 +72,11 @@ export interface TlsInterceptOptions {
 	hosts?: readonly string[];
 	/** Answers intercepted requests; without it, or when it returns undefined, directFetch() does. */
 	handler?: TlsInterceptHandler;
-	/** The CA to sign with; default a new one per tlsIntercept() (generateTlsCa()). Pass one to keep the guest's trust stable across boots (it is still installed per boot). */
+	/**
+	 * The CA to sign with; default a new one per tlsIntercept() (generateTlsCa(), its key non-extractable).
+	 * The guest keeps the last installed CA on its root (the data disk) after the feature is off: with a CA
+	 * whose key outlives the session (this option, or an extractable one), the guest trusts whoever holds that key.
+	 */
 	ca?: TlsCa;
 	/** The ports whose TLS connections can be intercepted; default [443]. */
 	ports?: readonly number[];
@@ -115,8 +120,10 @@ const MAX_HELD = 32 * 1024;
 const TIMEOUT_MS = 10_000;
 const MAX_BODY = 16 * 1024 * 1024;
 const INSTALL_TIMEOUT_MS = 120_000;
-const CA_DIR = "/run/kw-ca";
-const GUEST_ENV = { NODE_EXTRA_CA_CERTS: `${CA_DIR}/ca.pem`, REQUESTS_CA_BUNDLE: "/etc/ssl/certs/ca-certificates.crt" };
+/** The one place the guest keeps the CA (update-ca-certificates' directory for local CAs), overwritten at each install. */
+const CA_FILE = "/usr/local/share/ca-certificates/unkernel.crt";
+const BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
+const GUEST_ENV = { NODE_EXTRA_CA_CERTS: CA_FILE, REQUESTS_CA_BUNDLE: BUNDLE };
 
 const ipStr = (ip: number) => `${ip >>> 24}.${(ip >>> 16) & 255}.${(ip >>> 8) & 255}.${ip & 255}`;
 const normName = (s: string) => s.toLowerCase().replace(/\.$/, "");
@@ -150,42 +157,51 @@ function helloMessage(b: Uint8Array): Uint8Array | undefined {
 
 // --- the guest's trust ----------------------------------------------------------
 
-/** The profile script (/etc/profile.d/kw-ca.sh): inert unless this boot has the CA in /run/kw-ca. */
+/** The profile script (/etc/profile.d/kw-ca.sh): runtimes with trust stores of their own get the CA file while it exists. */
 const PROFILE = [
-	"# unkernel: written by tlsIntercept() of the unkernel SDK. It does nothing unless the host",
-	`# installed its CA for this boot (${CA_DIR}, a tmpfs); then runtimes with trust`,
-	"# stores of their own trust it too.",
-	`if [ -s ${CA_DIR}/ca.pem ]; then`,
+	"# unkernel: written by tlsIntercept() of the unkernel SDK: runtimes with trust stores of",
+	`# their own also trust the CA in ${CA_FILE} (the last one the host installed).`,
+	`if [ -s ${CA_FILE} ]; then`,
 	`\texport NODE_EXTRA_CA_CERTS="\${NODE_EXTRA_CA_CERTS:-${GUEST_ENV.NODE_EXTRA_CA_CERTS}}"`,
 	`\texport REQUESTS_CA_BUNDLE="\${REQUESTS_CA_BUNDLE:-${GUEST_ENV.REQUESTS_CA_BUNDLE}}"`,
 	"fi",
 ].join("\n");
 
 /**
- * The script that makes the guest trust `pem` until it shuts down
- * (idempotent; a second run replaces the CA): prints "kw-ca: ok".
+ * The script that makes the guest trust `pem` (idempotent; a later run
+ * replaces the CA, so the guest holds at most one): it writes CA_FILE and
+ * runs update-ca-certificates, or where that is missing (Alpine without the
+ * ca-certificates package) replaces a `# kw-ca:` block at the end of the
+ * bundle. Nothing is written when the guest has this CA already. Prints
+ * "kw-ca: ok" once the bundle holds the CA.
  */
 export function installScript(pem: string): string {
 	if (!/^[A-Za-z0-9+/=\n -]+$/.test(pem)) throw new Error("tlsIntercept: unexpected characters in the CA's PEM");
 	return [
-		`r=${CA_DIR} c=/etc/ssl/certs`,
-		"b=$c/ca-certificates.crt",
+		`f=${CA_FILE} b=${BUNDLE}`,
 		"umask 022",
-		"mkdir -p $r || exit 2",
-		`printf '%s\\n' '${pem.trim()}' > $r/ca.pem.new && mv -f $r/ca.pem.new $r/ca.pem || exit 2`,
-		// /etc/ssl/certs under an overlay whose upper layer is a tmpfs: changes there end with the boot.
-		"if ! grep -q \"^kw-ca $c overlay \" /proc/mounts; then",
-		"\t[ -d $c ] || mkdir -p $c || exit 3",
-		"\tmkdir -p $r/upper $r/work || exit 3",
-		"\tmount -t overlay kw-ca -o lowerdir=$c,upperdir=$r/upper,workdir=$r/work $c || exit 4",
+		`pem='${pem.trim()}'`,
+		"has() { case \"$(cat \"$1\" 2>/dev/null)\" in *\"$pem\"*) return 0;; esac; return 1; }",
+		"if ! has $f || ! has $b; then",
+		"\tmkdir -p \"${f%/*}\" || exit 2",
+		"\tif ! has $f; then",
+		"\t\tprintf '%s\\n' \"$pem\" > $f.kw-new && mv -f $f.kw-new $f || exit 2",
+		// A new certificate under the same name: without its link, update-ca-certificates counts it as added and rehashes.
+		"\t\trm -f /etc/ssl/certs/unkernel.pem",
+		"\tfi",
+		"\tif command -v update-ca-certificates >/dev/null 2>&1; then",
+		"\t\tupdate-ca-certificates >/dev/null || exit 3",
+		"\telse",
+		"\t\tmkdir -p \"${b%/*}\" || exit 4",
+		"\t\t{",
+		"\t\t\t[ ! -f $b ] || sed '/^# kw-ca: begin/,/^# kw-ca: end/d' $b",
+		"\t\t\techo '# kw-ca: begin (unkernel tlsIntercept)'",
+		"\t\t\tcat $f",
+		"\t\t\techo '# kw-ca: end'",
+		"\t\t} > $b.kw-new && mv -f $b.kw-new $b || exit 4",
+		"\tfi",
+		"\thas $b || { echo \"kw-ca: $b does not hold the CA\" >&2; exit 5; }",
 		"fi",
-		// The bundle: the image's (an earlier CA of ours taken out), then ours.
-		"{",
-		"\t[ ! -f $b ] || sed '/^# kw-ca: begin/,/^# kw-ca: end/d' $b",
-		"\techo '# kw-ca: begin (unkernel tlsIntercept, this boot only)'",
-		"\tcat $r/ca.pem",
-		"\techo '# kw-ca: end'",
-		"} > $b.kw-new && mv -f $b.kw-new $b || exit 5",
 		"p=/etc/profile.d/kw-ca.sh",
 		`want='${PROFILE}'`,
 		"if [ -d /etc/profile.d ] && [ \"$(cat $p 2>/dev/null)\" != \"$want\" ]; then printf '%s\\n' \"$want\" > $p || exit 6; fi",
