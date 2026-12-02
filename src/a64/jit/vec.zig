@@ -135,10 +135,11 @@ pub const Kind = enum(u8) {
     /// FP binary ops (FADD, FSUB, FMUL, FDIV, vector & by-element FMUL): x
     /// 0 add, 1 sub, 2 mul, 3 div; size 2 S, 3 D
     fp_bin,
+    /// FADDP (vector): size 2 S, 3 D
+    fp_addp,
     /// FP min/max (FMAX, FMIN, FMAXNM, FMINNM): size 2 S, 3 D
     fp_minmax,
-    /// FMLA (x 0), FMLS (x 1) (vector & by-element; D lanes only with
-    /// fused multiply-adds, jc.fma_ok): size 2 S, 3 D
+    /// FMLA (x 0), FMLS (x 1) (vector & by-element): size 2 S, 3 D
     fp_mla,
     /// FSQRT (vector): size 2 S, 3 D
     fp_sqrt,
@@ -418,8 +419,7 @@ fn threeSame(raw: u32, sc: bool) ?V {
 }
 
 /// simd_fp.threeSame (vector only): FADD, FSUB, FMUL, FDIV, FMAX, FMIN,
-/// FMAXNM, FMINNM, FMLA, FMLS, FCMEQ, FCMGE, FCMGT (2S, 4S, 2D; FMLA/FMLS 2D
-/// only with fused multiply-adds).
+/// FADDP, FMAXNM, FMINNM, FMLA, FMLS, FCMEQ, FCMGE, FCMGT (2S, 4S, 2D).
 fn threeSameFp(raw: u32) ?V {
     var v = regs3(raw, .fp_bin);
     const u = bit(raw, 29);
@@ -432,6 +432,10 @@ fn threeSameFp(raw: u32) ?V {
     switch (k) {
         0b0_0_11010 => {
             v.x = 0;
+            v.code = if (dbl) cm.S.f64x2_add else cm.S.f32x4_add;
+        },
+        0b1_0_11010 => {
+            v.k = .fp_addp;
             v.code = if (dbl) cm.S.f64x2_add else cm.S.f32x4_add;
         },
         0b0_1_11010 => {
@@ -1038,7 +1042,7 @@ fn xs(r: u8) u8 {
 pub fn usage(v: V) Use {
     const nm = vr(v.n).with(vr(v.m));
     return switch (v.k) {
-        .bin, .shlreg, .cmtst, .cmhu64, .pair, .pmull, .fp_bin, .fp_minmax, .fp_cmp => nm.with(vw(v.d)),
+        .bin, .shlreg, .cmtst, .cmhu64, .pair, .pmull, .fp_bin, .fp_addp, .fp_minmax, .fp_cmp => nm.with(vw(v.d)),
         .un, .cmz, .shift, .shll, .across, .paird, .aesmc, .aesimc, .sha1h, .fp_sqrt, .fp_cmp0, .fp_cvtf, .fp_cvtz => vr(v.n).with(vw(v.d)),
         .sra, .ins_shift, .narrow, .aese, .aesd, .sha256su0, .sha1su1, .sha512su0 => vr(v.n).with(vr(v.d)).with(vw(v.d)),
         .bsl, .long, .mla, .fp_mla, .sha1c, .sha1p, .sha1m, .sha1su0, .sha256h, .sha256h2, .sha256su1, .sha512h, .sha512h2, .sha512su1 => nm.with(vr(v.d)).with(vw(v.d)),
@@ -1108,6 +1112,27 @@ fn getM(e: *Emit, v: V) void {
     get(e, v.m);
     shuffle(e, v.bidx);
 }
+/// Gather the even or odd operands of Vn's pairs followed by Vm's. For
+/// Q = 0, repeat the active lanes in the upper half so guards ignore
+/// the source high halves. The destination clears its own upper half.
+fn pairOperand(e: *Emit, v: V, odd: u8) void {
+    const esz = @as(u8, 1) << v.size;
+    const lanes = (if (v.q) @as(u8, 16) else 8) / esz;
+    var idx: [16]u8 = undefined;
+    for (&idx, 0..) |*b, i| {
+        const lane: u8 = @intCast((i / esz) % lanes);
+        const byte: u8 = @intCast(i % esz);
+        const src = if (lane < lanes / 2)
+            (2 * lane + odd) * esz
+        else
+            16 + (2 * (lane - lanes / 2) + odd) * esz;
+        b.* = src + byte;
+    }
+    get(e, v.n);
+    get(e, v.m);
+    shuffle(e, idx);
+}
+
 fn vop(e: *Emit, code: u16) void {
     std.debug.assert(code != none);
     e.vop(code);
@@ -1328,25 +1353,8 @@ pub fn emit(e: *Emit, v: V, at: At) void {
             cm.setScalar(e, ops.v0_slot + 2 * v.d);
         },
         .pair => {
-            const esz = @as(u8, 1) << v.size;
-            const nl: u8 = (if (v.q) @as(u8, 16) else 8) / esz; // lanes per source
-            for (0..2) |odd| {
-                get(e, v.n);
-                get(e, v.m);
-                var idx: [16]u8 = undefined;
-                for (&idx, 0..) |*b, i| {
-                    const lane: u8 = @intCast(i / esz);
-                    const byte: u8 = @intCast(i % esz);
-                    const l = lane % nl; // Q = 0: the upper half repeats (zeroed)
-                    const src = if (l < nl / 2) (2 * l + @as(u8, @intCast(odd))) * esz else 16 + (2 * (l - nl / 2) + @as(u8, @intCast(odd))) * esz;
-                    b.* = src + byte;
-                }
-                shuffle(e, idx);
-                if (odd == 0) e.set(lq);
-            }
-            e.set(lq + 1);
-            e.get(lq);
-            e.get(lq + 1);
+            pairOperand(e, v, 0);
+            pairOperand(e, v, 1);
             vop(e, v.code);
             cm.setVq(e, v.d, v.q);
         },
@@ -1528,7 +1536,7 @@ pub fn emit(e: *Emit, v: V, at: At) void {
             vop(e, op_add[3]);
             cm.setV(e, v.d);
         },
-        .fp_bin => emitFpBin(e, v, at),
+        .fp_bin, .fp_addp => emitFpBin(e, v, at),
         .fp_minmax => emitFpMinmax(e, v, at),
         .fp_mla => emitFpMla(e, v, at),
         .fp_sqrt => emitFpSqrt(e, v, at),
@@ -1630,7 +1638,10 @@ fn vecFpSlow(e: *Emit, v: V, at: At) void {
         return;
     }
     cm.storeV(e, v.n);
-    if ((v.k == .fp_bin or v.k == .fp_minmax or v.k == .fp_mla or v.k == .fp_cmp) and v.m != v.n) cm.storeV(e, v.m);
+    switch (v.k) {
+        .fp_bin, .fp_addp, .fp_minmax, .fp_mla, .fp_cmp => if (v.m != v.n) cm.storeV(e, v.m),
+        else => {},
+    }
     if (v.k == .fp_mla and v.d != v.n and v.d != v.m) cm.storeV(e, v.d);
     e.get(jc.l_x);
     e.get(jc.l_cpu);
@@ -1691,9 +1702,9 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
     const a_loc = lq;
     const b_loc = lq + 1;
     const r_loc = lq + 2;
-    normOp(e, v, false, 0x4080_0000); // 4.0f
+    if (v.k == .fp_addp) pairOperand(e, v, 0) else normOp(e, v, false, 0x4080_0000); // 4.0f
     e.set(a_loc);
-    normOp(e, v, true, 0x3f80_0000); // 1.0f
+    if (v.k == .fp_addp) pairOperand(e, v, 1) else normOp(e, v, true, 0x3f80_0000); // 1.0f
     e.set(b_loc);
     e.get(a_loc);
     e.get(b_loc);

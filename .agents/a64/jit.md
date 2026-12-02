@@ -373,7 +373,7 @@ exactly that meaning.
   SUBW), by element (MUL, MLA, MLS, [SU]MULL, [SU]MLAL, [SU]MLSL, FMUL,
   FMLA, FMLS), BSL/BIT/BIF, ORR/BIC (immediate), SMOV, INS (general) of
   B/H/S lanes.
-- **AdvSIMD FP fast paths.** Vector FADD, FSUB, FMUL, FDIV, FMAX, FMIN,
+- **AdvSIMD FP fast paths.** Vector FADD, FADDP, FSUB, FMUL, FDIV, FMAX, FMIN,
   FMAXNM, FMINNM, FSQRT, FCMEQ, FCMGE, FCMGT, compares with zero (2S, 4S,
   2D), FABS, FNEG (all bits, no fast-path guard), FMLA/FMLS (vector and
   by-element: 2S/4S promoted to f64x2, 2D uses the scalar TwoProd and
@@ -382,7 +382,9 @@ exactly that meaning.
   2S/4S SCVTF/UCVTF (FPCR and FPSR.IXC checks only) and FCVTZS/FCVTZU
   (per-lane range checks); the arithmetic checks each lane for a normal
   exponent or an exact zero, and checks active operand lanes for
-  subnormals with FPCR.FZ set. Q = 0 neutralizes inactive high lanes. Off the fast path, `vecFpSlow`
+  subnormals with FPCR.FZ set. FADDP shuffles adjacent pairs into
+  the same add path. Q = 0 keeps inactive source lanes out of the checks.
+  Off the fast path, `vecFpSlow`
   stores only the V registers read and calls `opexec.jitGeneric` without
   spilling unrelated locals.
 - **Permutations.** UZP, ZIP, TRN, EXT, REV16/32/64, DUP (element), INS
@@ -434,7 +436,7 @@ exactly that meaning.
   later passes hit the TLB. vec.zig draws every class with random fields
   (so reserved and untranslated neighbours too) between MOVI edge vectors,
   AES pairs as OpenSSL writes them plus every broken pairing, and the
-  translated AdvSIMD FP forms (and FADDP) over FP edge lanes with random
+  translated AdvSIMD FP forms over FP edge lanes with random
   Q and sz.
   generic.zig's forms and the FP fast paths run over FP edge values with
   random FPCR, reading FPSR after half the ops (the end state alone hid a

@@ -148,6 +148,71 @@ test "a64 jit: double FMLA and FMLS fuse with IXC set without host FMA" {
     }
 }
 
+test "a64 jit: vector FADDP preserves pair order and clears inactive lanes" {
+    const cases = [_]struct { word: u32, n: u128, m: u128, result: u128 }{
+        .{ // faddp v1.2s, v1.2s, v2.2s, with a subnormal and NaN in inactive lanes
+            .word = 0x2e22_d421,
+            .n = @bitCast([4]u32{ 0x3f80_0000, 0x4000_0000, 1, 0x7f80_0001 }),
+            .m = @bitCast([4]f32{ 10, 20, 30, 40 }),
+            .result = @bitCast([4]f32{ 3, 30, 0, 0 }),
+        },
+        .{ // faddp v2.4s, v1.4s, v2.4s
+            .word = 0x6e22_d422,
+            .n = @bitCast([4]f32{ 1, 2, 3, 4 }),
+            .m = @bitCast([4]f32{ 10, 20, 30, 40 }),
+            .result = @bitCast([4]f32{ 3, 7, 30, 70 }),
+        },
+        .{ // faddp v0.2d, v1.2d, v2.2d
+            .word = 0x6e62_d420,
+            .n = @bitCast([2]f64{ 1, 2 }),
+            .m = @bitCast([2]f64{ 10, 20 }),
+            .result = @bitCast([2]f64{ 3, 30 }),
+        },
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ case.word, svc });
+        m.regs.v[1] = case.n;
+        m.regs.v[2] = case.m;
+        m.regs.fpcr = c.FPCR_FZ;
+        m.regs.fpsr = c.FPSR_IXC;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(case.result, m.regs.v[case.word & 31]);
+        try t.expectEqual(c.FPSR_IXC, m.regs.fpsr);
+        if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        if (jc.enabled and jc.simd_ok and kwemu.stats_on) {
+            const key = @as(u64, case.word & 0xffff_fc00) | (1 << 32);
+            const generic = &m.cpu.priv.stats.jit.gen_words;
+            for (0..kwemu.gen_words_n) |entry| {
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
+test "a64 jit: vector FADDP respects flush-to-zero and rounding flags" {
+    const cases = [_]struct { fpcr: u32, tiny: u32, result: u32, flags: u32 }{
+        .{ .fpcr = c.FPCR_FZ, .tiny = 1, .result = 0x3f80_0000, .flags = c.FPSR_IDC },
+        .{ .fpcr = 0, .tiny = 0x3300_0000, .result = 0x3f80_0000, .flags = c.FPSR_IXC },
+        .{ .fpcr = 1 << c.FPCR_RMODE_SHIFT, .tiny = 0x3300_0000, .result = 0x3f80_0001, .flags = c.FPSR_IXC },
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x6e22_d422, svc }); // faddp v2.4s, v1.4s, v2.4s
+        m.regs.fpcr = case.fpcr;
+        m.regs.fpsr = if (case.fpcr == c.FPCR_FZ) c.FPSR_IXC else 0;
+        const want_flags = m.regs.fpsr | case.flags;
+        m.regs.v[1] = @bitCast([4]u32{ 0x3f80_0000, case.tiny, 0x8000_0000, 0x8000_0000 });
+        m.regs.v[2] = @bitCast([4]f32{ 10, 20, 30, 40 });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        const want = [4]u32{ case.result, 0x8000_0000, @bitCast(@as(f32, 30)), @bitCast(@as(f32, 70)) };
+        try t.expectEqual(want, @as([4]u32, @bitCast(m.regs.v[2])));
+        try t.expectEqual(want_flags, m.regs.fpsr);
+    }
+}
+
 /// movz x0, #7; b . - 4: a self-loop of two instructions at 0x10000.
 fn selfLoop(m: *Machine) void {
     m.code(0x10000, &.{ movz_x0_7, b(0x10004, 0x10000) });
