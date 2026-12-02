@@ -81,6 +81,14 @@ parts that are easy to get wrong.
 
 ## Behaviour to keep
 
+- In workerd (Cloudflare Workers, `isWorkerd()` in `js/core/wasi.ts`)
+  `performance.now()` moves only at I/O: the guest clock (`guestNowMs()`)
+  steps 0.05 ms per read there, at most 50 ms ahead of the host's; yields
+  are `setTimeout` turns (every fourth 1 ms, so the loop polls I/O); and the
+  short `Atomics.waitAsync` idle wait is off (it settles outside the I/O
+  context and never wakes the guest). The JIT cannot run there (no wasm
+  compilation at run time): `jit: false`.
+
 - `createKernel()` (`js/core/instance.ts`) wraps the `Kernel` class
   (`js/core/kernel.ts`: imports, JSPI, IRQs). With no `kernel` option it
   loads the bundle, with no `distro` it boots the base shell

@@ -98,6 +98,34 @@ function realtimeNs(): bigint {
 	return BigInt(Date.now()) * 1000000n;
 }
 
+let workerd: boolean | undefined;
+
+/** Cloudflare Workers (workerd), whose clocks and event loop differ from a browser's and Node's. */
+export function isWorkerd(): boolean {
+	return (workerd ??= (globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent === "Cloudflare-Workers");
+}
+
+const WORKERD_CLOCK_STEP_MS = 0.05;
+const WORKERD_CLOCK_MAX_LEAD_MS = 50;
+let guestClockLast = 0;
+
+/**
+ * performance.now() for the guest's monotonic clock. In workerd it moves
+ * only at I/O (a Spectre mitigation), so a guest that computes saw its
+ * clock stop: its timers never expired, and the kernel, which yields to the
+ * host once its clock has moved 20 ms, never let the event loop run. There
+ * every read moves the clock 0.05 ms past the previous one, but never more
+ * than 50 ms ahead of performance.now(): without that bound a busy guest's
+ * lead stretched every later sleep until real time caught up (a 1 s loop
+ * ran at half speed). Elsewhere it is performance.now() as it is.
+ */
+export function guestNowMs(): number {
+	const real = performance.now();
+	if (!isWorkerd()) return real;
+	const next = Math.min(Math.max(guestClockLast + WORKERD_CLOCK_STEP_MS, real), real + WORKERD_CLOCK_MAX_LEAD_MS);
+	return (guestClockLast = Math.max(guestClockLast, next));
+}
+
 
 /**
  * Browsers raise a nested setTimeout() below 4 ms to 4 ms (about 5 ms between
@@ -106,7 +134,9 @@ function realtimeNs(): bigint {
  * Atomics.waitAsync() is not raised (about 2.5 ms for 2 ms), so short idle
  * waits also wait on this word, which nothing changes. Null where a
  * SharedArrayBuffer or waitAsync is missing (a page that is not cross-origin
- * isolated): those wake late.
+ * isolated): those wake late. Also null in workerd, which settles a
+ * waitAsync outside the request's I/O context: the wait's done() then threw
+ * on clearTimeout() and the guest stayed parked in its idle wait for good.
  */
 let shortWaitWord: Int32Array | null | undefined;
 const SHORT_WAIT_MS = 4;
@@ -114,7 +144,7 @@ const SHORT_WAIT_MS = 4;
 function shortWait(done: () => void, ms: number): void {
 	if (shortWaitWord === undefined) {
 		try {
-			shortWaitWord = typeof Atomics.waitAsync === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+			shortWaitWord = typeof Atomics.waitAsync === "function" && !isWorkerd() ? new Int32Array(new SharedArrayBuffer(4)) : null;
 		} catch {
 			shortWaitWord = null;
 		}
@@ -129,7 +159,14 @@ let yieldChannel: MessageChannel | undefined;
 /** Waiting yields, oldest first: one message, so one task, each (as with a channel per yield). */
 const yieldWaiters: (() => void)[] = [];
 
+let workerdYields = 0;
+
 export function yieldToEventLoop(): Promise<void> {
+	// workerd: a turn that is not a timer's lets neither timers nor storage
+	// confirmations run, and a timer due now never lets the loop go idle and
+	// poll I/O, so every fourth yield waits 1 ms (a Durable Object whose guest
+	// computes otherwise saw "storage operation exceeded timeout" resets).
+	if (isWorkerd()) return new Promise((r) => setTimeout(r, ++workerdYields % 4 ? 0 : 1));
 	if (typeof setImmediate === "function") return new Promise((r) => setImmediate(r));
 	if (!yieldChannel) {
 		const ch = new MessageChannel();
@@ -211,7 +248,7 @@ export class WasiHost {
 
 	/** The guest's monotonic clock (ms). */
 	monotonicMs(): number {
-		return performance.now() + this.monoOffset;
+		return guestNowMs() + this.monoOffset;
 	}
 
 	clockNs(id: number): bigint {
@@ -380,7 +417,7 @@ export class WasiHost {
 				// Worker mode's shared transport looks for input and frame requests here.
 				const p = k.poller;
 				if (p !== null) p.poll();
-				const ns = Math.round((performance.now() + w.monoOffset) * 1e6);
+				const ns = Math.round((guestNowMs() + w.monoOffset) * 1e6);
 				dv.setUint32(time, ns >>> 0, true);
 				dv.setUint32(time + 4, Math.floor(ns / 4294967296), true);
 				return ERRNO.SUCCESS;
