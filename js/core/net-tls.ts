@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Experimental, off unless used: a NetStack backend wrapper that answers the
+// guest's TLS connections to chosen server names itself, with certificates
+// from a CA of its own that it installs in the guest, so that the host reads
+// those HTTPS requests in plaintext and answers them (by default with the
+// host's fetch() of the same URL; or a handler). Every other connection,
+// and those made before the guest trusts the CA, reach the inner backend
+// byte for byte.
+//
+//   tlsIntercept(inner, { intercept: ["api.example.com"] })
+//   tlsIntercept(inner, { hosts: ["svc.test"], handler: (req) => new Response("hi") })
+//
+// Per connection on `ports` (443): accepted at once, the guest's bytes held
+// until its ClientHello is in (net-policy.ts's sniffTls), then decided from
+// the SNI before any byte goes back: intercepted when the CA is installed,
+// the name is one of `hosts` or `intercept` says so, and the ClientHello is
+// one this server can answer (TLS 1.3 with its algorithms, ALPN with
+// http/1.1: tls-server.ts negotiate()); else passed through, with the held
+// bytes replayed to the inner backend once it connects (a failed connect is
+// a reset). An intercepted connection is TLS 1.3 here (tls-server.ts), with
+// a leaf for the name (tls-cert.ts), and HTTP/1.1 inside (net-fetch.ts
+// httpServe(), with request bodies), each request answered by `handler`,
+// or, when it has none or returns undefined, directFetch().
+//
+// The guest trusts the CA from attachGuest() on (createKernel() calls it
+// once kwtty answers; it needs vsock and inline mode): a script run as root
+// mounts an overlay with a tmpfs upper (/run/kw-ca) on /etc/ssl/certs and
+// appends the CA to ca-certificates.crt there, so OpenSSL, GnuTLS and
+// everything reading the system bundle trust it until the guest shuts down,
+// and nothing of it reaches the data disk; it also writes
+// /etc/profile.d/kw-ca.sh, which sets NODE_EXTRA_CA_CERTS and
+// REQUESTS_CA_BUNDLE in login shells only while /run/kw-ca/ca.pem exists
+// (it stays on the data disk, inert, once the feature is off). Until that
+// script succeeded nothing is intercepted. `hosts` resolve to addresses of
+// 192.0.2.0/24 (TEST-NET-1, one of NetStack's own ranges) and are refused
+// until then.
+
+import type { NetBackend, NetConnection, NetConnectionEvents, NetDatagramEvents, NetDatagramSocket, NetGuestExec } from "./net.ts";
+import { sniffTls } from "./net-policy.ts";
+import { HOP_HEADERS, httpServe, type HttpServeConnection, type HttpServeRequest } from "./net-fetch.ts";
+import { generateTlsCa, LeafStore, loadTlsCa, type LoadedCa, type TlsCa } from "./tls-cert.ts";
+import { TlsServerConnection, negotiate, parseClientHello, serverGroups } from "./tls-server.ts";
+
+/** One connection the guest makes, as `intercept` sees it. */
+export interface TlsInterceptInfo {
+	/** The ClientHello's server name (lower case, no trailing dot). */
+	name: string;
+	/** The address the guest connected to. */
+	host: string;
+	port: number;
+}
+
+/** What a handler gets besides the Request: the connection, and the guest's request headers as they came (a browser's Request drops some, e.g. Cookie). */
+export interface TlsRequestInfo extends TlsInterceptInfo {
+	headers: [string, string][];
+}
+
+/** Answers one decrypted request; undefined: directFetch() answers it. */
+export type TlsInterceptHandler = (req: Request, info: TlsRequestInfo) => Response | undefined | Promise<Response | undefined>;
+
+export interface TlsInterceptOptions {
+	/**
+	 * Which server names to intercept: a list (exact names, or "*.example.com"
+	 * for the names under it), or a function asked per connection (sync or a
+	 * Promise; a throw or rejection passes the connection through). Default:
+	 * none, beyond `hosts`.
+	 */
+	intercept?: readonly string[] | ((info: TlsInterceptInfo) => boolean | Promise<boolean>);
+	/** Names only this backend serves (no real host behind them): they resolve to 192.0.2.0/24 and are always intercepted. A `handler` should answer them. */
+	hosts?: readonly string[];
+	/** Answers intercepted requests; without it, or when it returns undefined, directFetch() does. */
+	handler?: TlsInterceptHandler;
+	/** The CA to sign with; default a new one per tlsIntercept() (generateTlsCa()). Pass one to keep the guest's trust stable across boots (it is still installed per boot). */
+	ca?: TlsCa;
+	/** The ports whose TLS connections can be intercepted; default [443]. */
+	ports?: readonly number[];
+	/** Install the CA in the guest through attachGuest() (default true). false: interception starts at once, and the caller makes the guest trust certificate(). */
+	install?: boolean;
+	/** Request bodies up to this many bytes (read in full before the handler runs); default 16 MiB, larger is 413. */
+	maxBodyBytes?: number;
+	/** Time from connect to a complete ClientHello before the connection is passed through; default 10 s. */
+	timeoutMs?: number;
+	log?: (msg: string) => void;
+}
+
+export interface TlsInterceptStatus {
+	/** The guest trusts the CA (or `install: false`): connections are intercepted. */
+	armed: boolean;
+	/** Why the install failed. */
+	error?: string;
+	intercepted: number;
+	passed: number;
+}
+
+/** close() drops every connection and closes the inner backend. */
+export interface TlsInterceptBackend extends NetBackend {
+	/** The CA certificate (PEM). */
+	certificate(): Promise<string>;
+	/** Resolves once connections are intercepted (the guest trusts the CA); rejects when the install failed. */
+	readonly ready: Promise<void>;
+	readonly status: TlsInterceptStatus;
+	/**
+	 * Environment for programs the host starts itself (spawn(), exec(): no
+	 * login shell, so /etc/profile.d does not run) that have trust stores of
+	 * their own: NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE.
+	 */
+	readonly guestEnv: Readonly<Record<string, string>>;
+	close(): void;
+}
+
+const LOCAL_BASE = (192 << 24 | 0 << 16 | 2 << 8) >>> 0;
+const MAX_HOSTS = 254;
+const MAX_HELD = 32 * 1024;
+const TIMEOUT_MS = 10_000;
+const MAX_BODY = 16 * 1024 * 1024;
+const INSTALL_TIMEOUT_MS = 120_000;
+const CA_DIR = "/run/kw-ca";
+const GUEST_ENV = { NODE_EXTRA_CA_CERTS: `${CA_DIR}/ca.pem`, REQUESTS_CA_BUNDLE: "/etc/ssl/certs/ca-certificates.crt" };
+
+const ipStr = (ip: number) => `${ip >>> 24}.${(ip >>> 16) & 255}.${(ip >>> 8) & 255}.${ip & 255}`;
+const normName = (s: string) => s.toLowerCase().replace(/\.$/, "");
+
+function cat(parts: readonly Uint8Array[], total: number): Uint8Array {
+	if (parts.length === 1) return parts[0]!;
+	const b = new Uint8Array(total);
+	let o = 0;
+	for (const p of parts) { b.set(p, o); o += p.length; }
+	return b;
+}
+
+/** The first handshake message (the ClientHello) of a stream of TLS records, once complete. */
+function helloMessage(b: Uint8Array): Uint8Array | undefined {
+	const parts: Uint8Array[] = [];
+	let have = 0;
+	for (let off = 0; off + 5 <= b.length && b[off] === 22;) {
+		const len = (b[off + 3]! << 8) | b[off + 4]!;
+		const body = b.subarray(off + 5, Math.min(off + 5 + len, b.length));
+		parts.push(body);
+		have += body.length;
+		off += 5 + len;
+		if (have >= 4) {
+			const hs = cat(parts, have);
+			const n = 4 + ((hs[1]! << 16) | (hs[2]! << 8) | hs[3]!);
+			if (have >= n) return hs.slice(0, n);
+		}
+	}
+	return undefined;
+}
+
+// --- the guest's trust ----------------------------------------------------------
+
+/** The profile script (/etc/profile.d/kw-ca.sh): inert unless this boot has the CA in /run/kw-ca. */
+const PROFILE = [
+	"# unkernel: written by tlsIntercept() of the unkernel SDK. It does nothing unless the host",
+	`# installed its CA for this boot (${CA_DIR}, a tmpfs); then runtimes with trust`,
+	"# stores of their own trust it too.",
+	`if [ -s ${CA_DIR}/ca.pem ]; then`,
+	`\texport NODE_EXTRA_CA_CERTS="\${NODE_EXTRA_CA_CERTS:-${GUEST_ENV.NODE_EXTRA_CA_CERTS}}"`,
+	`\texport REQUESTS_CA_BUNDLE="\${REQUESTS_CA_BUNDLE:-${GUEST_ENV.REQUESTS_CA_BUNDLE}}"`,
+	"fi",
+].join("\n");
+
+/**
+ * The script that makes the guest trust `pem` until it shuts down
+ * (idempotent; a second run replaces the CA): prints "kw-ca: ok".
+ */
+export function installScript(pem: string): string {
+	if (!/^[A-Za-z0-9+/=\n -]+$/.test(pem)) throw new Error("tlsIntercept: unexpected characters in the CA's PEM");
+	return [
+		`r=${CA_DIR} c=/etc/ssl/certs`,
+		"b=$c/ca-certificates.crt",
+		"umask 022",
+		"mkdir -p $r || exit 2",
+		`printf '%s\\n' '${pem.trim()}' > $r/ca.pem.new && mv -f $r/ca.pem.new $r/ca.pem || exit 2`,
+		// /etc/ssl/certs under an overlay whose upper layer is a tmpfs: changes there end with the boot.
+		"if ! grep -q \"^kw-ca $c overlay \" /proc/mounts; then",
+		"\t[ -d $c ] || mkdir -p $c || exit 3",
+		"\tmkdir -p $r/upper $r/work || exit 3",
+		"\tmount -t overlay kw-ca -o lowerdir=$c,upperdir=$r/upper,workdir=$r/work $c || exit 4",
+		"fi",
+		// The bundle: the image's (an earlier CA of ours taken out), then ours.
+		"{",
+		"\t[ ! -f $b ] || sed '/^# kw-ca: begin/,/^# kw-ca: end/d' $b",
+		"\techo '# kw-ca: begin (unkernel tlsIntercept, this boot only)'",
+		"\tcat $r/ca.pem",
+		"\techo '# kw-ca: end'",
+		"} > $b.kw-new && mv -f $b.kw-new $b || exit 5",
+		"p=/etc/profile.d/kw-ca.sh",
+		`want='${PROFILE}'`,
+		"if [ -d /etc/profile.d ] && [ \"$(cat $p 2>/dev/null)\" != \"$want\" ]; then printf '%s\\n' \"$want\" > $p || exit 6; fi",
+		"echo 'kw-ca: ok'",
+	].join("\n");
+}
+
+// --- direct fetch -------------------------------------------------------------
+
+/** Methods directFetch() carries. */
+const DIRECT_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
+/** Request headers sent if the runtime lets them through, and not missed if not: fetch() negotiates its own encoding (and decodes), and browsers keep their own User-Agent. */
+const BEST_EFFORT = new Set(["accept-encoding", "user-agent"]);
+
+const failure = (status: number, why: string) => new Response(`unkernel tlsIntercept: ${why}\n`, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
+
+/**
+ * Answers one decrypted request with fetch() of the same https URL, or a
+ * 502 that says why it cannot be carried faithfully: a method other than
+ * DIRECT_METHODS, a request header the runtime's fetch() drops or changes
+ * (in a browser: Cookie, Origin, Referer, Sec-*, Proxy-*, ...), or a
+ * redirect the runtime hides (a browser's opaque redirect). Hop-by-hop
+ * headers are the server's own; Accept-Encoding and User-Agent go where the
+ * runtime allows. Redirects are not followed, no credentials or cache of
+ * the host's go along, and no Referer.
+ */
+async function directFetch(raw: HttpServeRequest, url: string, signal: AbortSignal): Promise<Response> {
+	if (!DIRECT_METHODS.has(raw.method)) return failure(502, `the method ${raw.method} is not carried by fetch()`);
+	const named = new Set((raw.headers.find(([k]) => k === "connection")?.[1] ?? "").toLowerCase().split(",").map((s) => s.trim()));
+	const want = new Map<string, string>();
+	const headers: [string, string][] = [];
+	for (const [k, v] of raw.headers) {
+		if (HOP_HEADERS.has(k) || named.has(k) || k === "proxy-authorization") continue;
+		headers.push([k, v]);
+		if (!BEST_EFFORT.has(k)) want.set(k, want.has(k) ? `${want.get(k)}, ${v}` : v);
+	}
+	let req: Request;
+	try {
+		req = new Request(url, {
+			method: raw.method, headers, signal,
+			...(raw.body?.length ? { body: raw.body } : {}),
+			redirect: "manual", credentials: "omit", cache: "no-store", referrer: "",
+		});
+	} catch (e) {
+		return failure(502, `fetch() cannot make this request: ${(e as Error)?.message ?? e}`);
+	}
+	const lost = [...want].filter(([k, v]) => req.headers.get(k) !== v).map(([k]) => k);
+	if (lost.length) return failure(502, `fetch() here cannot send the request header${lost.length > 1 ? "s" : ""} ${lost.join(", ")}`);
+	let res: Response;
+	try {
+		res = await fetch(req);
+	} catch (e) {
+		const c = (e as { cause?: { message?: string } })?.cause?.message;
+		return failure(502, `fetch ${url} failed: ${(e as Error)?.message ?? e}${c ? ` (${c})` : ""}`);
+	}
+	if (res.type === "opaqueredirect") return failure(502, "the server answered with a redirect, which fetch() hides here");
+	return res;
+}
+
+// --- the backend --------------------------------------------------------------
+
+/**
+ * Wrap `inner` (or nothing: then only `hosts` exist) so that TLS
+ * connections to the chosen names are answered here, decrypted (see the top
+ * of this file). Off unless used; nothing is intercepted before the guest
+ * trusts the CA.
+ */
+export function tlsIntercept(inner: NetBackend | undefined, opts: TlsInterceptOptions = {}): TlsInterceptBackend {
+	const log = opts.log;
+	const ports = new Set(opts.ports ?? [443]);
+	const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
+	const maxBody = opts.maxBodyBytes ?? MAX_BODY;
+	const byName = new Map<string, string>();
+	const byIp = new Map<string, string>();
+	for (const n of opts.hosts ?? []) {
+		if (byName.size >= MAX_HOSTS) throw new Error(`tlsIntercept: more than ${MAX_HOSTS} hosts`);
+		const name = normName(n), ip = ipStr(LOCAL_BASE + byName.size + 1);
+		byName.set(name, ip);
+		byIp.set(ip, name);
+	}
+	const list = Array.isArray(opts.intercept) ? (opts.intercept as readonly string[]).map(normName) : undefined;
+	const pick = typeof opts.intercept === "function" ? opts.intercept : undefined;
+	const listed = (name: string) => !!list?.some((p) => p === name || (p.startsWith("*.") && name.endsWith(p.slice(1))));
+
+	const caP: Promise<LoadedCa> = (opts.ca ? loadTlsCa(opts.ca) : generateTlsCa().then(loadTlsCa));
+	caP.catch(() => {});
+	const leaves = caP.then((ca) => new LeafStore(ca));
+	leaves.catch(() => {});
+	const status: TlsInterceptStatus = { armed: opts.install === false, intercepted: 0, passed: 0 };
+	let ready!: { resolve: () => void; reject: (e: Error) => void };
+	const readyP = new Promise<void>((resolve, reject) => { ready = { resolve, reject }; });
+	readyP.catch(() => {});
+	if (status.armed) ready.resolve();
+	let attached = false, closed = false, toldUnarmed = false;
+	const installCtl = new AbortController();
+	const conns = new Set<() => void>();
+	const innerUdp = inner?.udp?.bind(inner);
+	const innerPing = inner?.ping?.bind(inner);
+
+	const refusedError = (why: string) => Object.assign(new Error(why), { code: "ECONNREFUSED" });
+	const refused = (ev: NetConnectionEvents, why: string): NetConnection => {
+		let dead = false;
+		queueMicrotask(() => { if (!dead) ev.onClose(refusedError(why)); });
+		return { write() {}, end() {}, destroy() { dead = true; }, pause() {}, resume() {}, buffered: 0 };
+	};
+
+	async function install(exec: NetGuestExec): Promise<void> {
+		try {
+			const ca = await caP;
+			const t = setTimeout(() => installCtl.abort(), INSTALL_TIMEOUT_MS);
+			let r;
+			try {
+				r = await exec(installScript(ca.pem), installCtl.signal);
+			} finally {
+				clearTimeout(t);
+			}
+			if (closed) return;
+			if (r.exitCode !== 0 || !r.stdout.includes("kw-ca: ok"))
+				throw new Error(`the install script exited ${r.exitCode}${r.stderr.trim() ? `: ${r.stderr.trim()}` : ""}`);
+			status.armed = true;
+			log?.("[net] tls: the guest trusts the CA; intercepting from now on");
+			ready.resolve();
+		} catch (e) {
+			const msg = (e as Error)?.message ?? String(e);
+			status.error = msg;
+			log?.(`[net] tls: installing the CA in the guest failed, so nothing is intercepted: ${msg}`);
+			ready.reject(new Error(`tlsIntercept: installing the CA in the guest failed: ${msg}`));
+		}
+	}
+
+	/** The plaintext side of an intercepted connection: HTTP/1.1, each request to the handler. */
+	function serveHttp(info: TlsInterceptInfo, ev: NetConnectionEvents): HttpServeConnection {
+		const origin = `https://${info.name}${info.port === 443 ? "" : `:${info.port}`}`;
+		return httpServe(ev, {
+			maxBody,
+			copyHeaders: "all",
+			failStatus: 502,
+			url: origin,
+			log,
+			answer: async (raw, signal) => {
+				const hostHdr = raw.headers.find(([k]) => k === "host")?.[1];
+				const host = hostHdr === undefined ? undefined : normName(hostHdr.startsWith("[") ? hostHdr : hostHdr.replace(/:\d*$/, ""));
+				if (host !== undefined && host !== info.name) return failure(421, `the Host header (${hostHdr}) is not the TLS server name (${info.name})`);
+				if (raw.headers.some(([k, v]) => k === "upgrade" && /websocket/i.test(v)))
+					return failure(501, "WebSocket upgrades are not carried on intercepted connections");
+				const url = origin + raw.path;
+				if (opts.handler) {
+					const headers = new Headers();
+					for (const [k, v] of raw.headers) if (!HOP_HEADERS.has(k)) headers.append(k, v);
+					let res: Response | undefined;
+					try {
+						const req = new Request(url, { method: raw.method, headers, signal, ...(raw.body?.length ? { body: raw.body } : {}) });
+						res = await opts.handler(req, { ...info, headers: raw.headers.map(([k, v]) => [k, v]) });
+					} catch (e) {
+						if (signal.aborted) throw e;
+						log?.(`[net] tls ${url}: the handler failed: ${(e as Error)?.message ?? e}`);
+						return failure(502, `the handler failed: ${(e as Error)?.message ?? e}`);
+					}
+					if (res !== undefined) return res;
+				}
+				return directFetch(raw, url, signal);
+			},
+		});
+	}
+
+	/** An intercept port's connection: held until the ClientHello decides it. */
+	function gated(addr: { host: string; port: number }, ev: NetConnectionEvents): NetConnection {
+		// One of `hosts`, by its address or (a wrapper connecting by name) its name.
+		const localName = byIp.get(addr.host) ?? (byName.has(normName(addr.host)) ? normName(addr.host) : undefined);
+		let state: "sniff" | "wait" | "open" | "dead" = "sniff";
+		let held: Uint8Array[] = [], heldBytes = 0;
+		let ended = false, paused = false;
+		let conn: NetConnection | null = null;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+
+		const kill = () => {
+			state = "dead";
+			clearTimeout(timer);
+			conns.delete(abort);
+			held = [];
+			heldBytes = 0;
+		};
+		const abort = () => {
+			if (state === "dead") return;
+			const c = conn;
+			kill();
+			c?.destroy();
+			ev.onClose(new Error("backend closed"));
+		};
+		conns.add(abort);
+		const reset = (why: string) => {
+			if (state === "dead") return;
+			kill();
+			ev.onClose(new Error(why));
+		};
+
+		/** intercept, pass (through to inner) or refuse, with why. */
+		async function choose(name: string | undefined): Promise<{ how: "intercept" | "pass" | "refuse"; why?: string; name?: string; groups?: number[] }> {
+			const nope = (why: string) => ({ how: localName ? "refuse" as const : "pass" as const, why });
+			if (!name) return nope("no server name");
+			if (localName && name !== localName) return nope(`server name ${name} on ${localName}'s address`);
+			if (!status.armed) {
+				if (!toldUnarmed) log?.(`[net] tls: ${name}: not intercepted: the guest does not trust the CA (yet)${status.error ? `: ${status.error}` : ""}`);
+				toldUnarmed = true;
+				return nope("the CA is not installed");
+			}
+			let want = byName.has(name) || listed(name);
+			if (!want && pick) {
+				try {
+					want = !!await pick({ name, host: addr.host, port: addr.port });
+				} catch (e) {
+					log?.(`[net] tls: intercept(${name}) failed: ${(e as Error)?.message ?? e}`);
+					want = false;
+				}
+			}
+			if (!want) return nope("not chosen");
+			const hello = helloMessage(cat(held, heldBytes));
+			if (!hello) return nope("no ClientHello");
+			let why: string;
+			try {
+				const groups = await serverGroups();
+				const n = negotiate(parseClientHello(hello), groups);
+				if (typeof n !== "string") return { how: "intercept", name, groups };
+				why = n;
+			} catch (e) {
+				why = (e as Error)?.message ?? String(e);
+			}
+			log?.(`[net] tls: ${name}: not intercepted: ${why}`);
+			return nope(why);
+		}
+
+		function decide(name: string | undefined): void {
+			state = "wait";
+			clearTimeout(timer);
+			void choose(name).then((c) => {
+				if (state === "dead") return;
+				if (c.how === "refuse") return reset(`tlsIntercept: ${c.why}`);
+				if (c.how === "pass") {
+					status.passed++;
+					if (!inner) return reset("tlsIntercept: no inner backend");
+					return connectInner();
+				}
+				status.intercepted++;
+				const info: TlsInterceptInfo = { name: c.name!, host: addr.host, port: addr.port };
+				const tev: NetConnectionEvents = {
+					onConnect: () => {},
+					onData: (d) => ev.onData(d),
+					onEnd: () => ev.onEnd(),
+					onDrain: () => ev.onDrain(),
+					onClose: (err) => { if (state === "dead") return; kill(); ev.onClose(err); },
+				};
+				conn = new TlsServerConnection(tev, {
+					groups: c.groups!,
+					credentials: async () => {
+						const leaf = await (await leaves).get(info.name);
+						return { chain: [leaf.der], key: leaf.key };
+					},
+					open: (appEv) => serveHttp(info, appEv),
+					log,
+					label: `${info.name}:${info.port}`,
+				});
+				replay(true);
+			}, (e: unknown) => reset(`tlsIntercept: ${(e as Error)?.message ?? e}`));
+		}
+
+		function connectInner(): void {
+			let up = false;
+			const c = inner!.connect({ host: addr.host, port: addr.port }, {
+				onConnect: () => {
+					up = true;
+					if (conn && state === "wait") replay();
+				},
+				onData: (u8) => { if (state === "open") ev.onData(u8); },
+				onEnd: () => { if (state === "open") ev.onEnd(); },
+				onDrain: () => { if (state === "open") ev.onDrain(); },
+				onClose: (err) => {
+					if (state === "dead") return;
+					const wasOpen = state === "open";
+					kill();
+					// Accepted already: a failed connect must reach the guest as a reset.
+					ev.onClose(!wasOpen && !err ? new Error("connection refused") : err);
+				},
+			});
+			if (state === "dead") return;
+			conn = c;
+			if (up) replay();
+		}
+
+		/** The chosen side gets the held bytes (and a held end and pause). An intercepted one stays on the list close() ends. */
+		function replay(local = false): void {
+			state = "open";
+			if (!local) conns.delete(abort);
+			const c = conn!;
+			if (paused) c.pause();
+			const r = held, had = heldBytes;
+			held = [];
+			heldBytes = 0;
+			for (const b of r) {
+				if (state !== "open") return;
+				c.write(b);
+			}
+			if (state !== "open") return;
+			if (ended) c.end();
+			if (had) ev.onDrain();
+		}
+
+		queueMicrotask(() => { if (state !== "dead") ev.onConnect(); });
+		timer = setTimeout(() => { if (state === "sniff") decide(undefined); }, timeoutMs);
+
+		return {
+			write(u8) {
+				if (state === "dead") return;
+				if (state === "open") return conn!.write(u8);
+				held.push(u8.slice());
+				heldBytes += u8.length;
+				if (state !== "sniff") return;
+				const s = sniffTls(cat(held, heldBytes).subarray(0, MAX_HELD));
+				if (s) decide(s.name);
+				else if (heldBytes >= MAX_HELD) decide(undefined);
+			},
+			end() {
+				if (state === "dead") return;
+				if (state === "open") return conn!.end();
+				ended = true;
+				if (state === "sniff") decide(undefined);
+			},
+			destroy() {
+				if (state === "dead") return;
+				const c = conn;
+				kill();
+				c?.destroy();
+			},
+			pause() {
+				paused = true;
+				if (state === "open") conn!.pause();
+			},
+			resume() {
+				paused = false;
+				if (state === "open") conn!.resume();
+			},
+			get buffered() { return heldBytes + (state === "open" ? conn!.buffered : 0); },
+		};
+	}
+
+	return {
+		connect(addr, ev) {
+			const local = byIp.has(addr.host) || byName.has(normName(addr.host));
+			if (ports.has(addr.port)) return gated(addr, ev);
+			if (local) return refused(ev, `connection refused (tlsIntercept serves ${[...ports].join(", ")} only)`);
+			return inner ? inner.connect(addr, ev) : refused(ev, "connection refused");
+		},
+		...(innerUdp && {
+			udp(addr: { host: string; port: number }, ev: NetDatagramEvents): NetDatagramSocket {
+				if (byIp.has(addr.host) || byName.has(normName(addr.host))) {
+					ev.onClose(refusedError("connection refused"));
+					return { send() {}, close() {} };
+				}
+				return innerUdp(addr, ev);
+			},
+		}),
+		lookup(name) {
+			const ip = byName.get(normName(name));
+			if (ip) return Promise.resolve([ip]);
+			return inner ? inner.lookup(name) : Promise.reject({ code: "ENOTFOUND" });
+		},
+		...(innerPing && {
+			ping: (host: string, timeoutMs: number) => byIp.has(host) ? Promise.resolve(true) : innerPing(host, timeoutMs),
+		}),
+		attachGuest(exec) {
+			inner?.attachGuest?.(exec);
+			if (attached || closed || opts.install === false) return;
+			attached = true;
+			void install(exec);
+		},
+		certificate: () => caP.then((ca) => ca.pem),
+		ready: readyP,
+		status,
+		guestEnv: GUEST_ENV,
+		close() {
+			closed = true;
+			installCtl.abort();
+			for (const abort of [...conns]) abort();
+			inner?.close?.();
+		},
+	};
+}

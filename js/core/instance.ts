@@ -1398,6 +1398,10 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	if (opts.restore) kernel.gpu?.displayChanged(true);
 	instance.startMounts(rest);
 	instance.startCommands(commands);
+	// A backend that sets the guest up (tlsIntercept: its CA) runs its scripts through kwtty, as root.
+	const netBackend = net instanceof NetStack ? net.backend : undefined;
+	if (netBackend?.attachGuest && vsock)
+		netBackend.attachGuest((script, sig) => instance.exec("sh", ["-c", script], { signal: sig, user: "root" }) as Promise<{ exitCode: number | null; stdout: string; stderr: string }>);
 	// The tailnet address in the guest (tailscale0), unless net.tailscale.guestAddress is false or there is no kwtty to set it up.
 	const tsSpec = isNetSpec(opts.net) ? opts.net.tailscale : undefined;
 	if (tailscale && vsock && tsSpec?.guestAddress !== false)

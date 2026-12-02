@@ -2294,8 +2294,46 @@ parts that are easy to get wrong.
   `connectByName` (default off: it would change where connections to
   /etc/hosts entries, pinned addresses or the `hostLoopback` gateway go)
   `inner` gets the sniffed name instead of the address. `lookup`, `ping`
-  (when `inner` has one) and `close` go to `inner`. The policy is a
-  function, so the worker's `net` spec cannot carry it.
+  (when `inner` has one), `attachGuest` and `close` go to `inner`. The
+  policy is a function, so the worker's `net` spec cannot carry it.
+- `tlsIntercept(inner, opts)` (`net-tls.ts`; experimental, off unless
+  used, nothing in the default path imports it) is the TLS server for the
+  guest's connections to chosen names, so the host reads their HTTP: on
+  `ports` (443) it holds the guest's bytes until the ClientHello is in
+  (`sniffTls`), then decides from the SNI before any byte goes back:
+  `hosts` (names it alone serves, resolved to 192.0.2.0/24, an `ownRange`
+  of NetStack) and names `intercept` lists or approves are intercepted
+  when the guest trusts the CA and `negotiate()` (`tls-server.ts`) can
+  answer the ClientHello; anything else is replayed to `inner` as
+  `policyBackend` does (a TLS 1.2-only client, ALPN without http/1.1, no
+  common group, no SNI). There is no JS TLS client, so an intercepted
+  connection can only be answered by `handler` or the host's `fetch()`
+  (`directFetch`, which answers 502 with the reason for what it cannot
+  carry: other methods, request headers the runtime's `Request` drops or
+  changes, a browser's opaque redirect). `tls-server.ts` is TLS 1.3 only on
+  WebCrypto (AES-GCM, X25519 where WebCrypto has it, else P-256, with
+  HelloRetryRequest; ECDSA P-256; KeyUpdate; no PSK, tickets or 0-RTT);
+  WebCrypto is asynchronous, so each connection runs on two promise chains
+  and a record's keys and sequence number are taken when it is queued.
+  `tls-cert.ts` writes the DER (the CA's key non-extractable by default, a
+  leaf per name cached until a day before its 7 days end). The plaintext
+  side is `httpServe()` (`net-fetch.ts`, shared with `fetchRoutes`, which
+  runs it with `maxBody: 0`: GET and HEAD only).
+- The CA reaches the guest through `NetBackend.attachGuest(exec)`, which
+  createKernel calls (inline mode with vsock, after `commands`) with
+  `exec` as root through kwtty; wrappers forward it. tlsIntercept's script
+  mounts an overlay with a tmpfs upper (`/run/kw-ca`) on `/etc/ssl/certs`
+  and appends the CA to `ca-certificates.crt` there (a block between
+  `# kw-ca:` lines, replaced when run again), so nothing of the trust
+  reaches the data disk; it writes `/etc/profile.d/kw-ca.sh`, which sets
+  NODE_EXTRA_CA_CERTS and REQUESTS_CA_BUNDLE only while
+  `/run/kw-ca/ca.pem` exists (the one file left on the data disk). Until
+  the script succeeded (`ready`, `status.armed`) every connection passes
+  through and `hosts` are refused. Worker mode refuses a backend object, so
+  it does not work there. Tests: `test/net-tls.test.ts` (in `pnpm
+  test:net`; Node's TLS client, openssl and curl) and
+  `test/net-tls-distro.test.ts` (`pnpm test:net-tls-distro`: Alpine and
+  Debian; `UNKERNEL_TEST_ONLINE=1` adds apk and apt over https).
 - Not implemented: IPv6, IP fragments, ICMP other than echo, SACK,
   timestamps and inbound connections and datagrams (except from a
   tunnel's peers: `NetSpec.tailscale`; the guest then gets the tailnet
