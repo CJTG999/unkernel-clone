@@ -80,6 +80,8 @@ export function ghosttyScenarios(base) {
 				await page.waitFor(`/^saved-tty${n}$/m.test(KW.windows.text(${n}))`, "shell variable set");
 				await page.waitFor(`copyOffers.size === ${n + 1}`, "copy offered before suspend");
 			}
+			// Probe the same guest and SDK as the window without consuming that window's PTY.
+			const probeId = await page.evaluate("(async () => (await KW.vm.spawn('/bin/sh', [], { detachable: true })).sessionId)()");
 			await page.evaluate("KW.suspend()");
 			await boot(page);
 			await page.waitFor("KW.windows.list().some(t => t.n === 1 && t.state === 'open')", "second shell reattached");
@@ -95,6 +97,22 @@ export function ghosttyScenarios(base) {
 			await page.waitFor(copyOffer, "fresh console copy offered after resume");
 			await page.click("#toast-action");
 			assert.deepEqual(await page.evaluate("copies"), ["old tty 0"]);
+			const hasHistoryCount = await page.evaluate(`(async () => {
+				const probe = await KW.vm.attach(${JSON.stringify(probeId)});
+				const hasCount = typeof probe.replayBytes === 'number';
+				await probe.close();
+				return hasCount;
+			})()`);
+			await shell(page, 1, copyCommand("old tty 1") + "; echo copy-checked");
+			await page.waitFor("/^copy-checked$/m.test(KW.windows.text(1))", "reattached shell handled the copy");
+			if (hasHistoryCount) {
+				await page.waitFor(copyOffer, "fresh copy offered from the reattached shell");
+				await page.click("#toast-action");
+				assert.deepEqual(await page.evaluate("copies"), ["old tty 0", "old tty 1"]);
+			} else {
+				assert.equal(await page.evaluate(copyOffer), false, "no copy from an unmarked history stream");
+				assert.deepEqual(await page.evaluate("copies"), ["old tty 0"]);
+			}
 		},
 
 		async "term-fallback"(page) {
