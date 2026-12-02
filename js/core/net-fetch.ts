@@ -350,9 +350,12 @@ export function httpServe(ev: NetConnectionEvents, opts: HttpServeOptions): Http
 		if (dead) { res.body?.cancel().catch(() => {}); return; }
 		const status = res.status;
 		// A Response from fetch() has its body decoded already: its Content-Encoding and length no longer
-		// describe it. A constructed one ("default") is sent as it is.
+		// describe it. A constructed one ("default") is sent as it is, with its Content-Encoding, when all
+		// headers are copied; with a list (fetchRoutes), Content-Encoding is never sent, so a coded length
+		// is not either, whatever the type (a route may wrap a fetch() response in a new Response).
 		const decoded = res.type !== "default";
-		const len = res.headers.get("content-length"), coding = decoded ? res.headers.get("content-encoding") : null;
+		const len = res.headers.get("content-length");
+		const coding = decoded || opts.copyHeaders !== "all" ? res.headers.get("content-encoding") : null;
 		const noBody = req.method === "HEAD" || status === 204 || status === 304 || status < 200;
 		const sized = len !== null && coding === null && /^\d+$/.test(len);
 		// HTTP/1.0 has no chunked encoding: an unsized body ends with the connection.
