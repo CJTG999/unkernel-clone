@@ -303,6 +303,66 @@ test "a64 jit: adjacent vector adds and multiply-adds match per-instruction roun
     }
 }
 
+test "a64 jit: mixed-precision min/max retains exact register widths and FPSR" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x1e22_c042, // FCVT D2,S2
+        0x1e22_c108, // FCVT D8,S8
+        0x1e68_7808, // FMINNM D8,D0,D8
+        0x1e62_6800, // FMAXNM D0,D0,D2
+        0x1e62_4108, // FCVT S8,D8
+        0x1e62_4002, // FCVT S2,D0 (D0 is also observable)
+        svc,
+    });
+    const initial = m.regs;
+    for ([_]u64{ 0, 1 << 63, 0xc021_0000_0000_0000, 0x3ff0_0000_0000_0001, 1, 0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0001 }) |d0| {
+        for ([_]u32{ 0, 0x8000_0000, 0x4280_0042, 1, 0x7f80_0001 }) |single| {
+            for ([_]u32{ 0, c.FPCR_FZ | c.FPCR_DN, 1 << c.FPCR_RMODE_SHIFT }) |fpcr| {
+                m.regs = initial;
+                m.regs.v[0] = d0;
+                m.regs.v[2] = single;
+                m.regs.v[8] = single ^ 0x8000_0000;
+                m.regs.fpcr = fpcr;
+                m.regs.fpsr = c.FPSR_DZC;
+                const saved = m.regs;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+                const expected = m.regs;
+                m.regs = saved;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                try t.expectEqual(expected.v, m.regs.v);
+                try t.expectEqual(expected.fpsr, m.regs.fpsr);
+            }
+        }
+    }
+}
+
+test "a64 jit: grouped zero products preserve signs and exceptional factors" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x4e22_cc23, // FMLA V3.4S,V1.4S,V2.4S
+        0x4ea2_cc24, // FMLS V4.4S,V1.4S,V2.4S
+        0x6e24_d465, // FADDP V5.4S,V3.4S,V4.4S
+        svc,
+    });
+    const initial = m.regs;
+    for ([_]u32{ 0x3f40_0000, 0xbf40_0000, 1, 0x7f80_0000, 0x7f80_0001 }) |factor| {
+        m.regs = initial;
+        m.regs.fpcr = c.FPCR_FZ;
+        m.regs.v[1] = @bitCast([4]u32{ 0, 0x8000_0000, 0x8000_0000, 0 });
+        m.regs.v[2] = @bitCast([_]u32{factor} ** 4);
+        m.regs.v[3] = m.regs.v[1];
+        const saved = m.regs;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+        const expected = m.regs;
+        m.regs = saved;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(expected.v, m.regs.v);
+        try t.expectEqual(expected.fpsr, m.regs.fpsr);
+    }
+}
+
 /// movz x0, #7; b . - 4: a self-loop of two instructions at 0x10000.
 fn selfLoop(m: *Machine) void {
     m.code(0x10000, &.{ movz_x0_7, b(0x10004, 0x10000) });

@@ -277,7 +277,10 @@ FMAX, FMIN, FMAXNM, FMINNM, FMADD, FMSUB, FNMADD, FNMSUB (S, D), SCVTF, UCVTF
 (W/X to S/D), FCVTZS, FCVTZU (S/D to W/X), FCVTAS/FCVTAU (S to W), FCVT (S to D, D to S) inline,
 bit-exact with fparith.zig, with the interpreter call on the rest; FMOV,
 FABS, FNEG (register), FMOV (immediate) and FCSEL need no slow path. The
-arithmetic fast path needs FPCR.RMode = nearest. With FZ set, it also
+arithmetic fast path needs FPCR.RMode = nearest. Contiguous scalar FCVT
+and min/max operations can stay in binary32 when their inputs are signed
+zeros or in-range normals exactly representable in that precision. The
+emitter restores the final S or D width of each destination. With FZ set, it also
 checks operands for subnormals. FADD, FSUB, FMUL, FDIV and FSQRT check
 that a normal result is away from both
 ends of the range is no NaN, infinity or tiny value, and with FZ = 0 a
@@ -389,7 +392,8 @@ exactly that meaning.
   Fused FMLA/FMLS also admits exact power-of-two scaling with a zero addend
   with IXC clear. Runs of 3–16 full-width single-precision adds, pairwise
   adds, subtracts and fused multiply-adds share one input range check when
-  IXC is sticky. Each multiply takes its factors from outside the run.
+  IXC is sticky or the input registers prove every result is an exact
+  signed zero. Each multiply takes its factors from outside the run.
   Other input ranges and FP modes execute the individual checked operations.
   Off the fast path, `vecFpSlow`
   stores only the V registers read and calls `opexec.jitGeneric` without

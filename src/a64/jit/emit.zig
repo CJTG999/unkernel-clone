@@ -113,6 +113,8 @@ pub const EmitExt = struct {
     /// through `sync`) loads them first, so a run of generic ops spills and
     /// reloads once.
     stale: bool = false,
+    member: []const Op = &.{},
+    scalar_end: usize = 0,
     alu: alu.Ext = .{},
     bits: bits.Ext = .{},
     mem: mem.Ext = .{},
@@ -279,8 +281,10 @@ pub fn blockUse(o: []const Op) Use {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
+    e.x.member = o;
+    e.x.scalar_end = 0;
     e.x.stale = false; // a member is entered with its locals current
-    vec.beginMember(e, o);
+    vec.beginMember(e);
     alu.beginMember(e, o);
     bits.beginMember(e, o);
     mem.beginMember(e, o);

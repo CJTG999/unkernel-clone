@@ -1716,14 +1716,16 @@ fn canGroup(v: V) bool {
 /// multiples of 2^-55, so products of two external lanes lie on the 2^-110
 /// grid. No computed lane is used as a factor. Even doubling a sum at each
 /// of 16 steps cannot overflow, and rounding to binary32 preserves the grid.
-/// Thus only IXC could be raised; the fast arm requires it already sticky.
+/// Only IXC could be raised. With IXC clear, a second guard proves
+/// every result is an exact signed zero.
 fn emitFpRun(e: *Emit, first: V, at: At) bool {
     if (!canGroup(first)) return false;
     var run: [16]V = undefined;
     var count: usize = 0;
     var inputs: u32 = 0;
     var writes: u32 = 0;
-    for (e.x.vec.member[at.k..]) |o| {
+    var zero_inputs: u32 = 0;
+    for (e.x.member[at.k..]) |o| {
         if (count == run.len or o.h != .generic) break;
         const v = if (count == 0) first else decode(@truncate(o.aux())) orelse break;
         if (!canGroup(v)) break;
@@ -1731,6 +1733,10 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
         const dest = @as(u32, 1) << @intCast(v.d);
         if (v.k == .fp_mla and writes & factors != 0) break;
         inputs |= (factors | if (v.k == .fp_mla) dest else 0) & ~writes;
+        // A second sufficient proof when IXC is clear: zero live-ins to
+        // every addition, and zero addend and Vn for each multiply-add.
+        // Vm still passes the finite, non-subnormal check below.
+        zero_inputs |= (if (v.k == .fp_mla) (@as(u32, 1) << @intCast(v.n)) | dest else factors) & ~writes;
         writes |= dest;
         run[count] = v;
         count += 1;
@@ -1739,6 +1745,19 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
     e.x.vec.fp_end = at.k + count;
     fpcrFast(e);
     ixcSet(e);
+    e.open(W.@"if", W.i32_t);
+    e.k32(1);
+    e.op(W.@"else");
+    get(e, @ctz(zero_inputs));
+    zero_inputs &= zero_inputs - 1;
+    while (zero_inputs != 0) : (zero_inputs &= zero_inputs - 1) {
+        get(e, @ctz(zero_inputs));
+        e.vop(v128_or);
+    }
+    e.vop(cm.S.f32x4_abs);
+    e.vop(v128_any_true);
+    e.op(W.i32_eqz);
+    e.close();
     e.op(W.i32_and);
     var first_mask = true;
     while (inputs != 0) : (inputs &= inputs - 1) {
@@ -2444,15 +2463,14 @@ fn ldstSingle(e: *Emit, v: V, at: At) void {
 /// path out, `sync`). Nothing can leave between the two ops of a pair (both
 /// are translated, neither can fault), so the fused pair is exact.
 pub const Ext = struct {
-    member: []const ops.Op = &.{},
     fp_end: usize = 0,
     pend: u8 = no_pend,
     dec: bool = false,
 };
 const no_pend: u8 = 0xff;
 
-pub fn beginMember(e: *Emit, member: []const ops.Op) void {
-    e.x.vec = .{ .member = member };
+pub fn beginMember(e: *Emit) void {
+    e.x.vec = .{};
 }
 
 /// Whether op v consumes the pending AESE/AESD (emit.zig: else `flush`).

@@ -446,7 +446,10 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             }
             alu.exactNow(e);
         },
-        .farith, .fsqrt, .cvtf, .cvtz, .cvta, .fcvt, .fminmax, .fmadd => fpFast(e, f, at),
+        .fcvt, .fminmax => {
+            if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at)) fpFast(e, f, at);
+        },
+        .farith, .fsqrt, .cvtf, .cvtz, .cvta, .fmadd => fpFast(e, f, at),
         .fmov1 => {
             const sign: u64 = if (f.h == 1) 1 << 63 else 1 << 31;
             cm.get(e, vlo(f.n));
@@ -818,6 +821,124 @@ fn fpSlow(e: *Emit, f: Fast, at: At) void {
     e.addr();
     e.mem(W.i64_load, 3, cm.off(xs(f.d)));
     cm.set(e, xs(f.d));
+}
+
+const RangeValue = union(enum) {
+    single: u8,
+    double: u8,
+    scratch: u32,
+
+    fn source(values: *const [32]?RangeValue, reg: u8, dbl: bool) RangeValue {
+        return values[reg] orelse if (dbl) .{ .double = reg } else .{ .single = reg };
+    }
+
+    fn push(value: RangeValue, e: *Emit) void {
+        switch (value) {
+            .single => |reg| fp(e, reg, false),
+            .double => |reg| {
+                fp(e, reg, true);
+                e.op(Fo.f32_demote);
+            },
+            .scratch => |local| pushF(e, local, false),
+        }
+    }
+};
+
+/// A run of scalar FCVT and min/max only selects or changes the precision
+/// of its inputs. For zeros and normals exactly representable as binary32,
+/// none of these operations can round, signal or flush, under any FPCR.
+/// Check each live-in once. A differently sized read of a previous result
+/// is a bit reinterpretation and ends the run.
+fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
+    var run: [cm.n_u]Fast = undefined;
+    var count: usize = 0;
+    var conversions: usize = 0;
+    var writes: u32 = 0;
+    var doubles: u32 = 0;
+    var single_in: u32 = 0;
+    var double_in: u32 = 0;
+    for (e.x.member[at.k..]) |o| {
+        if (count == run.len or o.h != .generic) break;
+        const f = if (count == 0) first else decode(o.aux()) orelse break;
+        if (f.kind != .fcvt and f.kind != .fminmax) break;
+        const inputs = (@as(u32, 1) << @intCast(f.n)) | (if (f.kind == .fminmax) @as(u32, 1) << @intCast(f.m) else 0);
+        const dbl = f.h == 1;
+        if (inputs & writes & (if (dbl) ~doubles else doubles) != 0) break;
+        if (dbl) double_in |= inputs & ~writes else single_in |= inputs & ~writes;
+        const d = @as(u32, 1) << @intCast(f.d);
+        writes |= d;
+        if (dbl != (f.kind == .fcvt)) doubles |= d else doubles &= ~d;
+        conversions += @intFromBool(f.kind == .fcvt);
+        run[count] = f;
+        count += 1;
+    }
+    if (count < 3 or conversions == 0 or conversions == count) return false;
+    e.x.scalar_end = at.k + count;
+    e.k32(1);
+    inline for (.{ false, true }) |dbl| {
+        var mask = if (dbl) double_in else single_in;
+        while (mask != 0) : (mask &= mask - 1) {
+            const r: u8 = @intCast(@ctz(mask));
+            fp(e, r, dbl);
+            if (dbl) e.op(Fo.f32_demote);
+            popF(e, cm.l_t, false);
+            // The allowed single exponents lie strictly inside the normal
+            // range (plus signed zeros). This conservative bound is enough.
+            inRangeOrZero(e, cm.l_t, false);
+            if (dbl) {
+                pushSD(e, cm.l_t);
+                fp(e, r, true);
+                e.op(W.f64_eq);
+                e.op(W.i32_and);
+            }
+            e.op(W.i32_and);
+        }
+    }
+    e.open(W.@"if", W.void_t);
+    // Conversions of the proven inputs are exact. Track their binary32
+    // values, only materialising the architectural width on the last write.
+    var values: [32]?RangeValue = @splat(null);
+    for (run[0..count], 0..) |f, i| {
+        const dbl = f.h == 1;
+        const n = RangeValue.source(&values, f.n, dbl);
+        if (f.kind == .fcvt) {
+            values[f.d] = n;
+        } else {
+            n.push(e);
+            RangeValue.source(&values, f.m, dbl).push(e);
+            e.op(if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
+            const local = cm.l_u + @as(u32, @intCast(i));
+            popF(e, local, false);
+            values[f.d] = .{ .scratch = local };
+        }
+    }
+    // Stage all results before writing back an original input register.
+    var outputs = writes;
+    while (outputs != 0) : (outputs &= outputs - 1) {
+        const d = @ctz(outputs);
+        values[d].?.push(e);
+        if ((doubles >> @intCast(d)) & 1 != 0) {
+            e.op(Fo.f64_promote);
+            e.op(Fo.i64_reinterpret);
+        } else {
+            e.op(Fo.i32_reinterpret);
+            e.op(W.i64_ext_u);
+        }
+    }
+    while (writes != 0) {
+        const d: u5 = @intCast(31 - @clz(writes));
+        cm.setScalar(e, vlo(d));
+        writes &= ~(@as(u32, 1) << d);
+    }
+    e.op(W.@"else");
+    for (run[0..count], 0..) |f, i| {
+        var next = at;
+        next.k += i;
+        next.pc +%= 4 * i;
+        fpFast(e, f, next);
+    }
+    e.close();
+    return true;
 }
 
 /// FADD, FSUB, FMUL, FDIV, FSQRT, FMAX/FMIN(NM), FMADD/FMSUB/FNMADD/FNMSUB,
