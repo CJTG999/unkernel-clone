@@ -901,6 +901,9 @@ fn addMember(rg: *Region, i: u32) void {
 ///                               translated prefix): reset per-member state
 ///   helperCount(e, use) u32     helper functions the module needs (type
 ///                               1, after f; the core adds an i32 global)
+///   helperParams(e) (optional)  type 1's i64 parameter count (default 3)
+///   warmHelpers(e) (optional)   warm helpers from f(cpu = 0), without
+///                               accessing CPU or guest memory
 ///   locals(e, region)           the local declarations after the params
 ///   prologue(e, use), epilogue(e, use)
 ///                               load / write back the registers (the core
@@ -918,16 +921,16 @@ fn addMember(rg: *Region, i: u32) void {
 ///   indirect(last) bool         statistics: an indirect-jump terminator
 ///   poll(e)                     push an i32, nonzero: stop at this block
 ///                               or member start (interrupt pending, ...)
-///   sync(e)                     before every branch that leaves the
-///                               current straight-line code (an exit, a
-///                               member transfer, a back edge): make
-///                               ISA state that lives in emit-time
-///                               knowledge (lazy flags) architectural in
-///                               its locals, on that path only
+///   sync(e)                     make lazy ISA state architectural in its
+///                               locals before an exit, hand-back or failed
+///                               check, on that path only; also the default
+///                               for member transfers and back edges
+///   syncTransfer(e) (optional)  preserve ISA state in runtime locals before
+///                               another member's checked entry
 ///   syncHead(e) (optional)      instead of sync before a branch back to the
 ///                               start of the block or member being emitted
-///                               (a loop head): may skip state that is dead
-///                               there
+///                               (a loop head): may skip state overwritten
+///                               before any possible fault, hand-back or use
 pub fn Jit(comptime I: type) type {
     return struct {
         const Op = I.Op;
@@ -956,6 +959,8 @@ pub fn Jit(comptime I: type) type {
             top: u32 = 0,
             /// Emitting the members of a region (see `emitMembers`).
             rg: ?*Region = null,
+            /// A complete plain self-loop, rather than a region or prefix.
+            self_loop: bool = false,
             /// The ISA's emission state.
             x: I.EmitExt = .{},
             /// Statistics: which kind of site the next `I.sync` serves
@@ -1236,7 +1241,7 @@ pub fn Jit(comptime I: type) type {
                 }
                 if ((rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
                 e.site = 2;
-                I.sync(e);
+                if (@hasDecl(I, "syncTransfer")) I.syncTransfer(e) else I.sync(e);
                 if (t > rg.cur) {
                     // Later checked entries are still enclosed by their
                     // dispatch blocks. Exit that block directly, preserving
@@ -1578,7 +1583,7 @@ pub fn Jit(comptime I: type) type {
             const self_loop = rg == null and full and I.selfLoop(all[all.len - 1], b);
 
             const caps = cpu.priv.jit.caps;
-            var e: Emit = .{ .buf = &cpu.priv.jit.buf, .mem32 = caps & cap_mem32 != 0, .shared = caps & cap_shared != 0, .table = caps & cap_table != 0, .simd = caps & cap_simd != 0 };
+            var e: Emit = .{ .buf = &cpu.priv.jit.buf, .mem32 = caps & cap_mem32 != 0, .shared = caps & cap_shared != 0, .table = caps & cap_table != 0, .simd = caps & cap_simd != 0, .self_loop = self_loop };
             e.rg = rg;
             // b's per-member state (a region's members set their own).
             I.beginMember(&e, all[0..u]);
@@ -1591,9 +1596,12 @@ pub fn Jit(comptime I: type) type {
             const nfn: u32 = 1 + I.helperCount(&e, use);
 
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
-            // type 0: (i64 i64 i64 i64) -> i64 (f); type 1: (i64 i64 i64) -> i64 (the helpers)
-            e.ops(&.{ 0x01, 0x10, 0x02, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
-            e.ops(&.{ 0x60, 0x03, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            // Type 0 is f and table calls. Type 1 is the ISA's all-i64 helper signature.
+            const helper_params: u8 = if (@hasDecl(I, "helperParams")) I.helperParams(&e) else 3;
+            e.ops(&.{ 0x01, 13 + helper_params, 0x02, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            e.ops(&.{ 0x60, helper_params });
+            for (0..helper_params) |_| e.op(W.i64_t);
+            e.ops(&.{ 0x01, W.i64_t });
             // import env.memory: memory64 (flags 4) or memory32, min 0; a shared
             // memory (flags | 3) needs a maximum, which an import matches when the
             // memory's is not larger: 65536 pages (4 GiB) for memory32, 262144
@@ -1625,13 +1633,15 @@ pub fn Jit(comptime I: type) type {
             const body = e.reserve();
             I.locals(&e, rg != null);
 
-            // cpu == 0 (never from `run`): return at once. The host calls f so
-            // inside kw_host_jit_compile, so that an engine that compiles a
+            // cpu == 0 (never from `run`): warm helpers and return without
+            // memory accesses. The host calls f inside kw_host_jit_compile,
+            // so that an engine that compiles a
             // function only at its first call (V8) does it there, inside the
             // jit_busy window, instead of in `run`'s first call (kw_emu.h).
             e.get(l_cpu);
             e.op(W.i64_eqz);
             e.open(W.@"if", W.void_t);
+            if (@hasDecl(I, "warmHelpers")) I.warmHelpers(&e);
             e.k64(0);
             e.op(W.@"return");
             e.close();

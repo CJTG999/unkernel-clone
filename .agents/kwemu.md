@@ -257,9 +257,12 @@ from.
   be 40% of module bytes in apk (riscv64 guest).
 - **Register file.** The prologue loads the union of the registers any
   member uses (the ISA's `blockUse`), the single epilogue writes back the
-  union of those written. ISA state kept as emit-time knowledge (A64:
-  lazy NZCV) is made architectural before every branch that leaves
-  straight-line code (`sync`).
+  union of those written. A64 makes emit-time lazy NZCV architectural
+  before leaving straight-line code (`sync`). x86 can carry arithmetic
+  operands and a mode in private Wasm locals across member and loop
+  transfers (`syncTransfer` and `syncHead`). Every failed check, fault,
+  hand-back and module exit materializes complete flags. Deferred state
+  never crosses a module boundary or changes the CPU layout.
 - **Invalidation.** A re-decoded member loses only its own home state
   (`dropMember`); its copies elsewhere fail the op check from then on. A
   region is freed when its last home member goes, when the clock evicts
@@ -324,9 +327,10 @@ its own thread, on one shared memory. The JIT is per CPU:
   exchange: either the flusher saw the window closed and waits as before,
   or kwemu sees the mark, flushes everything and `run` looks the block up
   again (`Go.again`, also after a grow). V8 compiles a wasm function at its
-  first call: every module starts with `if (cpu == 0) return 0`, and the
-  host calls `f(0, 0, 0, 0)` inside the import (`flags` bit 0), so that
-  compile is in the window too. Before gathering, kwemu takes an interrupt
+  first call: the host calls `f(0, 0, 0, 0)` inside the import (`flags`
+  bit 0). That path warms any helpers requiring first-call compilation
+  and returns zero without accessing CPU or guest memory, keeping their
+  compilation in the window too. Before gathering, kwemu takes an interrupt
   already pending (an IPI whose sender waits), and the block compiles at
   its next pass. Still waited for: an IPI raised in the ~1-2 µs between a
   flusher's read of `jit_busy` and its IPI; IPIs that are not TLB flushes;

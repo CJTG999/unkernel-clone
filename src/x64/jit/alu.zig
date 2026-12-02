@@ -34,7 +34,7 @@ pub const kinds = [_]H{
     .bit_r,
 };
 
-pub const FlagKind = enum { exact, add8, add16, add32, add64, sub8, sub16, sub32, sub64, logic8, logic16, logic32, logic64, shift8, shift16 };
+pub const FlagKind = enum { exact, add8, add16, add32, add64, sub8, sub16, sub32, sub64, logic8, logic16, logic32, logic64, shift8, shift16, dynamic };
 
 fn flagSize(kind: FlagKind) u8 {
     return switch (kind) {
@@ -197,7 +197,9 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                 .bswap, .shlx, .shrx, .sarx, .rorx => true,
                 else => false,
             },
-            .vec_op => e.simd,
+            // A later generic op can change MXCSR before the next pass.
+            // A vector guard before the overwrite still needs old flags.
+            .vec_op => false,
             else => false,
         };
         if (!safe) break;
@@ -215,36 +217,47 @@ fn writesAll6(o: Op) bool {
 }
 
 pub fn sync(e: *Emit) void {
-    const k = e.x.alu.kind;
+    if (e.x.alu.kind == .exact) {
+        if (e.x.flags.enabled) jit.flags.clear(e);
+        return;
+    }
+    if (e.x.alu.kind == .dynamic) return jit.flags.materialise(e);
+    emitFlagValue(e, e.x.alu.kind, e.x.alu.cf_kept, .{ cm.l_rflags, l_lhs, l_rhs, l_res });
+    if (e.x.flags.enabled) jit.flags.clear(e);
+}
+
+pub fn emitFlagValue(e: *Emit, kind: FlagKind, cf_kept: bool, locals_: [4]u32) void {
+    const k = kind;
+    std.debug.assert(k != .dynamic);
     if (k == .exact) return;
-    e.get(cm.l_rflags);
+    e.get(locals_[0]);
     // Narrow immediate shifts already hold CF and OF in rflags; only
     // parity, auxiliary carry, zero and sign remain deferred.
-    e.k64(if (k == .shift8 or k == .shift16) mask_4flags else if (e.x.alu.cf_kept) mask_5flags else mask_6flags);
+    e.k64(if (k == .shift8 or k == .shift16) mask_4flags else if (cf_kept) mask_5flags else mask_6flags);
     e.op(W.i64_and);
 
-    if (!e.x.alu.cf_kept) {
+    if (!cf_kept) {
         switch (k) {
             .add8, .add16, .add32, .add64 => {
-                e.get(l_res);
-                e.get(l_lhs);
+                e.get(locals_[3]);
+                e.get(locals_[1]);
                 e.op(W.i64_lt_u);
                 e.op(W.i64_ext_u);
                 e.op(W.i64_or);
             },
             .sub8, .sub16, .sub32, .sub64 => {
-                e.get(l_lhs);
-                e.get(l_rhs);
+                e.get(locals_[1]);
+                e.get(locals_[2]);
                 e.op(W.i64_lt_u);
                 e.op(W.i64_ext_u);
                 e.op(W.i64_or);
             },
-            .logic8, .logic16, .logic32, .logic64, .exact => {},
+            .logic8, .logic16, .logic32, .logic64, .exact, .dynamic => {},
             .shift8, .shift16 => unreachable, // CF is always kept for these kinds
         }
     }
 
-    e.get(l_res);
+    e.get(locals_[3]);
     e.k64(0xff);
     e.op(W.i64_and);
     e.op(W.i64_popcnt);
@@ -258,19 +271,19 @@ pub fn sync(e: *Emit) void {
 
     switch (k) {
         .add8, .add16, .add32, .add64, .sub8, .sub16, .sub32, .sub64 => {
-            e.get(l_lhs);
-            e.get(l_rhs);
+            e.get(locals_[1]);
+            e.get(locals_[2]);
             e.op(W.i64_xor);
-            e.get(l_res);
+            e.get(locals_[3]);
             e.op(W.i64_xor);
             e.k64(0x10);
             e.op(W.i64_and);
             e.op(W.i64_or);
         },
-        .logic8, .logic16, .logic32, .logic64, .shift8, .shift16, .exact => {},
+        .logic8, .logic16, .logic32, .logic64, .shift8, .shift16, .exact, .dynamic => {},
     }
 
-    e.get(l_res);
+    e.get(locals_[3]);
     e.op(W.i64_eqz);
     e.op(W.i64_ext_u);
     e.k64(6);
@@ -278,7 +291,7 @@ pub fn sync(e: *Emit) void {
     e.op(W.i64_or);
 
     const size = flagSize(k);
-    e.get(l_res);
+    e.get(locals_[3]);
     e.k64(size - 8);
     e.op(W.i64_shr_u);
     e.k64(0x80);
@@ -287,11 +300,11 @@ pub fn sync(e: *Emit) void {
 
     switch (k) {
         .add8, .add16, .add32, .add64 => {
-            e.get(l_lhs);
-            e.get(l_res);
+            e.get(locals_[1]);
+            e.get(locals_[3]);
             e.op(W.i64_xor);
-            e.get(l_rhs);
-            e.get(l_res);
+            e.get(locals_[2]);
+            e.get(locals_[3]);
             e.op(W.i64_xor);
             e.op(W.i64_and);
             if (size == 8) {
@@ -306,11 +319,11 @@ pub fn sync(e: *Emit) void {
             e.op(W.i64_or);
         },
         .sub8, .sub16, .sub32, .sub64 => {
-            e.get(l_lhs);
-            e.get(l_rhs);
+            e.get(locals_[1]);
+            e.get(locals_[2]);
             e.op(W.i64_xor);
-            e.get(l_lhs);
-            e.get(l_res);
+            e.get(locals_[1]);
+            e.get(locals_[3]);
             e.op(W.i64_xor);
             e.op(W.i64_and);
             if (size == 8) {
@@ -324,10 +337,10 @@ pub fn sync(e: *Emit) void {
             e.op(W.i64_and);
             e.op(W.i64_or);
         },
-        .logic8, .logic16, .logic32, .logic64, .shift8, .shift16, .exact => {},
+        .logic8, .logic16, .logic32, .logic64, .shift8, .shift16, .exact, .dynamic => {},
     }
 
-    e.set(cm.l_rflags);
+    e.set(locals_[0]);
 }
 
 pub fn syncHead(e: *Emit) void {
@@ -343,6 +356,14 @@ pub fn exactNow(e: *Emit) void {
 
 fn pushCf(e: *Emit) void {
     const k = e.x.alu.kind;
+    if (k == .dynamic) {
+        sync(e);
+        e.get(cm.l_rflags);
+        e.k64(1);
+        e.op(W.i64_and);
+        e.op(W.i32_wrap);
+        return;
+    }
     if (k == .exact or e.x.alu.cf_kept) {
         e.get(cm.l_rflags);
         e.k64(1);
@@ -363,7 +384,7 @@ fn pushCf(e: *Emit) void {
         },
         .logic8, .logic16, .logic32, .logic64 => e.k32(0),
         .shift8, .shift16 => unreachable, // handled by cf_kept above
-        .exact => unreachable,
+        .exact, .dynamic => unreachable,
     }
 }
 
@@ -371,6 +392,11 @@ pub fn cond(e: *Emit, cc: u4) void {
     const k = e.x.alu.kind;
     const size = flagSize(k);
     const is_sub = k == .sub8 or k == .sub16 or k == .sub32 or k == .sub64;
+    if (k == .dynamic) {
+        sync(e);
+        exactCond(e, cc);
+        return;
+    }
     if (k == .exact) {
         exactCond(e, cc);
         return;

@@ -4350,3 +4350,340 @@ test "x64 jit: every forward member retains checked-entry guards and exact state
         try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
     }
 }
+test "x64 jit: deferred flags cross preserving members before every consumer" {
+    const producers = [_]struct { code: []const u8, only64: bool = false }{
+        .{ .code = &.{0x90} }, // An architectural incoming value, mode zero.
+        .{ .code = &.{ 0x80, 0xc3, 1 } },
+        .{ .code = &.{ 0x66, 0x83, 0xc3, 1 } },
+        .{ .code = &.{ 0x83, 0xc3, 1 } },
+        .{ .code = &.{ 0x48, 0x83, 0xc3, 1 }, .only64 = true },
+        .{ .code = &.{ 0x80, 0xeb, 1 } },
+        .{ .code = &.{ 0x66, 0x83, 0xeb, 1 } },
+        .{ .code = &.{ 0x83, 0xeb, 1 } },
+        .{ .code = &.{ 0x48, 0x83, 0xeb, 1 }, .only64 = true },
+        .{ .code = &.{ 0x84, 0xdb } },
+        .{ .code = &.{ 0x66, 0x85, 0xdb } },
+        .{ .code = &.{ 0x85, 0xdb } },
+        .{ .code = &.{ 0x48, 0x85, 0xdb }, .only64 = true },
+        .{ .code = &.{ 0x80, 0xd3, 1 } },
+        .{ .code = &.{ 0x66, 0x83, 0xd3, 1 } },
+        .{ .code = &.{ 0x83, 0xd3, 1 } },
+        .{ .code = &.{ 0x48, 0x83, 0xd3, 1 }, .only64 = true },
+        .{ .code = &.{ 0x80, 0xdb, 1 } },
+        .{ .code = &.{ 0x66, 0x83, 0xdb, 1 } },
+        .{ .code = &.{ 0x83, 0xdb, 1 } },
+        .{ .code = &.{ 0x48, 0x83, 0xdb, 1 }, .only64 = true },
+        .{ .code = &.{ 0xd0, 0xe3 } },
+        .{ .code = &.{ 0x66, 0xd1, 0xe3 } },
+        .{ .code = &.{ 0xd1, 0xe3 } },
+        .{ .code = &.{ 0x48, 0xd1, 0xe3 }, .only64 = true },
+        .{ .code = &.{ 0xd3, 0xe3 } }, // A zero or variable count can leave exact flags.
+        .{ .code = &.{ 0xff, 0xc3 } },
+        .{ .code = &.{ 0x48, 0xff, 0xc3 }, .only64 = true },
+        .{ .code = &.{ 0xff, 0xcb } },
+        .{ .code = &.{ 0x48, 0xff, 0xcb }, .only64 = true },
+    };
+    const others = [_][]const u8{
+        &.{0x90},         &.{ 0x83, 0xd2, 0 },    &.{ 0x83, 0xda, 0 }, &.{ 0xff, 0xc3 },
+        &.{ 0xd1, 0xc3 }, &.{ 0x0f, 0xaf, 0xd3 }, &.{ 0xd3, 0xe3 },
+    };
+    const values = [_]u64{ 0, 1, 0xf, 0x7f, 0xff, 0x7fff, 0xffff, 0x7fff_ffff, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff };
+    for ([_]bool{ false, true }) |compat| for (producers) |producer| for (0..32 + others.len) |consumer| {
+        if (compat and producer.only64) continue;
+        var source: [16]u8 = undefined;
+        @memcpy(source[0..producer.code.len], producer.code);
+        source[producer.code.len..][0..2].* = .{ 0xff, 0xe0 }; // JMP AX
+        var third: [16]u8 = undefined;
+        var n: usize = 0;
+        if (consumer < 16) {
+            third[0..3].* = .{ 0x0f, 0x90 + @as(u8, @intCast(consumer)), 0xc1 }; // SETcc CL
+            n = 3;
+        } else if (consumer < 32) {
+            third[0..3].* = .{ 0x0f, 0x40 + @as(u8, @intCast(consumer - 16)), 0xd3 }; // CMOVcc EDX, EBX
+            n = 3;
+        } else {
+            const code = others[consumer - 32];
+            @memcpy(third[0..code.len], code);
+            n = code.len;
+        }
+        third[n..][0..7].* = .{ 0xbd, 0x00, 0x04, 0x01, 0, 0xff, 0xe5 };
+        n += 7;
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, source[0 .. producer.code.len + 2]);
+            m.code(0x10100, &.{ 0x8b, 0x16, 0xbd, 0, 2, 1, 0, 0xff, 0xe5 });
+            // ADDSD has a conditional MXCSR hand-back guard even for an
+            // exact result, and writes vector temporaries without flags.
+            m.code(0x10200, &.{ 0xf2, 0x0f, 0x58, 0xc1, 0xbd, 0, 3, 1, 0, 0xff, 0xe5 });
+            m.code(0x10300, third[0..n]);
+            m.code(0x10400, &.{ 0x9c, 0x5d, 0xcc });
+            _ = m.mapPage(0x30000, PTE_R | PTE_W);
+            _ = m.mapPage(0x40000, PTE_R | PTE_W);
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        var blocks: [5]*kwemu.Block = undefined;
+        for (&blocks, 0..) |*block, i| block.* = try ms[0].cpu.lookupIn(tier.Blocks, (0x10000 + 256 * i) | key);
+        for (values, 0..) |value, vi| for ([_]u64{ 0, 1 }) |cf| {
+            // Test every boundary once per producer/consumer, plus every
+            // edge and incoming CF through the complete chain.
+            const rounds: usize = if (vi == 0 and cf == 0) 17 else 1;
+            for (0..rounds) |round| {
+                const budget: u64 = if (round == 0) 128 else round;
+                for (&ms) |*m| {
+                    moveTestRegs(&m.regs);
+                    m.regs.rip = 0x10000;
+                    m.regs.rflags = (m.regs.rflags & ~@as(u64, 1)) | cf;
+                    m.regs.gpr[state.RAX] = 0x10100;
+                    m.regs.gpr[state.RBX] = value;
+                    m.regs.gpr[state.RCX] = value & 63;
+                    m.regs.gpr[state.RSI] = 0x30000;
+                    m.regs.gpr[state.RSP] = 0x40800;
+                    m.regs.mxcsr = if ((vi + @as(usize, @intCast(cf))) & 1 == 0) 0x1f80 else 0x1d80;
+                    m.regs.ymm[0][0] = 0x3ff0_0000_0000_0000;
+                    m.regs.ymm[1][0] = 0x3ff0_0000_0000_0000;
+                    m.cpu.icount = 0;
+                }
+                const actual = ms[0].run(budget);
+                try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+            }
+        };
+        if (jc.enabled) {
+            const members = ms[0].cpu.priv.jit.members[jc.slotIndex(blocks[0])];
+            for (blocks) |block| {
+                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+            }
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    };
+}
+
+test "x64 jit: deferred flags remain precise on memory, FP, stack and IRQ exits" {
+    const producers = [_][]const u8{
+        &.{ 0x83, 0xc3, 1 }, // ADD EBX, 1
+        &.{ 0x83, 0xd3, 1 }, // ADC EBX, 1: actual result includes incoming CF
+        &.{ 0x66, 0xd1, 0xe3 }, // SHL BX, 1: CF/OF already architectural
+    };
+    for ([_]bool{ false, true }) |compat| for (producers) |producer| {
+        var source: [16]u8 = undefined;
+        @memcpy(source[0..producer.len], producer);
+        source[producer.len..][0..2].* = .{ 0xff, 0xe0 };
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, source[0 .. producer.len + 2]);
+            m.code(0x10100, &.{ 0x8b, 0x16, 0xbd, 0, 2, 1, 0, 0xff, 0xe5 });
+            m.code(0x10200, &.{ 0xf2, 0x0f, 0x5e, 0xc1, 0xbd, 0, 3, 1, 0, 0xff, 0xe5 });
+            m.code(0x10300, &.{ 0x9c, 0x5d, 0xcc });
+            _ = m.mapPage(0x30000, PTE_R | PTE_W);
+            _ = m.mapPage(0x40000, PTE_R | PTE_W);
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        for (0..4) |i| _ = try ms[0].cpu.lookupIn(tier.Blocks, (0x10000 + 256 * i) | key);
+        for ([_]u64{ 0, 0x7fff_ffff, 0xffff_ffff }) |value| for ([_]u64{ 0, 1 }) |cf| for (0..4) |fault| {
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.regs.rflags = (m.regs.rflags & ~@as(u64, 1)) | cf;
+                m.regs.gpr[state.RAX] = 0x10100;
+                m.regs.gpr[state.RBX] = value;
+                m.regs.gpr[state.RSI] = if (fault == 1) 0x70000 else 0x30000;
+                m.regs.gpr[state.RSP] = if (fault == 3) 0x70000 else 0x40800;
+                m.regs.mxcsr = if (fault == 2) 0x1d80 else 0x1f80;
+                m.regs.ymm[0][0] = 0x3ff0_0000_0000_0000;
+                m.regs.ymm[1][0] = if (fault == 2) 0 else 0x3ff0_0000_0000_0000;
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(128);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(128));
+            try t.expectEqual(@as(u32, if (fault == 0) kw.KW_EV_BREAKPOINT else if (fault == 2) kw.KW_EV_FPE else kw.KW_EV_FAULT), actual);
+            const counts = [_]u64{ 11, 2, 5, 8 };
+            try t.expectEqual(counts[fault], ms[0].cpu.icount);
+            if (fault != 0) try t.expectEqual(@as(u64, if (fault == 1) 0x10100 else if (fault == 2) 0x10200 else 0x10300), ms[0].regs.rip);
+        };
+
+        // Reuse a second chain with a doorbell store between the producer
+        // and consumer. A warm store rings it inside compiled execution;
+        // the next checked entry must stop with the producer's exact flags.
+        for (&ms) |*m| {
+            m.code(0x10100, &.{ 0x89, 0x17, 0xbd, 0, 3, 1, 0, 0xff, 0xe5 });
+            m.cpu.resetCache();
+        }
+        var irq_blocks: [3]*kwemu.Block = undefined;
+        for (&irq_blocks, [_]u64{ 0x10000, 0x10100, 0x10300 }) |*block, pc| block.* = try ms[0].cpu.lookupIn(tier.Blocks, pc | key);
+        // Shared code-page marks survive earlier machines and can flag
+        // reused allocator pages. Select ordinary data frames in both
+        // machines: a code-store hand-back may poll immediately after the
+        // store, which would not exercise the following checked entry.
+        while (true) {
+            var fast = true;
+            for (&ms) |*m| {
+                try t.expect(m.next + 4096 <= m.mem.len);
+                const pa = m.frame();
+                m.slot(0x30000).* = ((pa >> 12) << 10) | PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
+                m.cpu.flushRange(0x30000, 0x31000);
+                _ = try m.cpu.storeChk(u32, 0x30000, 0);
+                m.cpu.finishSmc();
+                fast = (m.cpu.writeFast(0x30000, 4) != null) and fast;
+            }
+            if (fast) break;
+        }
+        for (&ms) |*m| m.cpu.irq_pending = @ptrCast(@alignCast(m.mapPage(0x30000, PTE_R | PTE_W).ptr));
+        for ([_]u64{ 0, 0x7fff_ffff, 0xffff_ffff }) |value| for ([_]u64{ 0, 1 }) |cf| for ([_]u64{ 0, 1 }) |ring| {
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.regs.rflags = (m.regs.rflags & ~@as(u64, 1)) | cf;
+                m.regs.gpr[state.RAX] = 0x10100;
+                m.regs.gpr[state.RBX] = value;
+                m.regs.gpr[state.RDX] = ring;
+                m.regs.gpr[state.RDI] = 0x30000;
+                m.regs.gpr[state.RSP] = 0x40800;
+                m.regs.mxcsr = 0x1f80;
+                std.mem.writeInt(u32, m.mapPage(0x30000, PTE_R | PTE_W)[0..4], 0, .little);
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(128);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(128));
+            try t.expectEqual(@as(u32, if (ring == 0) kw.KW_EV_BREAKPOINT else kw.KW_EV_INTERRUPT), actual);
+            if (ring == 1) {
+                try t.expectEqual(@as(u64, 0x10300), ms[0].regs.rip);
+                try t.expectEqual(@as(u64, 5), ms[0].cpu.icount);
+            }
+        };
+        if (jc.enabled) {
+            try t.expect(jitStats(&ms[0]).compiles != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+            const members = ms[0].cpu.priv.jit.members[jc.slotIndex(irq_blocks[0])];
+            for (irq_blocks) |block| {
+                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                if (std.mem.indexOfScalar(u16, &members, index) == null)
+                    std.debug.print("deferred IRQ region missing pc={x}, compat={}, producer={any}, members={any}\n", .{ block.pc, compat, producer, members });
+                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+            }
+        }
+    };
+}
+
+test "x64 jit: mixed deferred kinds share a helper and survive member self branches" {
+    const producers = [_][]const u8{
+        &.{0x90},
+        &.{ 0x80, 0xc3, 1 },
+        &.{ 0x66, 0x83, 0xc3, 1 },
+        &.{ 0x83, 0xc3, 1 },
+        &.{ 0x48, 0x83, 0xc3, 1 },
+        &.{ 0x80, 0xeb, 1 },
+        &.{ 0x66, 0x83, 0xeb, 1 },
+        &.{ 0x83, 0xeb, 1 },
+        &.{ 0x48, 0x83, 0xeb, 1 },
+        &.{ 0x84, 0xdb },
+        &.{ 0x66, 0x85, 0xdb },
+        &.{ 0x85, 0xdb },
+        &.{ 0x48, 0x85, 0xdb },
+        &.{ 0xd0, 0xe3 },
+        &.{ 0x66, 0xd1, 0xe3 },
+    };
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            for (producers, 0..) |producer, i| {
+                if (compat and producer[0] == 0x48) continue;
+                var code: [16]u8 = undefined;
+                @memcpy(code[0..producer.len], producer);
+                code[producer.len..][0..2].* = .{ 0xff, 0xe0 };
+                m.code(0x10000 + 64 * i, code[0 .. producer.len + 2]);
+            }
+            // A preserving load, carry/parity consumers and a carry producer.
+            // JMP AX first enters this member and then branches to itself.
+            m.code(0x10f00, &.{ 0x8b, 0x16, 0x0f, 0x92, 0xc2, 0x0f, 0x9a, 0xc6, 0x83, 0xd3, 1, 0xff, 0xe0 });
+            _ = m.mapPage(0x30000, PTE_R | PTE_W);
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        var blocks: [jc.max_members]?*kwemu.Block = @splat(null);
+        for (producers, 0..) |producer, i| {
+            if (compat and producer[0] == 0x48) continue;
+            blocks[i] = try ms[0].cpu.lookupIn(tier.Blocks, (0x10000 + 64 * i) | key);
+        }
+        blocks[producers.len] = try ms[0].cpu.lookupIn(tier.Blocks, 0x10f00 | key);
+        for (producers, 0..) |producer, i| {
+            if (compat and producer[0] == 0x48) continue;
+            for ([_]u64{ 0, 0x7f, 0xff, 0xffff, 0x7fff_ffff, 0xffff_ffff, 0xffff_ffff_ffff_ffff }) |value| for ([_]u64{ 0, 1 }) |cf| for (0..25) |round| {
+                for (&ms) |*m| {
+                    moveTestRegs(&m.regs);
+                    m.regs.rip = 0x10000 + 64 * i;
+                    m.regs.rflags = (m.regs.rflags & ~@as(u64, 1)) | cf;
+                    m.regs.gpr[state.RAX] = 0x10f00;
+                    m.regs.gpr[state.RBX] = value;
+                    m.regs.gpr[state.RSI] = 0x30000;
+                    m.cpu.icount = 0;
+                }
+                const budget: u64 = if (round == 0) 128 else round;
+                const actual = ms[0].run(budget);
+                try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+            };
+        }
+        if (jc.enabled) {
+            const members = ms[0].cpu.priv.jit.members[jc.slotIndex(blocks[0].?)];
+            for (blocks) |maybe_block| if (maybe_block) |block| {
+                const index: u16 = @intCast((@intFromPtr(block) - @intFromPtr(&ms[0].cpu.priv.blocks)) / @sizeOf(kwemu.Block) + 1);
+                try t.expect(std.mem.indexOfScalar(u16, &members, index) != null);
+            };
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    }
+}
+
+test "x64 jit: deferred loop flags survive a later MXCSR change before a head fault" {
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |overflow| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            // The first ADD overwrites flags, but the following iteration
+            // can fault before reaching it: LDMXCSR changes the FP guard
+            // after that ADD, and the last ADD leaves different flags.
+            m.code(0x10000, &.{
+                0xf2, 0x0f, 0x10, 0xc2, // MOVSD XMM0, XMM2
+                0xf2, 0x0f, 0x5e, 0xc1, // DIVSD XMM0, XMM1
+                0x83, 0xc3, 1, // ADD EBX, 1
+                0x0f, 0xae, 0x16, // LDMXCSR [SI]
+                0x66, 0x0f, 0xef, 0xc9, // PXOR XMM1, XMM1
+                0x83, 0xc2, 1, // ADD EDX, 1
+                0xeb, 0xe9, // JMP 0x10000
+            });
+            _ = m.mapPage(0x30000, PTE_R | PTE_W);
+        }
+        for ([_]bool{ false, true }) |fault| {
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RBX] = if (overflow) 0 else 0x7fff_ffff;
+                m.regs.gpr[state.RDX] = if (overflow) 0x7fff_ffff else 0;
+                m.regs.gpr[state.RSI] = 0x30000;
+                m.regs.ymm[1][0] = 0x3ff0_0000_0000_0000;
+                m.regs.ymm[2][0] = 0x3ff0_0000_0000_0000;
+                m.regs.mxcsr = 0x1f80;
+                std.mem.writeInt(u32, m.mapPage(0x30000, PTE_R | PTE_W)[0..4], if (fault) 0x1d80 else 0x1f80, .little);
+                m.cpu.icount = 0;
+            }
+            const entries: u64 = if (jc.enabled) jitStats(&ms[0]).entries else 0;
+            const budget: u64 = if (fault) 128 else 42;
+            const actual = ms[0].run(budget);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+            try t.expectEqual(@as(u32, if (fault) kw.KW_EV_FPE else kw.KW_EV_BUDGET), actual);
+            try t.expectEqual(@as(u64, if (fault) 8 else 42), ms[0].cpu.icount);
+            try t.expectEqual(@as(u64, if (fault) 0x10004 else 0x10000), ms[0].regs.rip);
+            // The first division must run compiled and take the back edge;
+            // an initially exceptional operand would hand back too early.
+            if (fault and jc.enabled) try t.expectEqual(entries + 1, jitStats(&ms[0]).entries);
+        }
+        if (jc.enabled) {
+            const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+            const block = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+            try t.expect(emit_mod.C.selfLoop(ms[0].cpu, block));
+            try t.expect(jitStats(&ms[0]).entries != 0);
+            try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
+        }
+    };
+}

@@ -14,6 +14,7 @@ const H = O.H;
 const W = jc.W;
 
 pub const alu = @import("alu.zig");
+pub const flags = @import("flags.zig");
 pub const mem = @import("mem.zig");
 pub const branch = @import("branch.zig");
 pub const vec = @import("vec.zig");
@@ -76,6 +77,7 @@ pub const EmitExt = struct {
     is_compat: bool = false,
     raw_off: u16 = 0,
     alu: alu.Ext = .{},
+    flags: flags.Ext = .{},
     mem: mem.Ext = .{},
     branch: branch.Ext = .{},
     vec: vec.Ext = .{},
@@ -132,6 +134,7 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     e.x.raw_off +%= o.len;
 
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
+    if (k == 0 and self_loop and e.x.flags.enabled) e.x.alu.kind = .dynamic;
     const is_simd_op = o.h == .load_v or o.h == .store_v or o.h == .vec_op;
     const fam = family(o.h);
     if (fam == .none or (is_simd_op and !e.simd)) {
@@ -289,6 +292,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     mem.beginMember(e, o);
     branch.beginMember(e, o);
     vec.beginMember(e, o);
+    if (e.rg != null and e.x.flags.enabled) e.x.alu.kind = .dynamic;
 }
 
 pub fn sync(e: *Emit) void {
@@ -315,15 +319,35 @@ pub fn syncExact(e: *Emit) void {
 
 pub fn syncHead(e: *Emit) void {
     if (e.x.stale) reload(e);
-    alu.syncHead(e);
+    if (e.x.flags.enabled) {
+        if (!e.x.alu.head_dead) flags.deferState(e);
+    } else alu.syncHead(e);
+    mem.sync(e);
+    branch.sync(e);
+    vec.sync(e);
+}
+
+pub fn syncTransfer(e: *Emit) void {
+    if (e.x.stale) reload(e);
+    flags.deferState(e);
     mem.sync(e);
     branch.sync(e);
     vec.sync(e);
 }
 
 pub fn helperCount(e: *Emit, use: Use) u32 {
-    _ = .{ e, use };
-    return 0;
+    // Plain exits are exact. Only regions and loops with live incoming
+    // flags need a runtime representation and recovery helper.
+    e.x.flags.enabled = use.flags_write and (e.rg != null or (e.self_loop and !e.x.alu.head_dead));
+    return @intFromBool(e.x.flags.enabled);
+}
+
+pub fn helperParams(e: *const Emit) u8 {
+    return if (e.x.flags.enabled) 5 else 3;
+}
+
+pub fn warmHelpers(e: *Emit) void {
+    flags.warm(e);
 }
 
 pub fn locals(e: *Emit, region: bool) void {
@@ -350,10 +374,14 @@ pub fn emitHelpers(e: *Emit) void {
     if (!e.ok) return;
     const first = jc.l_jl + 1;
     const end = @max(e.top + 1, jc.l_jl + 2);
-    if (!e.simd) return patchCount(e, e.x.locals_at, end - first);
-    patchCount(e, e.x.locals_at, @min(end, cm.l_vlo_base) - first);
-    patchCount(e, e.x.locals_at + 6, std.math.clamp(end, cm.l_vlo_base, cm.l_w) - cm.l_vlo_base);
-    patchCount(e, e.x.locals_at + 12, @max(end, cm.l_w) - cm.l_w);
+    if (!e.simd) {
+        patchCount(e, e.x.locals_at, end - first);
+    } else {
+        patchCount(e, e.x.locals_at, @min(end, cm.l_vlo_base) - first);
+        patchCount(e, e.x.locals_at + 6, std.math.clamp(end, cm.l_vlo_base, cm.l_w) - cm.l_vlo_base);
+        patchCount(e, e.x.locals_at + 12, @max(end, cm.l_w) - cm.l_w);
+    }
+    flags.emitHelper(e);
 }
 
 fn load(e: *Emit, opc: u8, alignment: u8, byte_off: u64, l: u32) void {

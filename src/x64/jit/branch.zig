@@ -98,6 +98,14 @@ fn checkFixedTarget(e: *Emit, at: At, target: u64) void {
     if (!e.x.is_compat and !state.canonical(target)) e.handBack(at.k, at.pc);
 }
 
+fn directExit(e: *Emit, pc: u64) void {
+    if (e.rg == null) return e.exit(pc, jc.code_done);
+    e.k64(pc);
+    e.set(cm.l_npc);
+    e.k64(jc.code_done);
+    e.set(cm.l_code);
+}
+
 pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .jcc_side => {
@@ -129,7 +137,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.close();
                 e.exit(fall_key, jc.code_done);
             } else {
-                jit.syncExact(e);
+                if (e.rg == null) jit.syncExact(e);
                 e.k64(tgt_key);
                 e.k64(fall_key);
                 alu.cond(e, @truncate(o.d));
@@ -145,8 +153,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (at.self_loop) {
                 e.backEdge(at.b);
             } else {
-                jit.syncExact(e);
-                e.exit(tgt_key, jc.code_done);
+                if (e.rg == null) jit.syncExact(e);
+                directExit(e, tgt_key);
             }
         },
         .call_f => {
@@ -165,13 +173,13 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (at.self_loop) {
                 e.backEdge(at.b);
             } else {
-                jit.syncExact(e);
-                e.exit(tgt_key, jc.code_done);
+                if (e.rg == null) jit.syncExact(e);
+                directExit(e, tgt_key);
             }
         },
         .ret_op => {
             const step: u64 = o.sz >> 3;
-            jit.syncExact(e);
+            if (e.rg == null) jit.syncExact(e);
             mem.emitStackVa(e, 0);
             mem.segmentCheck(e, at, 3, step, false);
             mem.alignmentCheck(e, at, step);
@@ -188,7 +196,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.set(cm.l_code);
         },
         .jmp_r, .jmp_m => {
-            jit.syncExact(e);
+            if (e.rg == null) jit.syncExact(e);
             if (o.h == .jmp_m) mem.loadScalar(e, o, at, o.sz >> 3) else e.get(cm.localGpr(o.d));
             if (isCompatBlock(at.b)) {
                 e.k64(0xffff_ffff);
@@ -223,7 +231,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
 
             mem.advanceStack(e, -@as(i64, @intCast(step)));
 
-            jit.syncExact(e);
+            if (e.rg == null) jit.syncExact(e);
             e.get(cm.l_t);
             e.set(cm.l_npc);
             checkTarget(e, at, cm.l_npc);
@@ -270,6 +278,10 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
         .ret_op, .jmp_r, .call_r, .jmp_m, .call_m => for (0..rg.n) |t| e.targetIf(rg, t),
         else => {},
     }
+    // Member targets above preserve deferred flags. An unmatched target
+    // returns to run, which must see the complete architectural state.
+    e.site = 0;
+    jit.sync(e);
 }
 
 pub fn indirect(last: Op) bool {

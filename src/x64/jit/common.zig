@@ -19,11 +19,15 @@ pub const l_t: u32 = 13;
 pub const n_t = 8;
 pub const l_alu: u32 = 21;
 pub const n_alu = 5;
-pub const l_mem: u32 = 26;
+pub const l_flag_kind: u32 = l_alu + n_alu;
+pub const l_flag_lhs: u32 = l_flag_kind + 1;
+pub const l_flag_rhs: u32 = l_flag_lhs + 1;
+pub const l_flag_res: u32 = l_flag_rhs + 1;
+pub const l_mem: u32 = l_flag_res + 1;
 pub const n_mem = 4;
-pub const l_xbase: u32 = 30;
-pub const l_fsbase: u32 = 46;
-pub const l_u: u32 = 47;
+pub const l_xbase: u32 = l_mem + n_mem;
+pub const l_fsbase: u32 = l_xbase + 16;
+pub const l_u: u32 = l_fsbase + 1;
 pub const n_u = 8;
 pub const l_vlo_base: u32 = l_u + n_u;
 pub const l_vhi_base: u32 = l_vlo_base + 16;
@@ -37,7 +41,7 @@ pub const n_locals_simd: u32 = l_mxcsr + 1;
 
 comptime {
     std.debug.assert(l_region + jc.n_region_locals == l_rflags);
-    std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_mem and l_mem + n_mem == l_xbase);
+    std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_flag_kind and l_flag_res + 1 == l_mem and l_mem + n_mem == l_xbase);
     std.debug.assert(l_xbase + 16 == l_fsbase and l_fsbase + 1 == l_u);
 }
 

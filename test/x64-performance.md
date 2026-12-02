@@ -1514,6 +1514,271 @@ boundaries while keeping every guard, fault and consumer exact. They do
 not demonstrate a speedup, and no deferred execution path is accepted
 on the strength of these counts alone.
 
+## Deferred arithmetic state across members
+
+The x86 emitter can retain pending arithmetic flags across member and
+self-loop transfers in four private `i64` locals: mode, left operand,
+right operand and actual result. Mode zero means architectural flags;
+the low four bits otherwise identify the existing arithmetic kind, and
+bit four records an already computed carry. The compiler's `dynamic`
+kind describes an unknown incoming mode and is never encoded at runtime.
+The CPU layout, 16-byte ops, ABI, reference executor, guest memory accesses
+and memory ordering remain unchanged.
+
+A transfer saves pending operands without calculating unused flags.
+Flag-preserving operations can reuse ordinary ALU and vector temporaries
+without destroying that saved state. A later complete producer can replace
+it. A flag consumer, fault, checked-entry rejection or module exit recovers
+complete architectural flags. Unmatched regional targets synchronize before
+returning to `run`. Generic execution still receives and returns exact
+state. Existing IRQ, budget, decoded-op and generation checks and instruction
+charges remain in place; no unchecked entry is introduced.
+
+The recovery helper uses the same factored formula emitter as static flag
+synchronization. It receives flags, both operands, the actual result and
+mode. Recomputing ADC or SBB's result from just the operands would lose the
+incoming carry. Carry-preserving producers restore the architectural carry;
+narrow shifts retain their existing CF/OF treatment and masks. Only kinds
+actually saved by a module receive dispatch cases. Exact incoming mode
+skips recovery, while conditional recovery retains the compiler's dynamic
+knowledge for paths that did not take that arm.
+
+The shared core provides optional transfer, helper-signature and warmup
+hooks. Their defaults preserve AArch64's synchronization and three-argument
+helper signature; x86 uses a five-argument helper. The root/table-call ABI
+stays unchanged. The x86 helper's mode-zero path is called by `f(cpu = 0)`
+before it returns, inside `jit_busy`. It touches no CPU or guest memory.
+Warming only the root function would allow a lazy engine to compile the
+helper during real guest execution outside that window.
+
+New differentials cover every lazy kind and operand width, incoming carry,
+all conditions, partial producers, preserving loads and scalar FP guards,
+every budget boundary, precise operand/stack/FP faults, and IRQ rejection
+after a compiled store. Another group places all kinds in one module,
+enters every producer and repeatedly takes an indirect member self branch
+through carry and parity consumers. Tests require actual region membership
+and compare complete registers, memory, event metadata and retirement with
+fresh reference execution. Existing tests remain unchanged.
+
+The IRQ fixture selects ordinary writable frames through the real MMU and
+verifies `writeFast`: shared code-page marks can survive earlier test machines
+and flag allocator-reused pages. Such a store legitimately hands back and
+polls before the next checked entry. The initial fixture assumed otherwise;
+retain its failure rather than changing the expected instruction count or
+disabling code tracking. A separate initial const-pointer fixture error is
+also retained.
+
+Two deliberate controls fail with zero host compile failures in both SIMD
+settings: replacing saved ADC32 results with masked `lhs + rhs`, and treating
+pending flags as exact at a rejected checked entry. A first version of the
+mixed-kind test consumed only carry and did not catch the former, because
+carry was correctly restored. Adding parity consumption makes that control
+fail on full register comparison; retain the inadequate control's successful
+result as part of the test-development evidence.
+
+On 2026-12-02, normal and atomics x86 builds each pass 210 physical guest
+comparisons and 101 Wasm units per SIMD setting, without compile failures
+or installed-module leaks. Both AArch64 builds pass 77 oracle comparisons
+and 141 Wasm units plus one expected skip per setting, including all four
+20,000-seed JIT fuzz runs. The corresponding native executable independently
+reports 197 passes, nine skips and zero failures. The kernel matrix passes
+79/79; all four complete stack guards pass, checking 14,655 UP and 15,070
+SMP assignments. XED regenerates identical representatives and all 194,147
+dispatch checks pass; the 71,168-case physical VEX audit and unmapped-prefix
+checks retain zero mismatches. Five kernel patch checks and all four Alpine
+SSH/Python configurations pass.
+
+The complete bundle passes 156 isolated API tests with three expected skips.
+An earlier invocation used a directory lacking its Alpine image and passed
+145 tests with ten skips; retain that invocation but do not count it as full
+API verification. The corrected run uses a verified existing image without
+changing assertions, concurrency or timeouts. These correctness results do
+not establish the performance target.
+
+### Late FP control changes at a loop head
+
+A further directed case executes an exact scalar division, ADD, LDMXCSR,
+PXOR, another ADD and a self branch. The next division has a zero divisor
+and an unmasked exception. Its fault must retain the second ADD's flags,
+even though an earlier ADD overwrites flags after the head's FP operations.
+Require exactly one compiled entry, eight retired instructions and the
+precise fault PC, with complete reference-state comparison in both modes.
+
+The deferred path passes with and without SIMD. The preceding executor,
+and a separate control that blindly restores its `head_dead` skip, fail
+the SIMD case: flags `0xa96` instead of `0x202`, with zero module compile
+failures. The no-SIMD control passes because its vector prefix prevents
+that skip. A first fixture used an initially exceptional division and
+handed back before taking the compiled back edge; retain its inadequate
+negative-control result. The corrected fixture starts with exact `1 / 1`,
+then changes both MXCSR and the divisor before the next pass.
+
+The physical fault audit independently checks the defined arithmetic
+flags for both overflow directions. A bounded, flag-preserving LOOP
+prevents a missing exception from hanging that oracle. The physical CPU
+reports divide-by-zero SIGFPE, vector 19, error zero, MXCSR `0x1d84`, an
+unchanged `1.0` destination, and arithmetic flags `0x000` or `0x894` as
+determined by the last ADD. Thus the regression is a real precision gap,
+not a requirement to reproduce an incorrect old result.
+
+### Deferred-state measurements
+
+2026-12-02, the same physical host, Node and CPUs 0-7, statistics and
+profiling disabled, without overlapping builds, validation or analysis.
+All 420 samples pass output and retirement checks, with zero warnings or
+JIT failures: 264 CPU samples, twelve CoreMark harness samples, 36 focused
+application samples and 108 startup samples. Five CPU rounds rotate the
+variants after retained warmup; application controls use three rotated
+boots per kernel and the startup subset uses nine.
+
+Median CPU milliseconds, forward-entry baseline against deferred flags:
+
+| Workload | Baseline decoded | Deferred decoded | Baseline JIT | Deferred JIT |
+| --- | --- | --- | --- | --- |
+| x64 memory 2 | 66.08 | 66.22 | 13.78 | 13.19 |
+| x64 fib 34 | 839.09 | 839.15 | 119.78 | 102.90 |
+| x64 SHA 1 | 260.63 | 260.79 | 26.88 | 25.99 |
+| x64 interpreter 5 | 476.18 | 475.78 | 105.29 | 87.27 |
+| x64 FP 1 | 42.93 | 42.76 | 18.90 | 18.86 |
+| i386 memory 2 | 326.03 | 325.52 | 185.73 | 187.26 |
+| i386 fib 34 | 945.78 | 947.33 | 214.21 | 215.33 |
+| i386 SHA 1 | 349.70 | 350.02 | 122.19 | 120.44 |
+| i386 interpreter 5 | 536.52 | 534.48 | 179.56 | 183.53 |
+| i386 FP 1 | 299.09 | 299.31 | 289.09 | 290.66 |
+| x64 FP 8 | 313.24 | 313.04 | 80.58 | 78.43 |
+
+The x64 fib and interpreter times fall by 14.10% and 17.11%, while
+CoreMark's harness time changes from 1216.82 to 1189.20 ms, only 2.27%.
+Retain every i386 regression and decoded control variation. Decoded
+execution is unchanged; these small control differences are not JIT gains.
+
+The focused application sequence uses CoreMark, gzip and Python mix;
+it does not replace the full eleven-workload sequence or a new Box64 run.
+Default guest ASLR remains enabled. First/later median milliseconds:
+
+| Workload | Baseline first / later | Deferred first / later |
+| --- | --- | --- |
+| CoreMark 3000 | 1232.51 / 1134.13 | 1237.62 / 1155.49 |
+| gzip -6, 8 MiB | 763.89 / 764.48 | 761.28 / 648.94 |
+| Python mix | 9097.67 / 9288.71 | 9189.39 / 9293.48 |
+
+CoreMark and Python mix regress. Keep the correct 3372.45 ms first
+CoreMark outlier. Gzip's ranges overlap: baseline first 668.92-765.29 ms,
+deferred later 646.76-763.63 ms. Do not attribute every layout-dependent
+result to flag deferral or substitute the lower gzip median for a uniform
+application improvement.
+
+The separate startup sequence contains only these three workloads:
+
+| Workload | Baseline first / later | Deferred first / later |
+| --- | --- | --- |
+| Python startup | 247.26 / 242.93 | 246.43 / 243.87 |
+| dash spawning 40 true | 96.34 / 90.29 | 95.88 / 91.01 |
+| Node 24 startup | 442.40 / 396.60 | 432.33 / 410.28 |
+
+Later startup medians regress. Node's ranges remain broad and overlapping:
+baseline first/later 392.10-488.63 / 357.38-471.57 ms, deferred
+381.68-501.96 / 345.23-434.35 ms. Neither the application nor startup
+results establish uniform improvement. The overall target remains unmet;
+the final complete common-kernel Box64 comparison is still required.
+
+A separate normal-code diagnostic retains 36 correct profiled samples
+and 7,586 hash-verified original modules, totaling 111,519,584 bytes. Its
+inspector, custom names and concurrent validation exclude all timings.
+Of 3,517 captured x86 modules with a five-argument helper, 214 have an
+identity-only helper. Those modules total 1,035,496 bytes; that is not
+the helpers' combined size. This motivates the isolated helper-pruning
+control below.
+
+### Safe loop heads and necessary helpers
+
+Only a proven nonfaulting GPR prefix followed by a complete flag overwrite
+can discard incoming loop flags. Vector operations cannot establish that
+property: a later generic instruction can change MXCSR before the next pass,
+making an earlier vector guard hand back with the preceding pass's flags.
+The late-MXCSR differential above exercises that case.
+
+The selected emitter saves pending state at preserving or faulting heads,
+but skips that save at proven dead heads. It emits a recovery helper only
+when flags are written in a region or a complete plain loop with live
+incoming flags. Plain prefixes, nonloops and safe plain loops retain the
+existing static synchronization. Helpers that are emitted still receive
+their compile-window warmup. This changes no architectural storage or
+instruction semantics.
+
+2026-12-02, CPUs 0-7, statistics and profiling disabled, with no overlapping
+builds, validation or analysis. Compare the initial deferred emitter,
+safe-head saves alone, and safe-head saves with unnecessary helpers pruned.
+All 432 samples are correct and timing-eligible, with zero warnings or
+JIT failures: 198 CPU samples, eighteen CoreMark harness samples, 54 focused
+application samples and 162 startup samples. CPU rounds rotate variants;
+applications use three rotated boots and the startup subset uses nine.
+Median JIT milliseconds:
+
+| Workload | Initial deferred | Safe heads | Pruned helpers |
+| --- | --- | --- | --- |
+| x64 memory 2 | 11.93 | 12.13 | 12.07 |
+| x64 fib 34 | 102.43 | 102.68 | 102.28 |
+| x64 SHA 1 | 23.90 | 23.84 | 24.08 |
+| x64 interpreter 5 | 87.61 | 87.16 | 87.32 |
+| x64 FP 1 | 16.82 | 16.54 | 16.87 |
+| i386 memory 2 | 186.76 | 186.25 | 187.18 |
+| i386 fib 34 | 215.09 | 214.95 | 215.04 |
+| i386 SHA 1 | 120.94 | 121.08 | 120.57 |
+| i386 interpreter 5 | 182.03 | 185.81 | 178.08 |
+| i386 FP 1 | 293.50 | 292.50 | 292.01 |
+| x64 FP 8 | 79.02 | 79.24 | 79.09 |
+| CoreMark 3000 harness | 1190.90 | 1184.21 | 1185.61 |
+
+First/later application median milliseconds, with default guest ASLR:
+
+| Workload | Initial deferred | Safe heads | Pruned helpers |
+| --- | --- | --- | --- |
+| CoreMark 3000 | 1211.62 / 1159.59 | 1190.59 / 1157.79 | 1209.40 / 1124.91 |
+| gzip -6, 8 MiB | 765.15 / 759.34 | 764.63 / 763.67 | 765.45 / 764.06 |
+| Python mix | 9023.22 / 9310.06 | 9478.07 / 9341.46 | 9212.00 / 9149.44 |
+
+Retain every regression and correct outlier: safe-head Python mix first
+reaches 11629.26 ms; pruned gzip later ranges from 654.89 to 817.94 ms.
+The lower warm CoreMark and Python mix medians do not imply a uniform gain.
+Gzip and first Python mix regress with pruning.
+
+The separate startup subset retains all first/later medians:
+
+| Workload | Initial deferred | Safe heads | Pruned helpers |
+| --- | --- | --- | --- |
+| Python startup | 242.93 / 250.54 | 249.40 / 243.55 | 245.58 / 246.91 |
+| dash spawning 40 true | 95.54 / 91.14 | 96.18 / 91.08 | 97.48 / 91.33 |
+| Node 24 startup | 435.81 / 426.30 | 443.92 / 395.14 | 473.59 / 364.10 |
+
+Pruned Node first regresses while later improves; its first/later ranges
+are 399.69-515.93 / 320.86-465.97 ms, against the initial deferred emitter's
+383.28-498.56 / 372.96-447.73 ms. Retain Python first and both spawn
+regressions. Select pruning as the smaller implementation with fewer
+unnecessary helpers and improved warm CoreMark/Python medians in this run;
+it is not a universal performance winner. The full eleven-workload
+common-kernel Box64 comparison and the overall performance target remain open.
+
+The selected implementation's integration rerun passes 210 physical x86
+comparisons in each normal/atomics build and 102 Wasm units in each SIMD
+setting, including the late-MXCSR loop regression. Both AArch64 builds pass
+77 oracle comparisons and 141 Wasm units plus one expected skip in each
+SIMD setting. Each build completes its native, SIMD and no-SIMD 20,000-seed
+fuzz runs. Independently executing the corresponding extended native image
+reports 197 passes, nine skips and zero failures; retain the listener's
+misleading `failed command` line despite the successful build exit.
+
+Matching rebuilt UP/SMP kernels pass the 79-case matrix, including the new
+physical fault-frame comparisons. All four complete stack guards pass
+(14,655 UP or 15,070 SMP assignments and five programs per configuration),
+as do five patch/bundle checks and all four Alpine SSH/Python regressions.
+An isolated API run on the complete two-CPU bundle with the Alpine image
+passes 156 tests, with three optional skips and zero failures.
+The regenerated XED inventory remains identical, with 194,147 successful
+dispatch checks. The physical VEX audit retains zero mismatches across
+71,168 combinations over 139 forms, including 58,152 #UD cases and the
+1,536/6,144 unmapped-prefix checks.
+
 ## PALIGNR feature checks
 
 The reference PALIGNR case lacked a legacy SSSE3 check and a VEX.256

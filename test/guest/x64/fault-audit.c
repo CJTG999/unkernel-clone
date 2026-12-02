@@ -13,7 +13,7 @@ static volatile int caught, caught_code;
 static volatile uintptr_t caught_addr, caught_pc;
 static volatile uintptr_t caught_trap, caught_error;
 static uintptr_t expected_sp, caught_sp, caught_flags;
-static volatile uint32_t caught_csr, caught_xmm;
+static volatile uint32_t caught_csr, caught_xmm, caught_xmm_hi;
 static uint32_t control, lhs, rhs;
 static uint16_t x87_control;
 static volatile uint16_t caught_x87_sw;
@@ -38,6 +38,7 @@ static void handler(int sig, siginfo_t *info, void *context) {
     caught_error = uc->uc_mcontext.gregs[REG_ERR];
     caught_csr = fx[6]; // Architectural FXSAVE offsets: MXCSR = 24, XMM0 = 160.
     caught_xmm = fx[40];
+    caught_xmm_hi = fx[41];
     siglongjmp(restart, 1);
 }
 
@@ -70,6 +71,24 @@ __attribute__((noinline)) static void name(uintptr_t ignored) { \
         : : "m"(control), "m"(a), "m"(b) : "xmm0", "xmm1", "memory"); \
 }
 PACKED(mixed_pre, pre_a, pre_b) PACKED(mixed_post, post_a, post_b)
+
+static uint32_t loop_first, loop_last;
+static const uint32_t loop_masked = 0x1f80;
+static const uint64_t loop_one = UINT64_C(0x3ff0000000000000);
+__attribute__((noinline)) static void loop_fp_flags(uintptr_t ignored) {
+    (void)ignored;
+    /* The first division is exact. Only the second pass has both an
+     * unmasked exception and a zero divisor. LOOP preserves the last ADD's
+     * flags, and bounds the test if the expected exception is missing. */
+    __asm__ volatile(
+        "ldmxcsr %[masked]; movq %[one], %%xmm2; movapd %%xmm2, %%xmm1; "
+        "movl %[first], %%eax; movl %[last], %%edx; movl $2, %%ecx; "
+        "1: movsd %%xmm2, %%xmm0; divsd %%xmm1, %%xmm0; addl $1, %%eax; "
+        "ldmxcsr %[unmasked]; pxor %%xmm1, %%xmm1; addl $1, %%edx; loop 1b"
+        : : [masked] "m"(loop_masked), [unmasked] "m"(control),
+            [one] "m"(loop_one), [first] "m"(loop_first), [last] "m"(loop_last)
+        : "eax", "ecx", "edx", "xmm0", "xmm1", "xmm2", "cc", "memory");
+}
 #define SYSTEM(name, code) \
 __attribute__((noinline)) static void name(uintptr_t addr) { \
     __asm__ volatile(code : "+a"(addr) : : "cc", "memory"); \
@@ -162,7 +181,7 @@ static void invoke(void (*fn)(uintptr_t), uintptr_t addr) {
     caught = caught_code = 0;
     caught_addr = caught_pc = caught_flags = caught_sp = 0;
     caught_trap = caught_error = 0;
-    caught_csr = caught_xmm = 0;
+    caught_csr = caught_xmm = caught_xmm_hi = 0;
     if (!sigsetjmp(restart, 1)) fn(addr);
     uint32_t masked = 0x1f80;
     __asm__ volatile("ldmxcsr %0" : : "m"(masked));
@@ -275,6 +294,19 @@ int main(void) {
         failures += !ok;
         printf("fault-audit: %s sig=%d code=%d flags=%02x dst=%08x vector=%lu err=%lu ok=%d\n", fp[i].name,
             caught, caught_code, caught_csr & 0x3f, caught_xmm, (unsigned long)caught_trap, (unsigned long)caught_error, ok);
+    }
+    for (unsigned overflow = 0; overflow < 2; ++overflow) {
+        control = 0x1d80;
+        loop_first = overflow ? 0 : 0x7fffffff;
+        loop_last = overflow ? 0x7fffffff : 0;
+        invoke(loop_fp_flags, 0);
+        unsigned long flags = caught_flags & 0x8d5;
+        ok = caught == SIGFPE && caught_code == FPE_FLTDIV && caught_addr == caught_pc &&
+            caught_trap == 19 && caught_error == 0 && caught_csr == 0x1d84 &&
+            caught_xmm == 0 && caught_xmm_hi == 0x3ff00000 && flags == (overflow ? 0x894 : 0);
+        failures += !ok;
+        printf("fault-audit: loop-fp-flags/%u sig=%d code=%d flags=%03lx mxcsr=%04x dst=%08x%08x ok=%d\n",
+            overflow, caught, caught_code, flags, caught_csr, caught_xmm_hi, caught_xmm, ok);
     }
     const struct { const char *name; void (*fn)(uintptr_t); } system[] = {
         {"in",inport},{"out",outport},{"ins",insport},{"outs",outsport},
