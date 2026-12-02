@@ -1572,11 +1572,12 @@ __attribute__((naked)) static void kwt_valarm_handler(int sig)
 /*
  * Run with the state of *in: n round trips of one byte (write wfd, read
  * rfd) when rfd >= 0, else spin until *stop >= 5 or n loops; with sig set,
- * first send that signal to pid. The state is then stored to *out, and
+ * first send that signal to pid. With phase set, synchronise with the
+ * peer at stop twice while the registers are live. Then save to *out, and
  * FPCR, FPSR and TPIDR_EL0 are put back.
  */
 static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, long wfd, long n,
-		       volatile int *stop, long pid, long sig)
+		       volatile int *stop, long pid, long sig, volatile int *phase)
 {
 	unsigned long fpcr = MRS(fpcr), fpsr = MRS(fpsr);
 	struct {
@@ -1586,7 +1587,8 @@ static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, lo
 		volatile int *stop;
 		long pid, sig;
 		char buf[8];
-	} a = { in, out, rfd, wfd, n, stop, pid, sig, { 0 } };
+		volatile int *phase;
+	} a = { in, out, rfd, wfd, n, stop, pid, sig, { 0 }, phase };
 
 	__asm__ volatile(
 		"mov x25, %0\n\t"
@@ -1599,7 +1601,14 @@ static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, lo
 		"mov x0, x22\n\tadd x1, x25, #64\n\tmov x2, #1\n\tmov x8, %2\n\tsvc #0\n\t"
 		"mov x0, x21\n\tadd x1, x25, #64\n\tmov x2, #1\n\tmov x8, %3\n\tsvc #0\n\t"
 		"sub x23, x23, #1\n\tb 2b\n"
-		"3:\tcbz x23, 4f\n\tsub x23, x23, #1\n\tldr w0, [x24]\n\tcmp w0, #5\n\tb.lo 3b\n"
+		/* With one CPU, the first arrival must be preempted to meet
+		 * the peer at phase 1, and the second must be preempted to meet
+		 * it at phase 2. Reaching phase 3 certifies both handshakes. */
+		"3:\tldr x2, [x25, #72]\n\tcbz x2, 8f\n\tmov w1, #1\n"
+		"5:\tstlr w1, [x2]\n"
+		"6:\tldar w0, [x24]\n\tcmp w0, w1\n\tb.hs 7f\n\tsubs x23, x23, #1\n\tb.ne 6b\n\tb 4f\n"
+		"7:\tadd w1, w1, #1\n\tcmp w1, #3\n\tb.lo 5b\n\tstlr w1, [x2]\n\tb 4f\n"
+		"8:\tcbz x23, 4f\n\tsub x23, x23, #1\n\tldr w0, [x24]\n\tcmp w0, #5\n\tb.lo 8b\n"
 		"4:\t" STS("x20")
 		: : "r"(&a), "i"(SYS_kill), "i"(SYS_write), "i"(SYS_read)
 		: XCLOB, "x25", VCLOB, "cc", "memory");
@@ -1607,18 +1616,24 @@ static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, lo
 }
 
 /* A child that keeps its own state through n round trips or a spin; exit 0 if it kept it. */
-static int ustate_child(unsigned long seed, long rfd, long wfd, long n)
+static int ustate_child(unsigned long seed, long rfd, long wfd, long n, volatile int *phase, volatile int *peer)
 {
 	static struct ustate in __attribute__((aligned(16))), out __attribute__((aligned(16)));
-	static volatile int never;
 	struct rusage ru;
+	unsigned long one = 1;
+
+	if (phase && syscall(SYS_sched_setaffinity, 0, sizeof(one), &one))
+		return 1;
 
 	ustate_fill(&in, seed, FPCR_RMODE(seed & 3) | FPCR_FZ, FPSR_IXC | (seed & 7));
-	ustate_run(&in, &out, rfd, wfd, n, &never, 0, 0);
+	ustate_run(&in, &out, rfd, wfd, n, peer, 0, 0, phase);
 	if (ustate_diff(&in, &out))
 		return 1;
-	getrusage(RUSAGE_SELF, &ru);
-	return rfd < 0 && !ru.ru_nivcsw ? 2 : 0;
+	if (!phase)
+		return 0;
+	if (getrusage(RUSAGE_SELF, &ru))
+		return 1;
+	return *phase != 3 || !ru.ru_nivcsw ? 2 : 0;
 }
 
 static void vreg_checks(void)
@@ -1635,7 +1650,7 @@ static void vreg_checks(void)
 	kwt_vsig_want = &in;
 	kwt_vsig_frame_ok = 0;
 	memset(&out, 0, sizeof(out));
-	ustate_run(&in, &out, -1, -1, 0, &kwt_valarms, getpid(), SIGUSR2);
+	ustate_run(&in, &out, -1, -1, 0, &kwt_valarms, getpid(), SIGUSR2, NULL);
 	sigaction(SIGUSR2, &osa, NULL);
 	d = ustate_diff(&in, &out);
 	CHECK(kwt_vsig_frame_ok && !d && kwt_vsig_tpidr == in.tpidr,
@@ -1650,7 +1665,7 @@ static void vreg_checks(void)
 	kwt_valarms = 0;
 	in.tpidr ^= 1;
 	setitimer(ITIMER_REAL, &it, NULL);
-	ustate_run(&in, &out, -1, -1, 1L << 40, &kwt_valarms, 0, 0);
+	ustate_run(&in, &out, -1, -1, 1L << 40, &kwt_valarms, 0, 0, NULL);
 	setitimer(ITIMER_REAL, &off, NULL);
 	sigaction(SIGALRM, &osa, NULL);
 	d = ustate_diff(&in, &out);
@@ -1671,7 +1686,7 @@ static void vreg_checks(void)
 	}
 	a = fork();
 	if (a == 0)
-		_exit(ustate_child(2, p1[0], p2[1], 300));
+		_exit(ustate_child(2, p1[0], p2[1], 300, NULL, NULL));
 	b = fork();
 	if (b == 0) {
 		/* the other end: read first, so the two alternate */
@@ -1679,25 +1694,28 @@ static void vreg_checks(void)
 
 		if (read(p2[0], &c, 1) != 1 || write(p1[1], &c, 1) != 1)
 			_exit(3);
-		_exit(ustate_child(3, p2[0], p1[1], 299));
+		_exit(ustate_child(3, p2[0], p1[1], 299, NULL, NULL));
 	}
 	waitpid(a, &st1, 0);
 	waitpid(b, &st2, 0);
 	close(p1[0]), close(p1[1]), close(p2[0]), close(p2[1]);
 
-	unsigned long one = 1;
+	volatile int *phase = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (phase == MAP_FAILED) {
+		CHECK(0, "vregs: shared spin phases");
+		return;
+	}
 	a = fork();
-	if (a == 0) {
-		syscall(SYS_sched_setaffinity, 0, sizeof(one), &one);
-		_exit(ustate_child(4, -1, -1, 6000000));
-	}
+	if (a == 0)
+		_exit(ustate_child(4, -1, -1, 1L << 28, phase, phase + 1));
 	b = fork();
-	if (b == 0) {
-		syscall(SYS_sched_setaffinity, 0, sizeof(one), &one);
-		_exit(ustate_child(5, -1, -1, 6000000));
-	}
-	waitpid(a, &st3, 0);
-	waitpid(b, &st4, 0);
+	if (b == 0)
+		_exit(ustate_child(5, -1, -1, 1L << 28, phase + 1, phase));
+	if (a > 0)
+		waitpid(a, &st3, 0);
+	if (b > 0)
+		waitpid(b, &st4, 0);
+	munmap((void *)phase, 4096);
 #define ST_OK(s) (WIFEXITED(s) && !WEXITSTATUS(s))
 	CHECK(ST_OK(st1) && ST_OK(st2) && ST_OK(st3) && ST_OK(st4),
 	      "vregs: two processes with their own V0..V31, FPCR, FPSR, TPIDR_EL0: 300 pipe round trips %s/%s, "
