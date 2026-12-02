@@ -368,7 +368,7 @@ WITH RECURSIVE split(i, ext, rest) AS (
 	SELECT i + 1, substr(rest, 1, instr(rest, ' ') - 1), substr(rest, instr(rest, ' ') + 1) FROM split WHERE rest <> ''
 )
 SELECT CASE
-		WHEN ext IN ('fp', 'asimd') THEN 'floating point and SIMD'
+		WHEN ext IN ('fp', 'asimd', 'asimddp') THEN 'floating point and SIMD'
 		WHEN ext IN ('aes', 'pmull', 'sha1', 'sha2', 'sha3', 'sha512') THEN 'crypto'
 		WHEN ext = 'crc32' THEN 'checksums'
 		WHEN ext = 'atomics' THEN 'atomics (LSE)'
