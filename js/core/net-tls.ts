@@ -450,7 +450,12 @@ export function tlsIntercept(inner: NetBackend | undefined, opts: TlsInterceptOp
 					label: `${info.name}:${info.port}`,
 				});
 				replay(true);
-			}, (e: unknown) => reset(`tlsIntercept: ${(e as Error)?.message ?? e}`));
+			}).catch((e: unknown) => {
+				// choose() or a synchronous throw of the inner connect(): a reset, not an unhandled rejection.
+				const c = conn;
+				reset(`tlsIntercept: ${(e as Error)?.message ?? e}`);
+				c?.destroy();
+			});
 		}
 
 		function connectInner(): void {

@@ -678,3 +678,23 @@ test("an absolute-form request target is held to the SNI like Host: another host
 	const same = await request(br.port, { servername: "svc.test", ca, raw: "GET https://SVC.test:443/x?y HTTP/1.1\r\nHost: svc.test\r\nConnection: close\r\n\r\n" });
 	assert.equal(same.body.toString(), "hello /x GET\n");
 });
+
+test("an inner backend whose connect() throws: the guest's connection is reset, nothing escapes", async () => {
+	const ca = await caP;
+	const unhandled: unknown[] = [];
+	const onUnhandled = (e: unknown) => unhandled.push(e);
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const inner: NetBackend = { connect() { throw new Error("inner is gone"); }, lookup: async () => [] };
+		const ti = tlsIntercept(inner, { ca, install: false, intercept: ["chosen.test"], log: () => {} });
+		const ev: string[] = [];
+		const c = ti.connect({ host: "203.0.113.7", port: 443 }, { onConnect: () => ev.push("connect"), onData() {}, onEnd() {}, onDrain() {}, onClose: (e) => ev.push(`close ${e?.message}`) });
+		c.write(await clientHello({ servername: "other.test" }));
+		await until(() => ev.length === 2);
+		assert.match(ev[1]!, /^close tlsIntercept: inner is gone/);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+});
