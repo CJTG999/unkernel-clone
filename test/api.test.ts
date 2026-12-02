@@ -3375,6 +3375,46 @@ console.log(stdout.trim());
 		await assert.rejects(boot(t, { kernel: up, cpus: 2, vsock: false, restore: snapSmp, log: () => {} }), /the snapshot has 2 CPUs, this machine has 1/);
 	});
 
+	for (const { worker, name } of MODES) test(`cpus: 2 on a kernel without SMP (${name}): it boots on one CPU, and stats().cpuLimit says why`,
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const up = await WebAssembly.compile(readFileSync(kernelFile));
+		const logs: string[] = [];
+		const vm = await boot(t, { worker, kernel: up, cpus: 2, memoryMiB: 512, log: (m) => logs.push(m) });
+		assert.equal(vm.stats().cpus, 1);
+		// A Module compiled from a bundle that carries the SMP kernel, as it is: the patch was not applied.
+		assert.deepEqual(vm.stats().cpuLimit, { requested: 2, reason: hasSmpPatch ? "module-not-smp" : "kernel-not-smp" });
+		assert.equal((await vm.exec("nproc")).stdout.trim(), "1");
+		assert.ok(logs.some((l) => /this kernel is not SMP: 2 CPUs asked, it runs on one/.test(l)), logs.join("\n"));
+	});
+
+	for (const { worker, name } of MODES) test(`stats().cpus is what the guest runs on (${name}): 2 as asked; more than MAX_CPUS gives MAX_CPUS (nproc), with stats().cpuLimit${worker ? "" : ", and a snapshot records and restores that many"}`,
+		{ skip: (!hasSmpPatch && "the kernel under test carries no SMP kernel") || (!kernelHasVsock && "the kernel under test has no kwvsock") }, async (t) => {
+		const smp = smpTestKernel ?? await sdk.loadKernelModule(readFileSync(kernelFile), { smp: true });
+		const two = await boot(t, { worker, kernel: smp, cpus: 2, memoryMiB: 512, log: () => {} });
+		assert.equal(two.stats().cpus, 2);
+		assert.equal(two.stats().cpuLimit, undefined);
+		assert.equal((await two.exec("nproc")).stdout.trim(), "2");
+		await two.stop({ reason: "test" });
+
+		const asked = sdk.MAX_CPUS + 1;
+		const logs: string[] = [];
+		const vm = await boot(t, { worker, kernel: smp, cpus: asked, memoryMiB: 1024, vsock: false, log: (m) => logs.push(m) });
+		assert.equal(vm.stats().cpus, sdk.MAX_CPUS);
+		assert.deepEqual(vm.stats().cpuLimit, { requested: asked, reason: "max" });
+		assert.ok(logs.some((l) => l.includes(`${asked} CPUs asked: the SMP kernel runs on at most ${sdk.MAX_CPUS}`)), logs.join("\n"));
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		const sh = shell(vm, a);
+		assert.equal((await sh("nproc")).trim(), String(sdk.MAX_CPUS));
+		if (worker) return;
+		const snap = await vm.snapshot({ stop: true });
+		assert.equal(snap.cpus, sdk.MAX_CPUS, "the snapshot records the CPUs the guest had");
+		// Asked for as many as before: the same CPUs.
+		const vm2 = await boot(t, { kernel: smp, cpus: asked, vsock: false, restore: snap, log: () => {} });
+		assert.equal(vm2.stats().cpus, sdk.MAX_CPUS);
+		assert.equal((await shell(vm2, screen(vm2))("nproc")).trim(), String(sdk.MAX_CPUS));
+	});
+
 });
 
 describe("api: worker-mode capture from a source on this thread, after the concurrent suite", { concurrency: CONCURRENCY }, () => {

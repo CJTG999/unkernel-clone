@@ -941,17 +941,20 @@ round trip (about 2.5 ms) and guest code ran at the same speed in both
 modes. In worker mode a snapshot taken while host file systems are mounted
 needs `commit`.
 
-An SMP kernel boots on several CPUs with `cpus: 4` (at most 16, the
-kernel's limit), each CPU in a thread of its own on one shared memory. The
-bundled kernel carries the SMP kernel as a patch, which `createKernel()`
-applies when `cpus` is above 1, inline or in a worker. A kernel you pass as
-a `WebAssembly.Module` is used as it is, so compile it with
-`loadKernelModule(source, { smp: true })`; a kernel without SMP boots on one
-CPU and says so only in `log`. In browsers several CPUs need a cross-origin
-isolated page and `worker: true`, because a CPU blocks while it waits for
-another, which a page's main thread may not (without them the kernel boots
-on one CPU, again with a line in `log`); `webCpuBlocker()` says why it cannot,
-and `vm.stats().cpus` how many CPUs the kernel got.
+An SMP kernel boots on several CPUs with `cpus: 4` (at most `MAX_CPUS`,
+16, the kernel's limit), each CPU in a thread of its own on one shared
+memory. The bundled kernel carries the SMP kernel as a patch, which
+`createKernel()` applies when `cpus` is above 1, inline or in a worker. A
+kernel you pass as a `WebAssembly.Module` is used as it is, so compile it
+with `loadKernelModule(source, { smp: true })`. In browsers several CPUs
+need a cross-origin isolated page and `worker: true`, because a CPU blocks
+while it waits for another, which a page's main thread may not;
+`webCpuBlocker()` says why a page cannot. A kernel that cannot have the
+CPUs asked for (more than `MAX_CPUS`, a kernel without SMP, a thread that
+cannot start CPU threads) boots anyway, with a line in `log`:
+`vm.stats().cpus` is the number the guest runs on, and
+`vm.stats().cpuLimit` is then `{ requested, reason }`, with a reason such
+as `"max"`, `"module-not-smp"` or `"not-isolated"`.
 
 On a server, `worker: true` keeps the event loop free at no cost in speed,
 and `cpus: 4` gets most of what more CPUs give (about 3x on parallel work;

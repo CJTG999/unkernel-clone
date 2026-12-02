@@ -7,7 +7,7 @@
 // `worker: true` the kernel runs in a worker (worker-host.ts) instead.
 
 import type { BlockDevice, BlockStats } from "./block.ts";
-import type { CpuEndpoint, CpuInit } from "./cpu.ts";
+import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
 import type { JitStats, KwemuStats } from "./jit.ts";
@@ -161,10 +161,11 @@ export interface CreateKernelOptions {
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
 	 * platform that starts CPU threads (Platform.spawnCpu: Node, and browsers
 	 * where the kernel runs in a worker of a cross-origin isolated page, as
-	 * `worker: true` does). Default 1, or with `restore` the snapshot's. A UP
-	 * kernel ignores it, and so does a thread that cannot start CPUs (both
-	 * with a log line; a restore then rejects); stats().cpus says how many
-	 * it got.
+	 * `worker: true` does). Default 1, or with `restore` the snapshot's. At
+	 * most MAX_CPUS (the kernel's limit). A UP kernel ignores it, and so
+	 * does a thread that cannot start CPUs (both with a log line; a restore
+	 * then rejects); the kernel boots anyway. stats().cpus says how many it
+	 * got, and stats().cpuLimit why, when fewer than asked for.
 	 */
 	cpus?: number;
 	/**
@@ -438,8 +439,14 @@ export interface WorkerOption {
 export interface InstanceStats extends KernelStats {
 	/** Milliseconds since kernel entry. */
 	uptimeMs: number;
-	/** CPUs the kernel was offered (CreateKernelOptions.cpus, or 1 for a UP kernel or where CPU threads cannot start). */
+	/**
+	 * CPUs the guest runs on: CreateKernelOptions.cpus, at most MAX_CPUS
+	 * (the kernel's limit), or 1 for a kernel without SMP or where CPU
+	 * threads cannot start (cpuLimit says which).
+	 */
 	cpus: number;
+	/** Set when the guest got fewer CPUs than CreateKernelOptions.cpus asked for: how many were asked for, and why. */
+	cpuLimit?: CpuLimit;
 	/** Milliseconds to download and compile the kernel (0 if a Module was given). */
 	compileMs: number;
 	block: BlockStats;
@@ -480,7 +487,7 @@ export interface Platform {
 	/** Start a thread running a secondary CPU of an SMP kernel (cpu.ts, runCpu()); without it the kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/** Why spawnCpu cannot work on the kernel's thread (browsers: no cross-origin isolation, a main thread), or undefined. */
-	whyNoCpus?: () => string | undefined;
+	whyNoCpus?: () => CpuBlocker | undefined;
 	/** A relative kernel or initrd location as an absolute URL, for the worker (Node: a path -> file: URL). */
 	absoluteUrl?: (src: string) => string | undefined;
 	/** The device kinds this platform builds from specs (devices.ts). */
@@ -1055,6 +1062,7 @@ export class KernelInstance implements KernelHandle {
 			...k.stats,
 			uptimeMs: k.bootTime ? performance.now() - k.bootTime : 0,
 			cpus: k.cpus,
+			cpuLimit: k.cpuLimit && { ...k.cpuLimit },
 			compileMs: this.#compileMs,
 			block: { ...k.block.stats },
 			jit: k.jitStatsAll(),
