@@ -3,7 +3,6 @@ vendor/
 zig-out/
 node_modules/
 __pycache__/
-dist/
 web/.output/
 web/.wland-local/
 web/.vercel/
