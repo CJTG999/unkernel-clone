@@ -207,6 +207,7 @@ const v128_andnot = 0x4f;
 const v128_or = 0x50;
 const v128_xor = 0x51;
 const v128_bitselect = 0x52;
+const v128_any_true = 0x53;
 const i8x16_popcnt = 0x62;
 const i8x16_swizzle = 0x0e;
 const i8x16_lt_u = 0x26;
@@ -1544,7 +1545,9 @@ pub fn emit(e: *Emit, v: V, at: At) void {
 
 const fpcr_off = cm.off(ops.nzcv_slot) + 4;
 const fpsr_off = fpcr_off + 4;
-const fpcr_fast_mask: i32 = @bitCast(c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT));
+// FZ is not in the mask: with FPCR.FZ set the fast paths also need no
+// operand lane to be a denormal (fzOkV), and then FZ changes nothing.
+const fpcr_fast_mask: i32 = @bitCast(@as(u32, 3 << c.FPCR_RMODE_SHIFT));
 
 fn fpcrFast(e: *Emit) void {
     e.get(jc.l_x);
@@ -1570,6 +1573,55 @@ fn ixcSet(e: *Emit) void {
     e.op(W.i32_shr_u);
     e.k32(1);
     e.op(W.i32_and);
+}
+
+/// Push the v128 lane mask "lane of local l is a denormal" (S or D lanes).
+fn denormMask(e: *Emit, l: u32, dbl: bool) void {
+    if (dbl) {
+        e.get(l);
+        e.k32(1);
+        e.vop(cm.S.i64x2_shl);
+        e.set(lq + 6);
+        e.get(lq + 6);
+        e.k32(53);
+        e.vop(cm.S.i64x2_shr_u);
+        k128(e, 0, 0);
+        e.vop(cm.S.i64x2_eq);
+        e.get(lq + 6);
+        k128(e, 0, 0);
+        e.vop(cm.S.i64x2_ne);
+        e.vop(v128_and);
+    } else {
+        // (x << 1) - 1 below 2^24 - 1 (unsigned): exponent 0, not zero
+        e.get(l);
+        e.k32(1);
+        e.vop(cm.S.i32x4_shl);
+        k32x4(e, 1);
+        e.vop(cm.S.i32x4_sub);
+        k32x4(e, 0x00ff_ffff);
+        e.vop(cm.S.i32x4_lt_u);
+    }
+}
+
+/// Push the i32 "FPCR.FZ is clear, or no active lane of the operands in
+/// `ls` is a denormal" (Q = 0: lanes 0 and 1 of S lanes). One branch on FZ,
+/// so FZ = 0 code runs no operand checks.
+fn fzOkV(e: *Emit, ls: []const u32, dbl: bool, q: bool) void {
+    fzClear(e);
+    e.open(W.@"if", W.i32_t);
+    e.k32(1);
+    e.op(W.@"else");
+    for (ls, 0..) |l, i| {
+        denormMask(e, l, dbl);
+        if (i > 0) e.vop(v128_or);
+    }
+    if (!q) {
+        k128(e, ~@as(u64, 0), 0);
+        e.vop(v128_and);
+    }
+    e.vop(v128_any_true);
+    e.op(W.i32_eqz);
+    e.close();
 }
 
 /// Slow path for AdvSIMD FP: flush only the V registers `v` reads, run the
@@ -1666,6 +1718,8 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
     e.op(W.i32_and);
     ixcSet(e);
     e.op(W.i32_and);
+    fzOkV(e, &.{ a_loc, b_loc }, dbl, true);
+    e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
     cm.setVq(e, v.d, v.q);
@@ -1677,7 +1731,9 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
 fn emitFpSqrt(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const r_loc = lq + 1;
+    const a_loc = lq + 2;
     normOp(e, v, false, 0x4080_0000);
+    e.tee(a_loc);
     vop(e, v.code);
     e.set(r_loc);
     inRangeMask(e, r_loc, dbl);
@@ -1687,6 +1743,8 @@ fn emitFpSqrt(e: *Emit, v: V, at: At) void {
     fpcrFast(e);
     e.op(W.i32_and);
     ixcSet(e);
+    e.op(W.i32_and);
+    fzOkV(e, &.{a_loc}, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
@@ -1700,14 +1758,16 @@ fn emitFpMinmax(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const r_loc = lq;
     normOp(e, v, false, 0x4080_0000);
+    e.tee(lq + 1);
     normOp(e, v, true, 0x3f80_0000);
+    e.tee(lq + 2);
     vop(e, v.code);
     e.set(r_loc);
     e.get(r_loc);
     e.get(r_loc);
     e.vop(if (dbl) cm.S.f64x2_eq else cm.S.f32x4_eq);
     e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
-    fzClear(e);
+    fzOkV(e, &.{ lq + 1, lq + 2 }, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
@@ -1734,7 +1794,7 @@ fn emitFpCmp(e: *Emit, v: V, at: At) void {
     e.vop(eq);
     e.vop(v128_and);
     e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
-    fzClear(e);
+    fzOkV(e, &.{ a_loc, b_loc }, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(a_loc);
@@ -1756,7 +1816,7 @@ fn emitFpCmp0(e: *Emit, v: V, at: At) void {
     e.get(a_loc);
     e.vop(eq);
     e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
-    fzClear(e);
+    fzOkV(e, &.{a_loc}, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(a_loc);
@@ -1857,6 +1917,8 @@ fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
     e.op(W.i32_and);
     ixcSet(e);
     e.op(W.i32_and);
+    fzOkV(e, &.{ n_loc, m_loc, d_loc }, dbl, true);
+    e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
     cm.setVq(e, v.d, v.q);
@@ -1888,6 +1950,8 @@ fn emitFpMla(e: *Emit, v: V, at: At) void {
     fpcrFast(e);
     e.op(W.i32_and);
     ixcSet(e);
+    e.op(W.i32_and);
+    fzOkV(e, &.{ a_loc, m_loc, d_loc }, false, v.q);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r0_loc);
@@ -1934,7 +1998,7 @@ fn emitFpCvtz(e: *Emit, v: V, at: At) void {
     }
     e.vop(v128_and);
     e.vop(cm.S.i32x4_all_true);
-    fzClear(e);
+    fzOkV(e, &.{a_loc}, false, true);
     e.op(W.i32_and);
     ixcSet(e);
     e.op(W.i32_and);

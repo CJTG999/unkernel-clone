@@ -268,7 +268,7 @@ needed), chosen from a stats kernel's counts: FMOV between general and FP
 registers (W/S, X/D, X/V.D[1]), UMOV, INS (general) of a 64-bit lane, DUP
 (general), MOVI/MVNI (and FMOV vector immediate), AND/BIC/ORR/ORN/EOR
 (vector), MRS of FPCR, FPSR, NZCV and DCZID_EL0, FCMP/FCMPE (hands back on
-a NaN operand or with FPCR.FZ). musl's soft long double in printf and its
+a NaN operand or a subnormal operand with FPCR.FZ set). musl's soft long double in printf and its
 memset are the main users.
 
 **Scalar FP fast paths** (`fpFast`, `cvtz`): FADD, FSUB, FMUL, FDIV, FSQRT,
@@ -276,8 +276,9 @@ FMAX, FMIN, FMAXNM, FMINNM, FMADD, FMSUB, FNMADD, FNMSUB (S, D), SCVTF, UCVTF
 (W/X to S/D), FCVTZS, FCVTZU (S/D to W/X), FCVT (S to D, D to S) inline,
 bit-exact with fparith.zig, with the interpreter call on the rest; FMOV,
 FABS, FNEG (register), FMOV (immediate) and FCSEL need no slow path. The
-arithmetic fast path needs FPCR.RMode = nearest and FZ = 0. FADD, FSUB,
-FMUL, FDIV and FSQRT check only the result: a normal number away from both
+arithmetic fast path needs FPCR.RMode = nearest. With FZ set, it also
+checks operands for subnormals. FADD, FSUB, FMUL, FDIV and FSQRT check
+that a normal result is away from both
 ends of the range is no NaN, infinity or tiny value, and with FZ = 0 a
 denormal operand raises nothing, so IXC is the only flag that can arise
 and wasm's result is Arm's. The hot path is one test and branch: such a
@@ -288,8 +289,8 @@ either for FMUL), and with FPSR.IXC clear IXC is computed exactly: TwoSum
 for FADD/FSUB, the exact product in double for single FMUL/FDIV/FSQRT,
 significant bits for SCVTF/UCVTF, the round trip for FCVT to single;
 double FMUL/FDIV/FSQRT call the interpreter then. Scalar
-FMAX/FMIN/FMAXNM/FMINNM run inline via wasm min/max when FPCR.FZ = 0 and
-the result is not NaN. Scalar FMADD/FMSUB/FNMADD/FNMSUB run inline while
+FMAX/FMIN/FMAXNM/FMINNM run inline via wasm min/max for non-NaN results
+with no subnormal operands when FZ is set. Scalar FMADD/FMSUB/FNMADD/FNMSUB run inline while
 FPCR allows fast path and FPSR.IXC is already set, with operands in range
 or ±0.0, all in one test (a branch on IXC alone first made the IXC-set
 path about 12% slower, 2026-11-24): single promotes to f64 and rejects
@@ -297,15 +298,15 @@ exact ties (`0x1000_0000`); double uses Dekker TwoProd + Knuth TwoSum over
 bounded exponents (`580..1460`) and rejects exact powers of two or errors
 near 0.5 ULP. Where the host's multiply-adds are fused (`jc.fma_ok`), the
 four forms are instead lane 0 of `f64x2`/`f32x4.relaxed_madd` or
-`relaxed_nmadd` over the operands broadcast to every lane (`fmaFused`): no
-operand checks, one test of FPCR, FPSR.IXC set and a result in range
-(which rules out NaN and infinite operands), behind it an exact zero (zero
-addend and a zero factor, looked at only for a zero result), else the
+`relaxed_nmadd` over the operands broadcast to every lane (`fmaFused`):
+FPCR, FPSR.IXC and a result in range (which rules out NaN and infinite
+operands), or an exact zero (zero addend and a zero factor). With FZ set,
+either case also checks operands for subnormals. Other cases use the
 interpreter; with IXC clear it is a call as before (2026-12-01, i7-10700K,
 a loop of 32 FMADDs: double 103 to 529 MIPS, single 226 to 442 with IXC
 set; IXC clear 27.1 against 27.5 and 30.9 against 31.0; kbench `fp` 309 to
 562). FCVTZS/FCVTZU do all of toFixed inline (NaN to 0, saturation, IOC);
-only FZ calls. The slow path stores only the operands the interpreter reads
+they call the interpreter for subnormal inputs with FZ set. The slow path stores only the operands the interpreter reads
 and loads only what it writes.
 
 **Loads into XZR.** The tier leaves an integer load whose Rt (or Rt2) is
@@ -380,7 +381,8 @@ exactly that meaning.
   2S, 4S and also 2D, each lane in range or an exact zero), and
   2S/4S SCVTF/UCVTF (FPCR and FPSR.IXC checks only) and FCVTZS/FCVTZU
   (per-lane range checks); the arithmetic checks each lane for a normal
-  exponent or an exact zero, and Q = 0 neutralizes inactive high lanes. Off the fast path, `vecFpSlow`
+  exponent or an exact zero, and checks active operand lanes for
+  subnormals with FPCR.FZ set. Q = 0 neutralizes inactive high lanes. Off the fast path, `vecFpSlow`
   stores only the V registers read and calls `opexec.jitGeneric` without
   spilling unrelated locals.
 - **Permutations.** UZP, ZIP, TRN, EXT, REV16/32/64, DUP (element), INS

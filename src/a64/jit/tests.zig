@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const t = std.testing;
+const c = @import("../common.zig");
 const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const mach = @import("../machine.zig");
@@ -79,6 +80,33 @@ test "a64 jit: a hand-back resumes at op k of the same decode with XZR = 0" {
         const st = jitStats(&m);
         try t.expect(st.compiles >= 1);
         try t.expect(st.handbacks >= 1);
+    }
+}
+
+test "a64 jit: fused multiply-add flushes subnormal inputs and sets IDC" {
+    const scale: u64 = @bitCast(@as(f64, 0x1p1000));
+    const unflushed: u64 = @bitCast(@as(f64, 0x1p-74));
+    const one: u128 = @as(u64, @bitCast(@as(f64, 1)));
+    const cases = [_]struct { word: u32, result: u64 }{
+        .{ .word = 0x1f42_0c20, .result = unflushed }, // fmadd d0, d1, d2, d3
+        .{ .word = 0x4e62_cc20, .result = unflushed }, // fmla v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4fc2_5020, .result = unflushed | (1 << 63) }, // fmls v0.2d, v1.2d, v2.d[0]
+    };
+    for (cases) |case| {
+        for ([_]u32{ 0, c.FPCR_FZ }) |fpcr| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.code(0x10000, &.{ case.word, svc });
+            m.regs.fpcr = fpcr;
+            m.regs.fpsr = c.FPSR_IXC;
+            m.regs.v[1] = (one << 64) | 1;
+            m.regs.v[2] = (one << 64) | scale;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            const result = if (fpcr != 0) 0 else case.result;
+            try t.expectEqual(result, @as(u64, @truncate(m.regs.v[0])));
+            try t.expectEqual(c.FPSR_IXC | (if (fpcr != 0) c.FPSR_IDC else 0), m.regs.fpsr);
+            if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        }
     }
 }
 
