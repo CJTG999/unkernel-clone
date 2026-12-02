@@ -21,13 +21,10 @@ Encoding coverage and semantic validation are reported separately.
 - [RFC 8032 known-answer tests](https://www.rfc-editor.org/rfc/rfc8032.html#section-7.1).
 - Intel XED revision `0bcb6237345c5066726dcc08b3d87928df3b5b26`.
 
-2026-11-30: builds and execution run exclusively through `ssh desktop` on an
+2026-11-30: builds and execution were performed on a physical x86-64 host with an
 Intel Core Ultra 7 270K Plus, 24 CPUs, Zig 0.16.0, Node 24.21.0, LLVM 23.1.5,
-patched LLD 22.1.8 and Binaryen 133. Files move with `scp`; the local computer
-is used for editing and inspection. The final `x86-exp-isa-fixes` integration
-uses `/home/jeremy/unkernel-x86-exp-isa-fixes`; its results are retained in that
-checkout's `audit-logs/`. Earlier evidence is retained in
-`/home/jeremy/unkernel-isa-audit-20261129/audit-logs`.
+patched LLD 22.1.8 and Binaryen 133. Results are retained in the validation
+checkouts' `audit-logs/` directories.
 
 ## Review and repairs
 
@@ -145,7 +142,7 @@ Two complementary encoding inventories are retained:
 
 ## Reproduction and results
 
-Run compilation and execution on desktop:
+Run compilation and execution on a physical x86-64 host:
 
 ```sh
 zig build test -j24 -Dkwemu-arch=x64
@@ -228,7 +225,7 @@ An arbitrary panic or failed assertion is rejected.
   establish that scheduler or placement issues are resolved.
 - The x86-host SMP matrix does not establish x86 TSO on an AArch64 host or all
   unaligned atomic interactions. Physical AArch64/qemu-aarch64 differential
-  evidence is unavailable on desktop; the available A64 regressions are run.
+  evidence is unavailable on the validation host; the available A64 regressions are run.
 - Browser tests were not requested and are not run; browser data is preserved.
   The original Arch llama CLI/model/browser invocation has not been rerun.
   The separate amd64 Alpine regression did rerun its public-key OpenSSH login,
