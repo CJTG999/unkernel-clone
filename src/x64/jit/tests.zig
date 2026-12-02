@@ -4801,3 +4801,74 @@ test "x64 jit: indirect region search keeps full targets, exact exits and every 
         try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).fails);
     };
 }
+
+test "x64 jit: memory flag producers preserve incoming state until all checks pass" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const cases = [_]struct { opcode: u8, writes: bool }{
+        .{ .opcode = 0x13, .writes = false }, // ADC EDX, [EDI]
+        .{ .opcode = 0x1b, .writes = false }, // SBB EDX, [EDI]
+        .{ .opcode = 0x11, .writes = true }, // ADC [EDI], EDX
+        .{ .opcode = 0x19, .writes = true }, // SBB [EDI], EDX
+    };
+    for ([_]bool{ false, true }) |compat| for (cases) |form| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &.{ 0x83, 0xc3, 1, 0xff, 0xe0 }); // ADD EBX, 1; JMP AX
+            m.code(0x10100, &.{ form.opcode, 0x17, 0x0f, 0x9a, 0xc5, 0xcc }); // producer; SETP CH; INT3
+            _ = m.mapPage(0x30000, PTE_R | PTE_W);
+            _ = m.mapPage(0x40000, PTE_R);
+        }
+        // Ensure the success case reaches a compiled store, including
+        // after allocator reuse from other machines that marked code.
+        while (true) {
+            var fast = true;
+            for (&ms) |*m| {
+                try t.expect(m.next + 4096 <= m.mem.len);
+                const pa = m.frame();
+                m.slot(0x30000).* = ((pa >> 12) << 10) | PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
+                m.cpu.flushRange(0x30000, 0x31000);
+                _ = try m.cpu.storeChk(u64, 0x30000, 0);
+                m.cpu.finishSmc();
+                fast = (m.cpu.writeFast(0x30000, 8) != null) and fast;
+            }
+            if (fast) break;
+        }
+        for (&ms) |*m| try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(0));
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        const source = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+        const target = try ms[0].cpu.lookupIn(tier.Blocks, 0x10100 | key);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, source) == .compiled);
+        try t.expect(jc.slotOf(source) != 0 and jc.slotOf(source) == jc.slotOf(target));
+        for ([_]u64{ 0xf, 0x7fff_ffff, 0xffff_ffff }) |value| for (0..5) |scenario| {
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RAX] = 0x10100;
+                m.regs.gpr[state.RBX] = value;
+                m.regs.gpr[state.RDX] = 0xffff_ffff;
+                m.regs.gpr[state.RDI] = switch (scenario) {
+                    0 => 0x30000,
+                    1 => 0x30fff, // crosses into an unmapped page
+                    2 => 0x50000, // first byte unmapped
+                    3 => 0x30001, // #AC with a present page
+                    else => 0x40000, // write-protected
+                };
+                if (scenario == 3) m.regs.rflags |= 0x40000;
+                m.cpu.icount = 0;
+                _ = try m.cpu.storeChk(u64, 0x30000, 0x101);
+                m.cpu.finishSmc();
+                _ = try m.cpu.load(u32, 0x30000);
+                _ = try m.cpu.load(u32, 0x40000);
+            }
+            const n = jitStats(&ms[0]).entries;
+            const actual = ms[0].run(128);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(128));
+            const fault = (scenario != 0 and scenario < 4) or (scenario == 4 and form.writes);
+            try t.expectEqual(@as(u32, if (scenario == 3) kw.KW_EV_GPF else if (fault) kw.KW_EV_FAULT else kw.KW_EV_BREAKPOINT), actual);
+            try t.expectEqual(@as(u64, if (fault) 2 else 5), ms[0].cpu.icount);
+            try t.expectEqual(@as(u64, 1), jitStats(&ms[0]).entries - n);
+            if (fault) try t.expectEqual(@as(u64, 0x10100), ms[0].regs.rip);
+        };
+    };
+}

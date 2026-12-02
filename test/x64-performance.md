@@ -1971,8 +1971,87 @@ The counts favor examining the cost of saving operands. In the current
 emitter, the three arithmetic operand locals are private to ALU production
 and recovery. A partial flag producer consumes incoming state before
 writing them. Memory producers finish all faulting checks before replacing
-the values. This permits a controlled comparison of letting those locals
-retain the operands across checked transfers and saving only the mode.
+the values. A control retains those operands across checked transfers and
+saves only the mode.
+
+Both implementations pass 210 physical comparisons and 104 Wasm tests
+per SIMD setting. The new differential enters compiled regions with
+pending flags before memory-source and memory-destination ADC and SBB.
+It checks successful writes, misalignment, read-only, unmapped and
+straddling operands in both modes. A control that clobbers the result
+before a fault fails with flags `0x203` instead of `0x212` in both
+SIMD settings, with no module compilation failures.
+
+2026-12-02, 07:30–07:42 UTC, 384 correct and eligible samples, with the
+same host and affinity as above and zero warnings or JIT failures. CPU
+medians in milliseconds are from five measured rounds, after one
+retained warmup per variant.
+
+| CPU harness | Saved operand locals | Reused ALU locals |
+| --- | --- | --- |
+| x64 memory 2 | 13.16 | 12.11 |
+| x64 fib 34 | 103.66 | 100.92 |
+| x64 SHA 1 | 25.76 | 24.19 |
+| x64 interpreter 5 | 86.81 | 86.72 |
+| x64 FP 1 | 18.97 | 17.01 |
+| i386 memory 2 | 188.30 | 189.05 |
+| i386 fib 34 | 197.31 | 206.30 |
+| i386 SHA 1 | 121.30 | 121.29 |
+| i386 interpreter 5 | 182.85 | 180.62 |
+| i386 FP 1 | 295.88 | 294.05 |
+| x64 FP 8 | 78.97 | 79.07 |
+| CoreMark 3000 | 1178.11 | 1170.80 |
+
+The full native comparison uses three rotated boots per kernel.
+First/later medians in milliseconds follow.
+
+| Application | Saved operand locals | Reused ALU locals |
+| --- | --- | --- |
+| CoreMark 3000 | 1196.02 / 1122.21 | 1223.85 / 1150.51 |
+| gzip -6, 8 MiB | 764.85 / 762.36 | 748.00 / 750.80 |
+| SHA256, 4 MiB | 41.32 / 41.98 | 41.63 / 41.49 |
+| numeric sort, 200k | 873.71 / 874.62 | 864.91 / 864.57 |
+| Python loop | 10580.49 / 11633.14 | 10769.87 / 10966.49 |
+| Python mix | 9030.56 / 9490.57 | 9467.37 / 9476.03 |
+| Python startup | 254.92 / 252.19 | 249.88 / 255.83 |
+| dash spawning 40 true | 96.59 / 90.92 | 97.55 / 90.38 |
+| Node 24 CPU | 3512.38 / 3338.57 | 3773.90 / 3222.11 |
+| Node 24 crypto | 4802.53 / 4625.25 | 4724.54 / 4726.17 |
+| Node 24 startup | 360.20 / 399.06 | 393.31 / 424.32 |
+
+The separate nine-boot startup sequence gives first/later medians of
+243.35 / 245.90 ms versus 245.11 / 243.80 for Python, 95.59 / 90.38
+versus 97.32 / 90.71 for spawn, and 426.28 / 414.94 versus 425.02 /
+431.21 for Node. Retain the correct 1469.23 ms later sort sample and
+73.86 ms later SHA sample in the saved-local group. The measured increase
+in i386 fib, both CoreMark application phases, first Python mix and
+several startup results outweighs the gains. Keep separate saved operands.
+
+### Where compiled regions still exit
+
+An instrumented balanced-search build counts transitions that leave one
+compiled region and select a block compiled in another region. It counts
+in the outer execution loop, after target lookup and prior to attempting
+growth. Its source classes distinguish the member limit, the emission
+limit, an open region, and a closed module for a plain self loop.
+Closed nonsingleton regions below the member limit include both initial
+emission retries and failed growth attempts.
+
+All eighteen process outputs match the physical reference. The source
+classes sum to the existing cross-region transition counters. Measurements
+use timing-ineligible statistics and concurrent validation.
+
+| Workload | Cross-region transitions per run | Full source region | Closed by emission size |
+| --- | --- | --- | --- |
+| CoreMark 3000 | 31.4–37.7 million | 21.0–29.9 million | 1.98–2.14 million |
+| gzip -6, 8 MiB | 16.2–25.2 million | 5.92–16.45 million | 1.22–2.99 million |
+| Python mix | 133.7–165.1 million | 9.24–11.37 million | 84.1–101.1 million |
+
+The two limits affect different workloads. The emitter currently repeats
+the PC search and flag-state transfer at each indirect branch. A shared
+search can reduce the bytes needed for a region. Its lookup has to go back
+through checked dispatch, adding a branch to some hot paths. Measure both
+effects with ordinary code before choosing the search layout.
 
 ## PALIGNR feature checks
 
