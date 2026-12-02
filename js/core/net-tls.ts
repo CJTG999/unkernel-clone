@@ -2,13 +2,12 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Experimental, off unless used: a NetStack backend wrapper that answers the
 // guest's TLS connections to chosen server names itself, with certificates
-// from a CA of its own that it installs in the guest, so that the host reads
-// those HTTPS requests in plaintext and answers them (by default with the
-// host's fetch() of the same URL; or a handler). Every other connection,
-// and those made before the guest trusts the CA, reach the inner backend
-// byte for byte.
+// from a CA of its own that it installs in the guest, and hands the HTTPS
+// requests inside them, decrypted, to the caller's handler, which answers
+// them. Every other connection, and those made before the guest trusts the
+// CA, reach the inner backend byte for byte.
 //
-//   tlsIntercept(inner, { intercept: ["api.example.com"] })
+//   tlsIntercept(inner, { intercept: ["api.example.com"], handler: (req) => answer(req) })
 //   tlsIntercept(inner, { hosts: ["svc.test"], handler: (req) => new Response("hi") })
 //
 // Per connection on `ports` (443): accepted at once, the guest's bytes held
@@ -20,8 +19,8 @@
 // bytes replayed to the inner backend once it connects (a failed connect is
 // a reset). An intercepted connection is TLS 1.3 here (tls-server.ts), with
 // a leaf for the name (tls-cert.ts), and HTTP/1.1 inside (net-fetch.ts
-// httpServe(), with request bodies), each request answered by `handler`,
-// or, when it has none or returns undefined, directFetch().
+// httpServe(), with request bodies), each request answered by `handler`
+// (a throw, a rejection or no Response is a 502).
 //
 // The guest trusts the CA from attachGuest() on (createKernel() calls it
 // once kwtty answers; it needs vsock and inline mode): a script run as root
@@ -40,7 +39,7 @@
 
 import type { NetBackend, NetConnection, NetConnectionEvents, NetDatagramEvents, NetDatagramSocket, NetGuestExec } from "./net.ts";
 import { sniffTls } from "./net-policy.ts";
-import { HOP_HEADERS, httpServe, type HttpServeConnection, type HttpServeRequest } from "./net-fetch.ts";
+import { HOP_HEADERS, httpServe, type HttpServeConnection } from "./net-fetch.ts";
 import { generateTlsCa, LeafStore, loadTlsCa, type LoadedCa, type TlsCa } from "./tls-cert.ts";
 import { TlsServerConnection, negotiate, parseClientHello, serverGroups } from "./tls-server.ts";
 
@@ -58,8 +57,8 @@ export interface TlsRequestInfo extends TlsInterceptInfo {
 	headers: [string, string][];
 }
 
-/** Answers one decrypted request; undefined: directFetch() answers it. */
-export type TlsInterceptHandler = (req: Request, info: TlsRequestInfo) => Response | undefined | Promise<Response | undefined>;
+/** Answers one decrypted request. A throw, a rejection or anything but a Response is answered 502. */
+export type TlsInterceptHandler = (req: Request, info: TlsRequestInfo) => Response | Promise<Response>;
 
 export interface TlsInterceptOptions {
 	/**
@@ -69,10 +68,10 @@ export interface TlsInterceptOptions {
 	 * none, beyond `hosts`.
 	 */
 	intercept?: readonly string[] | ((info: TlsInterceptInfo) => boolean | Promise<boolean>);
-	/** Names only this backend serves (no real host behind them): they resolve to 192.0.2.0/24 and are always intercepted. A `handler` should answer them. */
+	/** Names only this backend serves (no real host behind them): they resolve to 192.0.2.0/24 and are always intercepted. */
 	hosts?: readonly string[];
-	/** Answers intercepted requests; without it, or when it returns undefined, directFetch() does. */
-	handler?: TlsInterceptHandler;
+	/** Answers every intercepted request (required: nothing else answers them). */
+	handler: TlsInterceptHandler;
 	/**
 	 * The CA to sign with; default a new one per tlsIntercept() (generateTlsCa(), its key non-extractable).
 	 * The guest keeps the last installed CA on its root (the data disk) after the feature is off: with a CA
@@ -221,69 +220,22 @@ export function installScript(pem: string): string {
 	].join("\n");
 }
 
-// --- direct fetch -------------------------------------------------------------
-
-/** Methods directFetch() carries. */
-const DIRECT_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
-/** Request headers sent if the runtime lets them through, and not missed if not: browsers keep their own User-Agent. */
-const BEST_EFFORT = new Set(["user-agent"]);
+// --- the backend --------------------------------------------------------------
 
 const failure = (status: number, why: string) => new Response(`unkernel tlsIntercept: ${why}\n`, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
 /**
- * Answers one decrypted request with fetch() of the same https URL, or a
- * 502 that says why it cannot be carried faithfully: a method other than
- * DIRECT_METHODS, a request header the runtime's fetch() drops or changes
- * (in a browser: Cookie, Origin, Referer, Sec-*, Proxy-*, ...), or a
- * redirect the runtime hides (a browser's opaque redirect). Hop-by-hop
- * headers are the server's own; User-Agent goes where the runtime allows.
- * Accept-Encoding is fetch()'s own: it decodes the codings it asks for, and
- * one it does not know would reach the guest still coded, with its
- * Content-Encoding dropped (httpServe). Redirects are not followed, no
- * credentials or cache of the host's go along, and no Referer.
- */
-async function directFetch(raw: HttpServeRequest, url: string, signal: AbortSignal): Promise<Response> {
-	if (!DIRECT_METHODS.has(raw.method)) return failure(502, `the method ${raw.method} is not carried by fetch()`);
-	const named = new Set((raw.headers.find(([k]) => k === "connection")?.[1] ?? "").toLowerCase().split(",").map((s) => s.trim()));
-	const want = new Map<string, string>();
-	const headers: [string, string][] = [];
-	for (const [k, v] of raw.headers) {
-		if (HOP_HEADERS.has(k) || named.has(k) || k === "proxy-authorization" || k === "accept-encoding") continue;
-		headers.push([k, v]);
-		if (!BEST_EFFORT.has(k)) want.set(k, want.has(k) ? `${want.get(k)}, ${v}` : v);
-	}
-	let req: Request;
-	try {
-		req = new Request(url, {
-			method: raw.method, headers, signal,
-			...(raw.body?.length ? { body: raw.body } : {}),
-			redirect: "manual", credentials: "omit", cache: "no-store", referrer: "",
-		});
-	} catch (e) {
-		return failure(502, `fetch() cannot make this request: ${(e as Error)?.message ?? e}`);
-	}
-	const lost = [...want].filter(([k, v]) => req.headers.get(k) !== v).map(([k]) => k);
-	if (lost.length) return failure(502, `fetch() here cannot send the request header${lost.length > 1 ? "s" : ""} ${lost.join(", ")}`);
-	let res: Response;
-	try {
-		res = await fetch(req);
-	} catch (e) {
-		const c = (e as { cause?: { message?: string } })?.cause?.message;
-		return failure(502, `fetch ${url} failed: ${(e as Error)?.message ?? e}${c ? ` (${c})` : ""}`);
-	}
-	if (res.type === "opaqueredirect") return failure(502, "the server answered with a redirect, which fetch() hides here");
-	return res;
-}
-
-// --- the backend --------------------------------------------------------------
-
-/**
  * Wrap `inner` (or nothing: then only `hosts` exist) so that TLS
- * connections to the chosen names are answered here, decrypted (see the top
- * of this file). Off unless used; nothing is intercepted before the guest
- * trusts the CA.
+ * connections to the chosen names are answered here, decrypted, by
+ * `opts.handler` (see the top of this file). Off unless used; nothing is
+ * intercepted before the guest trusts the CA.
  */
-export function tlsIntercept(inner: NetBackend | undefined, opts: TlsInterceptOptions = {}): TlsInterceptBackend {
+export function tlsIntercept(inner: NetBackend | undefined, opts: TlsInterceptOptions): TlsInterceptBackend {
+	const handler = opts?.handler;
+	if (handler !== undefined && typeof handler !== "function") throw new TypeError("tlsIntercept: handler must be a function");
+	if (!handler && (opts?.intercept !== undefined || opts?.hosts !== undefined))
+		throw new TypeError("tlsIntercept: intercepting names (intercept, hosts) needs a handler to answer their requests");
+	opts ??= {} as TlsInterceptOptions;
 	const log = opts.log;
 	const ports = new Set(opts.ports ?? [443]);
 	const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
@@ -364,21 +316,20 @@ export function tlsIntercept(inner: NetBackend | undefined, opts: TlsInterceptOp
 				if (raw.headers.some(([k, v]) => k === "upgrade" && /websocket/i.test(v)))
 					return failure(501, "WebSocket upgrades are not carried on intercepted connections");
 				const url = origin + raw.path;
-				if (opts.handler) {
-					const headers = new Headers();
-					for (const [k, v] of raw.headers) if (!HOP_HEADERS.has(k)) headers.append(k, v);
-					let res: Response | undefined;
-					try {
-						const req = new Request(url, { method: raw.method, headers, signal, ...(raw.body?.length ? { body: raw.body } : {}) });
-						res = await opts.handler(req, { ...info, headers: raw.headers.map(([k, v]) => [k, v]) });
-					} catch (e) {
-						if (signal.aborted) throw e;
-						log?.(`[net] tls ${url}: the handler failed: ${(e as Error)?.message ?? e}`);
-						return failure(502, `the handler failed: ${(e as Error)?.message ?? e}`);
-					}
-					if (res !== undefined) return res;
+				const headers = new Headers();
+				for (const [k, v] of raw.headers) if (!HOP_HEADERS.has(k)) headers.append(k, v);
+				let res: unknown;
+				try {
+					const req = new Request(url, { method: raw.method, headers, signal, ...(raw.body?.length ? { body: raw.body } : {}) });
+					res = await handler!(req, { ...info, headers: raw.headers.map(([k, v]) => [k, v]) });
+				} catch (e) {
+					if (signal.aborted) throw e;
+					log?.(`[net] tls ${url}: the handler failed: ${(e as Error)?.message ?? e}`);
+					return failure(502, `the handler failed: ${(e as Error)?.message ?? e}`);
 				}
-				return directFetch(raw, url, signal);
+				if (res instanceof Response) return res;
+				log?.(`[net] tls ${url}: the handler returned no Response`);
+				return failure(502, "the handler returned no Response");
 			},
 		});
 	}

@@ -2306,11 +2306,12 @@ parts that are easy to get wrong.
   when the guest trusts the CA and `negotiate()` (`tls-server.ts`) can
   answer the ClientHello; anything else is replayed to `inner` as
   `policyBackend` does (a TLS 1.2-only client, ALPN without http/1.1, no
-  common group, no SNI). There is no JS TLS client, so an intercepted
-  connection can only be answered by `handler` or the host's `fetch()`
-  (`directFetch`, which answers 502 with the reason for what it cannot
-  carry: other methods, request headers the runtime's `Request` drops or
-  changes, a browser's opaque redirect). `tls-server.ts` is TLS 1.3 only on
+  common group, no SNI). Each decrypted request goes to the caller's
+  `handler`, which is required (a `TypeError` at construction when
+  `intercept` or `hosts` is given without one): there is no built-in
+  answer, and what reaches the real origin, if anything, is the handler's
+  choice. A handler that throws, rejects or returns no `Response` is a 502
+  with the reason, on a connection that goes on. `tls-server.ts` is TLS 1.3 only on
   WebCrypto (AES-GCM, X25519 where WebCrypto has it, else P-256, with
   HelloRetryRequest; ECDSA P-256; KeyUpdate; no PSK, tickets or 0-RTT);
   WebCrypto is asynchronous, so each connection runs on two promise chains
@@ -2354,7 +2355,8 @@ parts that are easy to get wrong.
   under a scratch root) and `test/net-tls-distro.test.ts` (`pnpm
   test:net-tls-distro`: Alpine and Debian, two boots on one data disk
   with `update-ca-certificates` between them; `UNKERNEL_TEST_ONLINE=1`
-  adds apk and apt over https).
+  adds apk and apt over https, answered by a handler in the test that
+  calls `fetch()`).
 - Not implemented: IPv6, IP fragments, ICMP other than echo, SACK,
   timestamps and inbound connections and datagrams (except from a
   tunnel's peers: `NetSpec.tailscale`; the guest then gets the tailnet

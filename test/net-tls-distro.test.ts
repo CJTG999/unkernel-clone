@@ -6,7 +6,7 @@
 // connections against it, a host TLS server reached through the gateway
 // shows its own certificate (passthrough), and a data disk keeps one CA,
 // the last one installed. Offline; UNKERNEL_TEST_ONLINE=1 adds the package managers over
-// https and a real origin answered by the host's fetch().
+// https and a real origin, intercepted and answered by a handler here that fetch()es them.
 //
 //   node --test test/net-tls-distro.test.ts
 //   UNKERNEL_TEST_BASE_KERNEL=path UNKERNEL_TEST_DISTRO_DIR=dir ...   # as test/distro.test.ts
@@ -57,6 +57,14 @@ async function fails(vm: Vm, cmd: string): Promise<string> {
 	return r.stdout + r.stderr;
 }
 
+/** The online tests' handler for a real origin: the host's fetch() of the same URL, redirects passed on as they are. */
+async function upstream(req: Request): Promise<Response> {
+	const headers = new Headers(req.headers);
+	headers.delete("accept-encoding");                   // fetch() asks for the codings it decodes
+	const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
+	return fetch(req.url, { method: req.method, headers, body, redirect: "manual", signal: req.signal });
+}
+
 /** A TLS server on the host's loopback with a certificate of its own CA (the "real" server of a passthrough). */
 async function hostServer(t: { after(fn: () => unknown): void }) {
 	const own = await generateTlsCa({ extractable: true, id: "host server" });
@@ -82,7 +90,7 @@ for (const name of ["alpine", "debian"]) {
 				ca: more.ca,
 				handler: (req) => {
 					const u = new URL(req.url);
-					if (u.hostname !== "svc.test") return undefined;
+					if (u.hostname !== "svc.test") return upstream(req);
 					seen.push(`${req.method} ${u.pathname} ${req.headers.get("user-agent")}`);
 					return new Response(`handler: ${req.method} ${u.pathname}\n`);
 				},
@@ -212,14 +220,14 @@ for (const name of ["alpine", "debian"]) {
 		});
 
 		if (name === "alpine") test("without vsock, net.ready rejects at once and nothing is intercepted", async (t) => {
-			const net = tlsIntercept(directBackend(), { hosts: ["svc.test"], log: () => {} });
+			const net = tlsIntercept(directBackend(), { hosts: ["svc.test"], handler: () => new Response("unused"), log: () => {} });
 			const vm = await createKernel({ kernel: module, distro: img!, memoryMiB: 512, vsock: false, net, log: () => {} });
 			t.after(() => vm.stop({ reason: "test cleanup" }));
 			await assert.rejects(net.ready, /no vsock/);
 			assert.equal(net.status.armed, false);
 		});
 
-		test("online: the package manager over https through direct fetch, and a real origin", { skip: !online && "UNKERNEL_TEST_ONLINE=1 (needs the internet)" }, async (t) => {
+		test("online: the package manager over https and a real origin, intercepted and fetched by the test's handler", { skip: !online && "UNKERNEL_TEST_ONLINE=1 (needs the internet)" }, async (t) => {
 			const mirror = name === "debian" ? "deb.debian.org" : "dl-cdn.alpinelinux.org";
 			const { vm, net } = await boot(t, [mirror, "example.com"]);
 			if (name === "debian") {

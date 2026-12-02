@@ -128,7 +128,7 @@ function dechunk(b: Buffer): Buffer {
 
 const get = (path = "/", host = "svc.test", extra = "") => `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n${extra}\r\n`;
 
-async function setup(opts: TlsInterceptOptions = {}, inner?: NetBackend, b: { chunk?: number; reRecord?: number; host?: string } = {}) {
+async function setup(opts: Partial<TlsInterceptOptions> = {}, inner?: NetBackend, b: { chunk?: number; reRecord?: number; host?: string } = {}) {
 	const ca = await caP;
 	const t = tlsIntercept(inner, {
 		hosts: ["svc.test"], install: false, ca,
@@ -283,7 +283,8 @@ async function clientHello(opts: tls.ConnectionOptions): Promise<Buffer> {
 
 test("passthrough, byte for byte: names not chosen, TLS 1.2-only clients, ALPN without http/1.1, and everything before the CA is installed", async () => {
 	const ca = await caP;
-	const cases: [string, tls.ConnectionOptions, TlsInterceptOptions][] = [
+	const handler = () => new Response("intercepted");
+	const cases: [string, tls.ConnectionOptions, Partial<TlsInterceptOptions>][] = [
 		["not chosen", { servername: "other.example" }, { intercept: ["real.example"] }],
 		["TLS 1.2 only", { servername: "real.example", maxVersion: "TLSv1.2" }, { intercept: ["real.example"] }],
 		["h2 only", { servername: "real.example", ALPNProtocols: ["h2"] }, { intercept: ["*.example"] }],
@@ -293,7 +294,7 @@ test("passthrough, byte for byte: names not chosen, TLS 1.2-only clients, ALPN w
 		const hello = await clientHello(copts);
 		const { got, backend } = recordingInner();
 		const logs: string[] = [];
-		const t = tlsIntercept(backend, { ca, log: (m) => logs.push(m), install: false, ...topts });
+		const t = tlsIntercept(backend, { ca, log: (m) => logs.push(m), install: false, handler, ...topts });
 		const events: string[] = [];
 		const c = t.connect({ host: "203.0.113.9", port: 443 }, {
 			onConnect: () => events.push("connect"), onData: () => events.push("data"), onEnd: () => events.push("end"),
@@ -344,58 +345,52 @@ test("close_notify both ways: the client's end gets the server's close_notify an
 	assert.match(text, /Connection: keep-alive/);
 });
 
-test("the handler: undefined falls back to direct fetch, a throw is a 502 with the reason, the raw headers are in info", async (t) => {
-	let seen: [string, string][] = [];
+test("a handler is required to intercept: a TypeError at construction without one", async () => {
+	const ca = await caP;
+	const none = undefined as unknown as TlsInterceptOptions["handler"];
+	assert.throws(() => tlsIntercept(undefined, { ca, hosts: ["svc.test"], handler: none }), { name: "TypeError", message: /needs a handler/ });
+	assert.throws(() => tlsIntercept(recordingInner().backend, { ca, intercept: ["a.test"], handler: none }), { name: "TypeError", message: /needs a handler/ });
+	assert.throws(() => tlsIntercept(recordingInner().backend, { ca, intercept: () => true, handler: none }), { name: "TypeError", message: /needs a handler/ });
+	assert.throws(() => tlsIntercept(undefined, { ca, hosts: ["svc.test"], handler: "x" as unknown as TlsInterceptOptions["handler"] }), { name: "TypeError", message: /must be a function/ });
+});
+
+test("the handler: its Request carries method, URL, end-to-end headers and body, info the raw headers; a throw, a rejection or no Response is a 502 on a connection that stays usable", async (t) => {
+	const seen: { method: string; url: string; headers: Record<string, string>; body: string; raw: [string, string][] }[] = [];
 	const { br, ca } = await setup({
-		handler: (req, info) => {
-			seen = info.headers;
-			if (req.url.endsWith("/throw")) throw new Error("boom");
-			return undefined;
+		handler: async (req, info) => {
+			seen.push({ method: req.method, url: req.url, headers: Object.fromEntries(req.headers), body: await req.text(), raw: info.headers });
+			const p = new URL(req.url).pathname;
+			if (p === "/throw") throw new Error("boom");
+			if (p === "/reject") return Promise.reject(new Error("later boom"));
+			if (p === "/none") return undefined as unknown as Response;
+			return new Response(`ok ${p}`);
 		},
 	});
 	t.after(() => br.close());
-	const r = await request(br.port, { servername: "svc.test", ca, raw: get("/throw", "svc.test", "Cookie: a=b\r\n") });
-	assert.match(r.text, /^HTTP\/1\.1 502 [^]*the handler failed: boom/);
-	assert.ok(seen.some(([k, v]) => k === "cookie" && v === "a=b"));
-	// svc.test has no real host: the direct fetch fails, visibly.
-	const d = await request(br.port, { servername: "svc.test", ca, raw: get("/x") });
-	assert.match(d.text, /^HTTP\/1\.1 502 [^]*fetch https:\/\/svc\.test\/x failed/);
-});
-
-test("direct fetch (the global fetch() stubbed): method, headers and body carried; a redirect passed on as it is; TRACE refused", async (t) => {
-	// The stub records the Request that direct fetch made and answers like an origin would.
-	const seen: { method: string; url: string; headers: Record<string, string>; body: string }[] = [];
-	const realFetch = globalThis.fetch;
-	globalThis.fetch = (async (input: Request) => {
-		const body = input.body ? await input.text() : "";
-		seen.push({ method: input.method, url: input.url, headers: Object.fromEntries(input.headers), body });
-		if (input.url.endsWith("/redirect")) return new Response(null, { status: 302, headers: { location: "/elsewhere" } });
-		return new Response("origin says hi", { headers: { "content-type": "text/plain", "set-cookie": "s=1" } });
-	}) as typeof fetch;
-	t.after(() => { globalThis.fetch = realFetch; });
-	const { br, ca } = await setup({ hosts: [], intercept: ["origin.test"], handler: undefined }, recordingInner().backend, { host: "203.0.113.5" });
-	t.after(() => br.close());
 	const body = "a=1&b=2";
 	const r = await request(br.port, {
-		servername: "origin.test", ca,
-		raw: `POST /form?q=1 HTTP/1.1\r\nHost: origin.test\r\nCookie: c=d\r\nAccept-Encoding: gzip\r\nX-Custom: one\r\nX-Custom: two\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+		servername: "svc.test", ca,
+		raw: `POST /form?q=1 HTTP/1.1\r\nHost: svc.test\r\nCookie: c=d\r\nX-Custom: one\r\nX-Custom: two\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
 	});
 	assert.match(r.text, /^HTTP\/1\.1 200 OK\r\n/);
-	assert.match(r.text, /\r\nset-cookie: s=1\r\n/);
-	assert.equal(r.body.toString().split("\r\n").filter((l) => l.includes("origin says hi")).length, 1);
 	assert.equal(seen[0]!.method, "POST");
-	assert.equal(seen[0]!.url, "https://origin.test/form?q=1");
+	assert.equal(seen[0]!.url, "https://svc.test/form?q=1");
 	assert.equal(seen[0]!.headers.cookie, "c=d");
 	assert.equal(seen[0]!.headers["x-custom"], "one, two");
 	assert.equal(seen[0]!.headers.connection, undefined);
 	assert.equal(seen[0]!.headers.host, undefined);
-	// The guest asked for gzip; fetch() negotiates its own codings (one it cannot decode would reach the guest still coded).
-	assert.equal(seen[0]!.headers["accept-encoding"], undefined);
 	assert.equal(seen[0]!.body, body);
-	const red = await request(br.port, { servername: "origin.test", ca, raw: get("/redirect", "origin.test") });
-	assert.match(red.text, /^HTTP\/1\.1 302 [^]*\r\nlocation: \/elsewhere\r\n/);
-	const trace = await request(br.port, { servername: "origin.test", ca, raw: "TRACE / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n" });
-	assert.match(trace.text, /^HTTP\/1\.1 502 [^]*the method TRACE is not carried/);
+	assert.ok(seen[0]!.raw.some(([k, v]) => k === "host" && v === "svc.test"));
+	// Failures, pipelined on one keep-alive connection: each is answered 502 with the reason, and the next request is served.
+	const ka = (p: string) => `GET ${p} HTTP/1.1\r\nHost: svc.test\r\n\r\n`;
+	const all = await request(br.port, { servername: "svc.test", ca, raw: ka("/throw") + ka("/reject") + ka("/none") + get("/after") });
+	const heads = all.text.match(/^HTTP\/1\.1 \d+ [^\r]*\r\n/gm)!;
+	assert.deepEqual(heads.map((h) => h.slice(9, 12)), ["502", "502", "502", "200"], all.text);
+	assert.match(all.text, /the handler failed: boom\n/);
+	assert.match(all.text, /the handler failed: later boom\n/);
+	assert.match(all.text, /the handler returned no Response\n/);
+	assert.equal((all.text.match(/Connection: keep-alive/g) ?? []).length, 3, "the 502s keep the connection");
+	assert.ok(all.text.includes("ok /after"), all.text);
 });
 
 test("the install script, run on this host under a scratch root: one CA file and one marked block, both replaced; a bundle update-ca-certificates rebuilt; nothing rewritten when unchanged", async (t) => {
@@ -457,7 +452,8 @@ test("the install script, run on this host under a scratch root: one CA file and
 
 test("attachGuest: nothing intercepted until the install script succeeded; a failed one leaves it off and says why", async () => {
 	const ca = await caP;
-	const ok = tlsIntercept(undefined, { ca, hosts: ["svc.test"] });
+	const handler = () => new Response("ok");
+	const ok = tlsIntercept(undefined, { ca, hosts: ["svc.test"], handler });
 	assert.equal(ok.status.armed, false);
 	let script = "";
 	ok.attachGuest!(async (s) => { script = s; return { exitCode: 0, stdout: "kw-ca: ok\n", stderr: "" }; });
@@ -465,12 +461,12 @@ test("attachGuest: nothing intercepted until the install script succeeded; a fai
 	assert.equal(ok.status.armed, true);
 	assert.ok(script.includes((await ok.certificate()).split("\n")[1]!));
 	// Closed (the guest stopped): no longer armed, and another guest given the same object is not set up.
-	const reused = tlsIntercept(undefined, { ca, hosts: ["svc.test"] });
+	const reused = tlsIntercept(undefined, { ca, hosts: ["svc.test"], handler });
 	reused.attachGuest!(async () => ({ exitCode: 0, stdout: "kw-ca: ok\n", stderr: "" }));
 	await reused.ready;
 	reused.close();
 	assert.equal(reused.status.armed, false);
-	const bad = tlsIntercept(undefined, { ca, hosts: ["svc.test"], log: () => {} });
+	const bad = tlsIntercept(undefined, { ca, hosts: ["svc.test"], handler, log: () => {} });
 	bad.attachGuest!(async () => ({ exitCode: 4, stdout: "", stderr: "mount: permission denied" }));
 	await assert.rejects(bad.ready, /exited 4: mount: permission denied/);
 	assert.equal(bad.status.armed, false);
@@ -745,7 +741,7 @@ test("an inner backend whose connect() throws: the guest's connection is reset, 
 	process.on("unhandledRejection", onUnhandled);
 	try {
 		const inner: NetBackend = { connect() { throw new Error("inner is gone"); }, lookup: async () => [] };
-		const ti = tlsIntercept(inner, { ca, install: false, intercept: ["chosen.test"], log: () => {} });
+		const ti = tlsIntercept(inner, { ca, install: false, intercept: ["chosen.test"], handler: () => new Response("ok"), log: () => {} });
 		const ev: string[] = [];
 		const c = ti.connect({ host: "203.0.113.7", port: 443 }, { onConnect: () => ev.push("connect"), onData() {}, onEnd() {}, onDrain() {}, onClose: (e) => ev.push(`close ${e?.message}`) });
 		c.write(await clientHello({ servername: "other.test" }));
