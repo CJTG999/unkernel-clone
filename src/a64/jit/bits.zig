@@ -532,8 +532,11 @@ test "a64 jit bits: high multiply with and without wide Wasm instructions" {
     defer m.deinit();
     m.code(kt.code_va, &.{
         0x9bc1_7c02, // umulh x2, x0, x1
+        0x1400_03ff, // b to the following page
+    });
+    m.code(kt.code_va + 4096, &.{
         0x9b41_7c00, // smulh x0, x0, x1 (overwrites one operand)
-        0x1400_03fe, // b to the following page
+        0x1400_03ff, // b out of the region
     });
 
     const st = &m.cpu.priv.jit;
@@ -544,7 +547,11 @@ test "a64 jit bits: high multiply with and without wide Wasm instructions" {
         m.cpu.resetCache();
         st.caps = if (wide) host_caps else host_caps & ~jc.cap_wide_mul;
         st.max_bytes = 0;
+        // Make the one-way branch target a region candidate before the first
+        // block compiles. With cap_v2 the two members live in distinct functions.
+        _ = try m.cpu.lookupIn(@import("../tier.zig").Blocks, kt.code_va + 4096);
         const compiles = st.compiles;
+        const members = st.members_total;
         const entries = st.entries;
         const handbacks = st.handbacks;
         const min = 0x8000_0000_0000_0000;
@@ -560,15 +567,16 @@ test "a64 jit bits: high multiply with and without wide Wasm instructions" {
             m.regs.pc = kt.code_va;
             m.regs.x[0] = case.lhs;
             m.regs.x[1] = case.rhs;
-            try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(3));
-            try t.expectEqual(kt.code_va + 4096, m.regs.pc);
+            try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(4));
+            try t.expectEqual(kt.code_va + 8192, m.regs.pc);
             try t.expectEqual(case.unsigned, m.regs.x[2]);
             try t.expectEqual(case.signed, m.regs.x[0]);
         }
         try t.expectEqual(compiles + 1, st.compiles);
+        try t.expectEqual(members + 2, st.members_total);
         try t.expectEqual(entries + cases.len, st.entries);
         try t.expectEqual(handbacks, st.handbacks);
-        // There is one compiled block. Match each op through its local.set and drop.
+        // Both members share one module. Match each op through its local.set and drop.
         const wasm = st.buf[0..st.max_bytes];
         try t.expectEqual(wide, std.mem.indexOf(u8, wasm, &.{ 0xfc, 0x16, W.local_set, @intCast(cm.local(2)), W.drop }) != null);
         try t.expectEqual(wide, std.mem.indexOf(u8, wasm, &.{ 0xfc, 0x15, W.local_set, @intCast(cm.local(0)), W.drop }) != null);

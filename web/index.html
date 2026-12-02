@@ -159,6 +159,9 @@
 				"<" + t.tagName.toLowerCase() + "> load error (404, network or MIME type)", t.tagName === "SCRIPT");
 			return;
 		}
+		// Not a failure: a ResizeObserver callback changed a size an outer observer watches (a Wayland app's
+		// new size resizing its window, wayland/host.ts), and the browser delivers that one next frame instead.
+		if (!ev.error && /^ResizeObserver loop/.test(ev.message || "")) return;
 		// Scripts a browser or an extension injects (Brave's wallet touching window.ethereum, say) throw here too:
 		// drop an error that names no script of the page's origin (a blob: URL of it, or wasm), so it cannot fail the boot.
 		if (location.origin !== "null") {
@@ -226,7 +229,7 @@
 				</div>
 			</nav>
 			<div class="tb-right">
-				<button type="button" class="tb-btn"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8" /><path d="M6.3 6.8a8 8 0 1 0 11.4 0" /></svg></button>
+				<button type="button" class="tb-btn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8" /><path d="M6.3 6.8a8 8 0 1 0 11.4 0" /></svg></button>
 			</div>
 		</header>
 	</div>
