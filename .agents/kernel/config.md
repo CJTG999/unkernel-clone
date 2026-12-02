@@ -159,13 +159,34 @@
   load, attach, query, deny and detach, the conntrack table, a VXLAN link
   (2026-11-30, LLVM 22.1.8 and Binaryen 133). Runtime cost (memcg
   charging) is not measured.
+- SWAP with ZRAM (ZSMALLOC, the lz4 backend only, lz4 the default) and
+  ZSWAP (off until `zswap.enabled=1`, lz4): swap on `/dev/zram0`, which
+  the base's `/init` sets up from `kw.zram=SIZE` (MiB, or a percentage
+  of the memory), or on `/data/swapfile` from `kw.swapfile=SIZE` with
+  zswap in front (the SDK's and CLI's `zram` and `zswap`, the page's Swap
+  option; kernel/guest.md). Together +121,539 bytes on `vmlinux32.wasm`
+  (+42,694 gzip -9n; SWAP and ZRAM alone +103,101 and +35,906), 4 KiB of
+  RAM, no imports (2026-11-30, LLVM 22.1.8 and Binaryen 133); ZRAM with
+  the lzo and zstd backends as well was +526 KB (+131 KB gzip). Compiled
+  in and unused it
+  changes nothing measurable (test/profile.ts on Alpine, 1 CPU, 5 runs:
+  score 753, 764, 771 without against 769, 770 with; i7-10700K, Node
+  24.22). In the guest (Debian, 512 MiB): 64 MiB of /usr/lib written to
+  and read from `/dev/zram0` with O_DIRECT in 122 and 31 ms with lz4
+  (ratio 2.07), 122 and 68 ms with lzo-rle (2.07), 408 and 123 ms with
+  zstd (2.69). 283 MB of /usr in a tmpfs on 256 MiB with lz4 swap (about
+  150 MiB swapped): filled in 2.15 s and read in 1.5 s, against 1.2 s and
+  0.78 s on 1 GiB without swap; with zswap and a 241 MiB swap file
+  instead 2.2 s and 1.5 s (28,410 pages written back to the file). A fill
+  past memory and swap together stalls in page allocation rather than
+  calling the OOM killer (2 CPUs, 231 MiB, 114 MiB of zram, 283 MB).
 - `FRAME_WARN=3072`: clang's wasm backend gives each variadic call its own
   16-byte stack slot (`snmp_seq_show` 2304 bytes, all others under 1024).
   The kernel builds without warnings; keep it that way.
 
 ## What is off
 
-- IPV6, modules, swap, kallsyms and BPF_SYSCALL are off (the SMP kernel
+- IPV6, modules, kallsyms and BPF_SYSCALL are off (the SMP kernel
   has BPF_CGDEV_ONLY, above); KEYS is off in the UP kernel. SECCOMP and SECCOMP_FILTER are on (filters run on the BPF
   interpreter; syscalls a filter always allows skip it).
 - IKCONFIG/IKCONFIG_PROC: clang crashes on `kernel/configs.o`.
@@ -177,7 +198,6 @@ has moved a lot:
 | Option(s) | raw | gzip | RAM | enables / checked |
 | --- | ---: | ---: | ---: | --- |
 | KEYS | +64 KB | +24 KB | 4 KiB | keyctl (systemd's other ENOSYS), cryptsetup |
-| SWAP + ZRAM (lzo-rle) | +96 KB | +36 KB | 4 KiB | swap for 256 MiB phones; 64 MiB zram swapon worked |
 | TLS + CRYPTO_CHACHA20POLY1305 | +181 KB | +66 KB | 40 KiB | kTLS works, but curl, Node, Go, rustls, BoringSSL and busybox wget never use it |
 | IO_URING | +192 KB | +71 KB | 16 KiB | liburing, PostgreSQL |
 | IPV6 | +467 KB | +170 KB | 52 KiB | `::1` ping worked; out of scope for now |

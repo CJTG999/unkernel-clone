@@ -45,6 +45,9 @@ export interface WorkerBootSpec {
 	memoryMiB: number;
 	memoryFallbackMiB?: number[];
 	memory64?: boolean;
+	/** CreateKernelOptions.zram and zswap. */
+	zram?: boolean | number;
+	zswap?: boolean | number;
 	jit?: boolean;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
