@@ -18,7 +18,7 @@ import type { NetBackend, NetConnection, NetConnectionEvents } from "../js/core/
 import { NetStack, ip4 } from "../js/core/net.ts";
 import { tlsIntercept, installScript, type TlsInterceptOptions } from "../js/core/net-tls.ts";
 import { httpServe } from "../js/core/net-fetch.ts";
-import { generateTlsCa, loadTlsCa } from "../js/core/tls-cert.ts";
+import { generateTlsCa, LeafStore, loadTlsCa } from "../js/core/tls-cert.ts";
 import { directBackend } from "../js/node/net.ts";
 import { GUEST, ipv4, until } from "./net-helpers.ts";
 
@@ -148,6 +148,10 @@ test("certificates: a CA and a leaf per name that OpenSSL (Node) verifies for th
 	const loaded = await loadTlsCa(ca);
 	assert.equal(loaded.pem, ca.cert);
 	await assert.rejects(loadTlsCa({ cert: ca.cert, key: (await generateTlsCa()).key }), /does not match/);
+	// A certificate that clients would not take as a root is refused here, with the reason.
+	await assert.rejects(loadTlsCa(await generateTlsCa({ days: -1 })), /expired on/);
+	const leaf = await new LeafStore(loaded).get("leaf.test");
+	await assert.rejects(loadTlsCa({ cert: leaf.der, key: leaf.key }), /is not a CA/);
 	// An extractable one round-trips through PKCS#8 PEM.
 	const ex = await generateTlsCa({ extractable: true });
 	const pkcs8 = Buffer.from(await crypto.subtle.exportKey("pkcs8", ex.key)).toString("base64");

@@ -284,20 +284,29 @@ export async function loadTlsCa(ca: TlsCa): Promise<LoadedCa> {
 	const [algT] = children(der, spkiT);
 	const alg = algT ? children(der, algT).map((t) => t.tag === 0x06 ? oidString(der, t) : "") : [];
 	if (alg[0] !== OID.ecPublicKey || alg[1] !== OID.p256) throw new Error("tlsIntercept: the CA's key must be ECDSA P-256");
-	let ski: Bytes | undefined;
+	let ski: Bytes | undefined, isCa = false;
 	const extsT = f.find((t) => t.tag === 0xa3);
 	if (extsT) {
 		const [list] = children(der, extsT);
 		for (const e of list ? children(der, list) : []) {
 			const [idT, ...rest] = children(der, e);
-			if (idT && oidString(der, idT) === OID.ski) {
-				const val = rest[rest.length - 1]!;                      // extnValue OCTET STRING, holding an OCTET STRING
-				const inner = readTlv(der, val.body, val.end);
-				ski = der.slice(inner.body, inner.end);
+			const id = idT && oidString(der, idT);
+			if (id !== OID.ski && id !== OID.basicConstraints) continue;
+			const val = rest[rest.length - 1]!;                          // extnValue: an OCTET STRING holding the value
+			const inner = readTlv(der, val.body, val.end);
+			if (id === OID.ski) ski = der.slice(inner.body, inner.end);
+			else {
+				const [cA] = children(der, inner);                       // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }
+				isCa = cA?.tag === 0x01 && der[cA.body] !== 0;
 			}
 		}
 	}
-	const [, notAfterT] = children(der, validity);
+	// Clients refuse a chain whose root is no CA or out of its validity: say so here instead.
+	if (!isCa) throw new Error("tlsIntercept: the CA certificate is not a CA (basicConstraints cA is not set)");
+	const [notBeforeT, notAfterT] = children(der, validity);
+	const now = Date.now();
+	if (notAfterT && parseTime(der, notAfterT).getTime() <= now) throw new Error(`tlsIntercept: the CA certificate expired on ${parseTime(der, notAfterT).toISOString()}`);
+	if (notBeforeT && parseTime(der, notBeforeT).getTime() > now) throw new Error(`tlsIntercept: the CA certificate is not valid before ${parseTime(der, notBeforeT).toISOString()}`);
 	const key = ca.key instanceof CryptoKey ? ca.key
 		: await crypto.subtle.importKey("pkcs8", fromPem(ca.key, "PRIVATE KEY"), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
 	// The key must be the certificate's: sign and verify a probe.
