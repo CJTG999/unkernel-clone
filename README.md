@@ -922,6 +922,13 @@ encoded and decode one just before its restore. The CLI's `--input
 '{save=FILE}'` and `--restore FILE` use it, and the page suspends a
 session with it.
 
+A host short of memory can avoid both machine-sized copies:
+`snapshot({ commit, liveMemory: true })` hands `commit` the kernel's own
+memory (valid until `commit` returns) and `snap.freePages`, the bitmap of
+pages whose content does not matter, and a restore may give `memoryBytes`
+and `fillMemory(dst)` instead of `memory`, to fill the new kernel's memory
+from wherever the snapshot was stored.
+
 ### Run it in a worker
 
 ```js

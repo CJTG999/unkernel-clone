@@ -45,12 +45,12 @@ import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
 import { IRQ_USB, UsbDevice } from "./usb.ts";
-import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, snapshotMemoryBytes, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import { SMP_PATCH_SECTION } from "./kpatch.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
-import { STACK_DROPPED, WasiHost, dropStack, stackDropped } from "./wasi.ts";
+import { STACK_DROPPED, WasiHost, dropStack, guestNowMs, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 const IRQ_CONSOLE = 1;
@@ -86,6 +86,7 @@ interface SnapshotWaiter {
 	commit?: SnapshotOptions["commit"];
 	commitTimeoutMs: number;
 	hold?: SnapshotOptions["hold"];
+	liveMemory: boolean;
 }
 
 /**
@@ -920,8 +921,9 @@ export class Kernel {
 	 * waits on for the caller's decision); a failed commit lets it go on
 	 * (SnapshotCommitError).
 	 */
-	snapshot({ stop = false, commit, commitTimeoutMs = SNAPSHOT_COMMIT_TIMEOUT_MS, hold, dropCaches = stop || !!commit }: SnapshotOptions = {}): Promise<KernelSnapshot> {
+	snapshot({ stop = false, commit, commitTimeoutMs = SNAPSHOT_COMMIT_TIMEOUT_MS, hold, dropCaches = stop || !!commit, liveMemory = false }: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		if (this.irqAddr === undefined || this.result) return Promise.reject(new Error("snapshot: the kernel is not running"));
+		if (liveMemory && !commit) return Promise.reject(new TypeError("snapshot: liveMemory needs commit"));
 		if (this.snapshotWaiter || this.snapshotHeld) return Promise.reject(new Error("snapshot: one is in progress"));
 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
 		if (hold !== undefined && (typeof hold !== "function" || !commit)) return Promise.reject(new TypeError("snapshot: hold must be a function, and needs commit"));
@@ -938,7 +940,7 @@ export class Kernel {
 			if (why) return Promise.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${why}`));
 		}
 		const p = new Promise<KernelSnapshot>((resolve, reject) => (this.snapshotWaiter = {
-			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold,
+			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold, liveMemory,
 		}));
 		// Both bits at once: the kernel takes them together (one it does not know is ignored).
 		this.setIrqBits(1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0));
@@ -955,13 +957,14 @@ export class Kernel {
 		// Overwrites the data segments that instantiation applied; the
 		// kernel then enters at kw_resume, never at _start.
 		const end = this.exports._end;
-		restoreSnapshotMemory(this.u8(), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
+		if (s.fillMemory) s.fillMemory(this.u8());
+		else restoreSnapshotMemory(this.u8(), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
 		// Requests raised before the snapshot are gone; a console of another
 		// size makes hvc_wasm read the new one.
 		const resized = !!this.consoleSize && this.consoleSize !== s.consoleSize;
 		this.dv().setUint32(this.irqAddr!, resized ? 1 << IRQ_CONSOLE : 0, true);
 		if (!this.consoleSize) this.consoleSize = s.consoleSize;
-		this.wasi.monoOffset = s.monotonicMs - performance.now();
+		this.wasi.monoOffset = s.monotonicMs - guestNowMs();
 		this.restoreDevices(s.devices ?? {});
 	}
 
@@ -1049,7 +1052,11 @@ export class Kernel {
 		pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
 		const snap: KernelSnapshot = {
 			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
-			...copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
+			// liveMemory: the kernel stays at this point until commit returns, so commit may read memory
+			// in place (with the free-page bitmap) instead of a copy as large as the machine.
+			...(w.liveMemory
+				? { memory: this.u8(), freeBytes: 0, freePages: freeBits ? this.u8().slice(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null }
+				: copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0))),
 			monotonicMs: this.wasi.monotonicMs(),
 			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
 			devices: this.saveDevices(),
@@ -1298,7 +1305,7 @@ export class Kernel {
 				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
 			if (why) throw new Error(`snapshot: ${why}`);
 		}
-		const memoryMiB = restore ? restore.memory.byteLength / 1048576 : this.opts.memoryMiB ?? 2048;
+		const memoryMiB = restore ? snapshotMemoryBytes(restore) / 1048576 : this.opts.memoryMiB ?? 2048;
 		const bundled = bundledBoot(module);
 		const initrd = restore ? null : this.opts.initrd === undefined ? bundled.initrd : this.opts.initrd;
 		const cmdline = this.opts.cmdline ?? bundled.cmdline ?? "";
@@ -1309,7 +1316,7 @@ export class Kernel {
 		this.sharedMemory = moduleIsSharedMemory(module);
 		if (restore) {
 			// No fallback sizes: the kernel sized RAM from this memory at boot.
-			this.memory = Kernel.newMemory(restore.memory.byteLength / 65536, this.memory64, this.sharedMemory);
+			this.memory = Kernel.newMemory(snapshotMemoryBytes(restore) / 65536, this.memory64, this.sharedMemory);
 			this.onStage("memory", { mib: memoryMiB, requestedMiB: memoryMiB, failures: [], memory64: this.memory64 });
 		} else {
 			this.memory = this.allocateMemory(memoryMiB, initrd?.length ?? 0);

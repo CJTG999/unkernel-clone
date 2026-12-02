@@ -2407,6 +2407,35 @@ console.log(stdout.trim());
 		await b.waitFor(new RegExp(`got-${sum}-1`));
 	});
 
+	test("snapshot({ commit, liveMemory }): commit reads the kernel's own memory and the free-page bitmap, and a restore fills memory through memoryBytes and fillMemory", async (t) => {
+		const vm = await boot(t, { vsock: false, log: () => {} });
+		assert.ok(vm instanceof sdk.KernelInstance);
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		vm.write("X=kept; echo $((6*7)) > /tmp/f; (while :; do usleep 50000; done) & echo saved-$X\n");
+		await a.waitFor(/saved-kept/);
+		await assert.rejects(vm.snapshot({ liveMemory: true }), /liveMemory needs commit/);
+		// Only the pages in use are kept, as a host that stores a snapshot in pieces would.
+		const PAGE = 4096, kept = new Map<number, Uint8Array>();
+		let memoryBytes = 0, free = 0;
+		const snap = await vm.snapshot({ liveMemory: true, commit: (s) => {
+			memoryBytes = s.memory.byteLength;
+			const bits = s.freePages ?? new Uint8Array(0);
+			for (let p = 0; p < memoryBytes / PAGE; p++) {
+				if (p < bits.length * 8 && bits[p >> 3]! & (1 << (p & 7))) free++;
+				else kept.set(p, s.memory.slice(p * PAGE, (p + 1) * PAGE));
+			}
+		} });
+		assert.equal(memoryBytes, 2048 * 1048576);
+		assert.ok(free * PAGE > 256 * 1048576, `free pages: ${free}`);
+
+		const fillMemory = (dst: Uint8Array) => { for (const [p, page] of kept) dst.set(page, p * PAGE); };
+		const vm2 = await boot(t, { vsock: false, restore: { ...snap, memory: new Uint8Array(0), memoryBytes, fillMemory }, log: () => {} });
+		const b = screen(vm2);
+		vm2.write("jobs > /tmp/j; echo got-$X-$(cat /tmp/f)-$(grep -c Running /tmp/j)\n");
+		await b.waitFor(/got-kept-42-1/);
+	});
+
 	test("snapshot() with display, evdev and sound: the restored glimmer keeps its picture, its open devices and its stream, and reads a key (Alpine)", { skip: noAlpine }, async (t) => {
 		const opts = (events: string[], chunks: number[], modes: Array<string | null>, inputs: string[]) => ({
 			log: () => {}, vsock: false, distro: alpine!, display: { width: 320, height: 240 },

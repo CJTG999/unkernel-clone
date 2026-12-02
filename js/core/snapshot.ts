@@ -97,6 +97,20 @@ export interface KernelSnapshot {
 	memory: Uint8Array;
 	/** Bytes of free pages left out of `memory` (0 if the kernel reported none). */
 	freeBytes?: number;
+	/**
+	 * snapshot({ liveMemory }): `memory` is the running kernel's own memory,
+	 * valid only until `commit` returns, and this is the bitmap of the pages
+	 * the kernel reported free (one bit per 4 KiB page, least significant
+	 * first), whose content does not matter.
+	 */
+	freePages?: Uint8Array | null;
+	/**
+	 * For a restore that does not hold the whole memory in one buffer: its
+	 * size in bytes (instead of `memory.byteLength`) and a function that
+	 * fills the new kernel's zeroed memory, called once and synchronously.
+	 */
+	memoryBytes?: number;
+	fillMemory?: (dst: Uint8Array) => void;
 	/** The guest's monotonic clock at the snapshot, in ms; a restore continues from it. */
 	monotonicMs: number;
 	/** rows << 16 | cols, 0 = unknown. */
@@ -173,6 +187,14 @@ export interface SnapshotOptions {
 	 * at), false for one it runs on from. A kernel that cannot ignores it.
 	 */
 	dropCaches?: boolean;
+	/**
+	 * With `commit`: hand it the kernel's own memory and the free-page bitmap
+	 * (KernelSnapshot.freePages) instead of a copy, for a host that stores the
+	 * snapshot in pieces and has no room for a second machine-sized buffer (a
+	 * Cloudflare Durable Object in a 128 MB isolate). The memory is the
+	 * snapshot's only until `commit` returns; free pages are not zeroed.
+	 */
+	liveMemory?: boolean;
 }
 
 /** How a snapshot({ commit, hold }) hold ends: the kernel goes on, or stops at the snapshot. */
@@ -495,4 +517,9 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
 	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
 		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
+}
+
+/** A restore's memory size: `memoryBytes` where the snapshot fills memory itself (KernelSnapshot.fillMemory). */
+export function snapshotMemoryBytes(s: KernelSnapshot): number {
+	return s.memoryBytes ?? s.memory.byteLength;
 }
