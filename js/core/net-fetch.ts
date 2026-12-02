@@ -68,6 +68,8 @@ export interface HttpServeRequest {
 	method: string;
 	/** The origin-form target (path and query); an absolute-form one is reduced to it. */
 	path: string;
+	/** An absolute-form target's authority (`host[:port]`, as written), which takes the place of Host. */
+	authority?: string;
 	/** The guest's headers, names in lower case, in order (hop-by-hop ones included). */
 	headers: [string, string][];
 	/** The request body, read in full (only with `maxBody`). */
@@ -124,9 +126,11 @@ function parseHead(head: string, anyMethod: boolean): HttpServeRequest {
 	if (!anyMethod && method !== "GET" && method !== "HEAD") return bad(405);
 	if (method === "CONNECT") return bad(405, "CONNECT is not served here (this is not a proxy)\n");
 	// Absolute form (a proxy request): keep the path.
-	const path = /^https?:\/\//i.test(target) ? target.replace(/^https?:\/\/[^/]*/i, "") || "/" : target;
+	const absolute = /^https?:\/\//i.test(target);
+	const path = absolute ? target.replace(/^https?:\/\/[^/]*/i, "") || "/" : target;
 	if (!path.startsWith("/")) return bad(400);
-	return { method, path, headers, close, http10 };
+	const authority = absolute ? /^https?:\/\/([^/?#]*)/i.exec(target)![1] : undefined;
+	return { method, path, headers, close, http10, ...(authority !== undefined && { authority }) };
 }
 
 /**

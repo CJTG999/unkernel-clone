@@ -326,9 +326,11 @@ export function tlsIntercept(inner: NetBackend | undefined, opts: TlsInterceptOp
 			url: origin,
 			log,
 			answer: async (raw, signal) => {
-				const hostHdr = raw.headers.find(([k]) => k === "host")?.[1];
+				// An absolute-form target's authority takes the place of Host (RFC 9112 3.2.2): either must be the SNI's name.
+				const hostHdr = raw.authority ?? raw.headers.find(([k]) => k === "host")?.[1];
+				const what = raw.authority !== undefined ? "request target's host" : "Host header";
 				const host = hostHdr === undefined ? undefined : normName(hostHdr.startsWith("[") ? hostHdr : hostHdr.replace(/:\d*$/, ""));
-				if (host !== undefined && host !== info.name) return failure(421, `the Host header (${hostHdr}) is not the TLS server name (${info.name})`);
+				if (host !== undefined && host !== info.name) return failure(421, `the ${what} (${hostHdr}) is not the TLS server name (${info.name})`);
 				if (raw.headers.some(([k, v]) => k === "upgrade" && /websocket/i.test(v)))
 					return failure(501, "WebSocket upgrades are not carried on intercepted connections");
 				const url = origin + raw.path;

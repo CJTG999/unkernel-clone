@@ -669,3 +669,12 @@ test("output backpressure: a paused connection stops the response's body at a bo
 	assert.ok(got > total, `the whole body arrived (${got} bytes with the head and chunk framing)`);
 	t.close();
 });
+
+test("an absolute-form request target is held to the SNI like Host: another host is a 421, the same one is served", async (t) => {
+	const { br, ca } = await setup();
+	t.after(() => br.close());
+	const other = await request(br.port, { servername: "svc.test", ca, raw: "GET https://evil.test/x HTTP/1.1\r\nHost: svc.test\r\nConnection: close\r\n\r\n" });
+	assert.match(other.text, /^HTTP\/1\.1 421 [^]*request target's host \(evil\.test\) is not the TLS server name/);
+	const same = await request(br.port, { servername: "svc.test", ca, raw: "GET https://SVC.test:443/x?y HTTP/1.1\r\nHost: svc.test\r\nConnection: close\r\n\r\n" });
+	assert.equal(same.body.toString(), "hello /x GET\n");
+});
