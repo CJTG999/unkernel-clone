@@ -20,7 +20,7 @@
 
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
-import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
+import { ERRNO, STACK_DROPPED, captureWaitChannel, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 /** What CPU 0's host sends to start a CPU (structured-cloneable). */
@@ -284,6 +284,9 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 			const n = Math.min(s.length, Number(max) - 1);
 			u8().set(s.subarray(0, n), Number(buf));
 			u8()[Number(buf) + n] = 0;
+		},
+		wasm_capture_wchan(buf: bigint, size: bigint): void {
+			captureWaitChannel(u8().subarray(Number(buf), Number(buf + size)));
 		},
 		// (JSPI) Park prev, run next, as on CPU 0 (kernel.ts), with this thread's stacks.
 		wasm_switch_to: new WebAssembly.Suspending((prev: bigint, next: bigint, isNew: unknown, prevDead: unknown) => {

@@ -56,6 +56,26 @@ export const EXIT_PANIC = 253;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/** Capture the first named Wasm frame above the scheduler on the outgoing stack. */
+export function captureWaitChannel(buffer: Uint8Array): void {
+	const stack = new Error().stack;
+	let inScheduler = false;
+	buffer[0] = 0;
+	if (typeof stack !== "string") return;
+	for (const frame of stack.split("\n")) {
+		const match = /^\s*at (?:vmlinux(?:\.unstripped)?\.)?([\w.]+) \(wasm:|^([\w.]+)@wasm:/.exec(frame);
+		const name = match?.[1] ?? match?.[2];
+		if (!name) continue;
+		if (/^(?:__)?(?:io_)?schedule(?:[_.]|$)/.test(name)) {
+			inScheduler = true;
+		} else if (inScheduler) {
+			const { written } = encoder.encodeInto(name, buffer.subarray(0, -1));
+			buffer[written] = 0;
+			return;
+		}
+	}
+}
+
 /**
  * A promise that never settles: parks a JSPI-suspended kernel stack for good.
  * V8 keeps a suspended stack as a garbage-collection root, with everything

@@ -164,7 +164,7 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/Kbuild                         |    1 +
- arch/wasm/Kconfig                        |  119 +++
+ arch/wasm/Kconfig                        |  126 +++
  arch/wasm/Kconfig.debug                  |    1 +
  arch/wasm/Makefile                       |   64 ++
  arch/wasm/include/asm/Kbuild             |   11 +
@@ -196,7 +196,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/park.h             |   77 ++
  arch/wasm/include/asm/pgalloc.h          |   42 +
  arch/wasm/include/asm/pgtable.h          |  535 ++++++++++
- arch/wasm/include/asm/processor.h        |   98 ++
+ arch/wasm/include/asm/processor.h        |  105 ++
  arch/wasm/include/asm/ptrace.h           |   72 ++
  arch/wasm/include/asm/random.h           |    8 +
  arch/wasm/include/asm/seccomp.h          |   17 +
@@ -213,7 +213,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/unistd.h           |   13 +
  arch/wasm/include/asm/vmalloc.h          |    6 +
  arch/wasm/include/asm/wasi.h             |  143 +++
- arch/wasm/include/asm/wasm.h             |  132 +++
+ arch/wasm/include/asm/wasm.h             |  135 +++
  arch/wasm/include/uapi/asm/Kbuild        |    2 +
  arch/wasm/include/uapi/asm/auxvec.h      |   26 +
  arch/wasm/include/uapi/asm/bitsperlong.h |   14 +
@@ -241,7 +241,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/irqflags.c              |   10 +
  arch/wasm/kernel/kwemu_stub.c            |   51 +
  arch/wasm/kernel/park.c                  | 1158 ++++++++++++++++++++++
- arch/wasm/kernel/process.c               |  500 ++++++++++
+ arch/wasm/kernel/process.c               |  526 ++++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
  arch/wasm/kernel/ptrace.c                |  263 +++++
  arch/wasm/kernel/random.c                |   19 +
@@ -269,7 +269,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10441 insertions(+)
+ 106 files changed, 10484 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -384,7 +384,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/Kconfig
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,126 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +menu "Wasm-specific options"
@@ -457,6 +457,13 @@ new file mode 100644
 +	  (zig build -Dkwemu-atomics=true). Parking and snapshots
 +	  (KW_PARK) work on SMP too; a snapshot restores only with the
 +	  CPU count it was saved with.
++
++config WASM_WCHAN
++	bool "Report wait channels for sleeping tasks"
++	depends on SMP && PROC_FS
++	help
++	  Record the blocking Wasm function in /proc/PID/wchan. This uses
++	  the host's stack trace when a sleeping task switches out.
 +
 +# Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
 +# and the snapshots built on it (kernel.md, Parking).
@@ -2708,7 +2715,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/processor.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,105 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PROCESSOR_H
@@ -2739,6 +2746,10 @@ new file mode 100644
 +struct task_struct;
 +struct pt_regs;
 +
++#ifdef CONFIG_WASM_WCHAN
++bool wasm_get_wchan(struct task_struct *task, char *name);
++#endif
++
 +#ifdef CONFIG_SMP
 +/*
 + * A CPU spinning with interrupts on (a lock, a csd wait) takes pending
@@ -2759,6 +2770,9 @@ new file mode 100644
 +#define arch_cond_resched_poll kw_cond_resched_poll
 +
 +struct thread_struct {
++#ifdef CONFIG_WASM_WCHAN
++	char wait_channel[128];
++#endif
 +	int (*fn)(void *);	/* kernel thread entry (until first run) */
 +	void *fn_arg;
 +	/* Parking (kernel/park.c): how the task resumes on a fresh stack. */
@@ -3705,7 +3719,7 @@ diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/wasm.h
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,135 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_WASM_H
@@ -3760,6 +3774,9 @@ new file mode 100644
 +
 +void wasm_dump_stacktrace(char *buffer, unsigned long max_size)
 +	__unkernel_import(wasm_dump_stacktrace);
++
++void wasm_capture_wchan(char *buffer, unsigned long size)
++	__unkernel_import(wasm_capture_wchan);
 +
 +/*
 + * A snapshot the host asked for (WASM_IRQ_SNAPSHOT) reached its end:
@@ -7147,7 +7164,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/process.c
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,526 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Tasks and context switching.
@@ -7176,6 +7193,24 @@ new file mode 100644
 +#include <asm/kwcpu.h>
 +#include <asm/park.h>
 +#include <asm/wasm.h>
++
++#ifdef CONFIG_WASM_WCHAN
++static int copy_wait_channel(struct task_struct *task, void *name)
++{
++	unsigned int state = READ_ONCE(task->__state);
++
++	if (!(state & TASK_NORMAL) || task->on_rq ||
++	    smp_load_acquire(&task->on_cpu))
++		return 0;
++	return strscpy(name, task->thread.wait_channel,
++		       sizeof(task->thread.wait_channel)) > 0;
++}
++
++bool wasm_get_wchan(struct task_struct *task, char *name)
++{
++	return task_call_func(task, copy_wait_channel, name);
++}
++#endif
 +
 +#ifdef CONFIG_SMP
 +/*
@@ -7315,6 +7350,7 @@ new file mode 100644
 +struct task_struct *__sched
 +__switch_to(struct task_struct *prev, struct task_struct *next)
 +{
++	unsigned int prev_state;
 +	int is_new = 0;
 +
 +#ifdef CONFIG_SMP
@@ -7356,8 +7392,15 @@ new file mode 100644
 +	}
 +#endif
 +
-+	return wasm_arch_switch(prev, next, is_new,
-+				READ_ONCE(prev->__state) == TASK_DEAD);
++	prev_state = READ_ONCE(prev->__state);
++#ifdef CONFIG_WASM_WCHAN
++	if ((prev_state & TASK_NORMAL) && !prev->on_rq)
++		wasm_capture_wchan(prev->thread.wait_channel,
++				   sizeof(prev->thread.wait_channel));
++	else
++		prev->thread.wait_channel[0] = '\0';
++#endif
++	return wasm_arch_switch(prev, next, is_new, prev_state == TASK_DEAD);
 +}
 +
 +#ifdef CONFIG_SMP

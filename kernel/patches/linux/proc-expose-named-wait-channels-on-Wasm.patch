@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: athrvd7 <dahakeatharva26@gmail.com>
+Date: Wed, 2 Dec 2026 07:20:40 +0000
+Subject: [PATCH] proc: expose named wait channels on Wasm
+
+---
+ fs/proc/base.c | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -405,15 +405,16 @@ static const struct file_operations proc_pid_cmdline_ops = {
+ 	.llseek	= generic_file_llseek,
+ };
+ 
+-#ifdef CONFIG_KALLSYMS
++#if defined(CONFIG_KALLSYMS) || defined(CONFIG_WASM_WCHAN)
+ /*
+- * Provides a wchan file via kallsyms in a proper one-value-per-file format.
+- * Returns the resolved symbol to user space.
++ * Provides a wchan file with the name of the task's wait channel.
+  */
+ static int proc_pid_wchan(struct seq_file *m, struct pid_namespace *ns,
+ 			  struct pid *pid, struct task_struct *task)
+ {
++#ifndef CONFIG_WASM_WCHAN
+ 	unsigned long wchan;
++#endif
+ 	char symname[KSYM_NAME_LEN];
+ 	int err;
+ 
+@@ -423,8 +424,12 @@ static int proc_pid_wchan(struct seq_file *m, struct pid_namespace *ns,
+ 	if (!ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS))
+ 		goto print0;
+ 
++#ifdef CONFIG_WASM_WCHAN
++	if (wasm_get_wchan(task, symname)) {
++#else
+ 	wchan = get_wchan(task);
+ 	if (wchan && !lookup_symbol_name(wchan, symname)) {
++#endif
+ 		seq_puts(m, symname);
+ 		up_read(&task->signal->exec_update_lock);
+ 		return 0;
+@@ -435,7 +440,7 @@ static int proc_pid_wchan(struct seq_file *m, struct pid_namespace *ns,
+ 	up_read(&task->signal->exec_update_lock);
+ 	return 0;
+ }
+-#endif /* CONFIG_KALLSYMS */
++#endif
+ 
+ static int lock_trace(struct task_struct *task)
+ {
+@@ -3327,7 +3332,7 @@ static const struct pid_entry tgid_base_stuff[] = {
+ #ifdef CONFIG_SECURITY
+ 	DIR("attr",       S_IRUGO|S_IXUGO, proc_attr_dir_inode_operations, proc_attr_dir_operations),
+ #endif
+-#ifdef CONFIG_KALLSYMS
++#if defined(CONFIG_KALLSYMS) || defined(CONFIG_WASM_WCHAN)
+ 	ONE("wchan",      S_IRUGO, proc_pid_wchan),
+ #endif
+ #ifdef CONFIG_STACKTRACE
+@@ -3682,7 +3687,7 @@ static const struct pid_entry tid_base_stuff[] = {
+ #ifdef CONFIG_SECURITY
+ 	DIR("attr",      S_IRUGO|S_IXUGO, proc_attr_dir_inode_operations, proc_attr_dir_operations),
+ #endif
+-#ifdef CONFIG_KALLSYMS
++#if defined(CONFIG_KALLSYMS) || defined(CONFIG_WASM_WCHAN)
+ 	ONE("wchan",     S_IRUGO, proc_pid_wchan),
+ #endif
+ #ifdef CONFIG_STACKTRACE

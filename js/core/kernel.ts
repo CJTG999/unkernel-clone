@@ -49,7 +49,7 @@ import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awa
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
-import { STACK_DROPPED, WasiHost, dropStack, stackDropped } from "./wasi.ts";
+import { STACK_DROPPED, WasiHost, captureWaitChannel, dropStack, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 const IRQ_CONSOLE = 1;
@@ -1141,6 +1141,9 @@ export class Kernel {
 			},
 			wasm_driver_console_size: (): number => k.consoleSize,
 			// SMP (CONFIG_SMP kernels import these).
+			wasm_capture_wchan(buf: bigint, size: bigint): void {
+				captureWaitChannel(k.u8().subarray(Number(buf), Number(buf + size)));
+			},
 			wasm_init_flag(): bigint {
 				const flag = k.exports?.__wasm_init_memory_flag;
 				return flag instanceof WebAssembly.Global ? BigInt(flag.value) : 0n;
