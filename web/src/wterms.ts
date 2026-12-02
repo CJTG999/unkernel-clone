@@ -53,15 +53,15 @@
 //   A session that is gone (not attached within kwtty's 60 s) gives a tty N
 //   terminal a new shell, with a gray line saying so; a named one (an app)
 //   shows that it ended.
-// - Each has its own size, its Terminal window's box (shared by its tabs;
-//   hidden ones keep it, since they are hidden with visibility): wterm
-//   refits to it, and it goes to the shell with resize() (SIGWINCH).
 // - Sessions using Ghostty advertise 24-bit colour with COLORTERM=truecolor.
 // - A program's OSC 52 copy goes to the page's clipboard (clipboardFor()),
 //   at once only from the focused terminal right after a key or a click in
 //   it. A background copy or a browser refusal gets a Copy button.
 //   Old guests cannot distinguish history from live output on reattach;
 //   clipboard requests from those reattached sessions stay disabled.
+// - Each has its own size, its Terminal window's box (shared by its tabs;
+//   hidden ones keep it, since they are hidden with visibility): wterm
+//   refits to it, and it goes to the shell with resize() (SIGWINCH).
 // - A tty N one (opened without a name) shows the program in the
 //   foreground of its terminal as its tab's title (vim, top) while it is
 //   not the shell itself. Every second while such a terminal runs, one
@@ -69,12 +69,12 @@
 //   hidden or the system paused or suspended, nor while the last one still runs.
 import { WTerm } from "@wterm/dom";
 import type { GhosttyCore } from "@wterm/ghostty";
+import { newCore, usingFallback } from "./termcore.ts";
 import { trackBottom, type Bottom } from "./bottom.ts";
 import { APPLE, keyFor, PREFIX } from "./keys.ts";
 import { KW, type TerminalInfo, type TerminalsApi } from "./kw.ts";
 import { PtyError, type KernelHandle, type Pty } from "./sdk.ts";
 import { isHeld, ui$ } from "./store.ts";
-import { newCore, usingFallback } from "./termcore.ts";
 import { FX_END } from "./wmfx.ts";
 import {
 	addTab, CONSOLE_WIN, currentTerminal, isTabShown, MAX_TERMINALS, removeTab, selectTab, setCurrent, setTermHooks, setTerms, showTab,
@@ -397,6 +397,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 
 	/** Read the session's output for as long as it lasts (see the top of this file). */
 	async function pump(t: OpenTerm, s: Pty) {
+		if (!t.term) return;
 		const reader = s.output.getReader();
 		let since = performance.now(), bytes = 0;
 		try {
@@ -404,7 +405,7 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 				const r = await reader.read();
 				if (r.done) return;
 				if (t.gone) { void reader.cancel(); return; } // closed: discard the rest, so `ended` settles
-				t.term?.write(r.value);
+				t.term.write(r.value);
 				bytes += r.value.length;
 				if (bytes >= SLICE_BYTES || performance.now() - since >= SLICE_MS) {
 					await yieldTask();

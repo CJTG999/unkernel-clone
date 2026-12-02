@@ -28,6 +28,7 @@
 import "@wterm/dom/src/terminal.css";
 import { WTerm, type TerminalCore } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
+import { usingFallback } from "./termcore.ts";
 import { autoHide } from "./autohide.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
 import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
@@ -43,7 +44,6 @@ import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
 import { isRunning, isStopped, ui$ } from "./store.ts";
 import { currentTerminal } from "./termtabs.ts";
-import { usingFallback } from "./termcore.ts";
 import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
@@ -616,12 +616,9 @@ export function start(core?: TerminalCore): void {
 	// setTermFont sets both. Its font probe then refits the grid.
 	setTermFont(termEl, cfg.fontSize);
 	const copyOut = clipboardFor(termEl, 0);
-	let restoring = false;
 	const term = new WTerm(termEl, {
 		...TERM_OPTIONS,
 		core,
-		// Not while the saved screen of a resumed session is written again (restoring, below).
-		onClipboardWrite: (t) => { if (!restoring) copyOut(t); },
 		onData: (d) => send(ui.applyCtrl(d)),
 		onBinary: (d) => send(d),
 		onResize: (cols, rows) => vm?.resize(cols, rows), // SIGWINCH
@@ -809,10 +806,7 @@ export function start(core?: TerminalCore): void {
 				// Else (the boot lines showed after all: a plain load whose session took long to read) a line too.
 				if (quietResume) { quietResume = false; held = ""; }
 				else write(okLine(resumed.note) + "\r\n\r\n" + summary() + "\r\n");
-				if (resumed.screen?.length) { // old OSC 52 writes must not reach the clipboard
-					restoring = true;
-					try { write(resumed.screen); } finally { restoring = false; }
-				}
+				if (resumed.screen?.length) write(resumed.screen); // the console as it was (the guest does not redraw it)
 				write(replay);
 			} else {
 				unquiet(); // not the resume asked for (a fresh boot): its lines after all
@@ -2165,6 +2159,8 @@ export function start(core?: TerminalCore): void {
 			// Every resume says so, the same way (a machine that went on in place, never stopped, says nothing).
 			sayResumed(resumed.saved);
 		}
+		// A restored console has now drawn its saved screen. Only live OSC 52 writes may copy.
+		term.onClipboardWrite = copyOut;
 		const res = await vm.exited;
 		clearInterval(quiet);
 		unquiet(); // it ended before the screen was restored

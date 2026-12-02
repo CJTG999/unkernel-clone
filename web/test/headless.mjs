@@ -11,6 +11,7 @@
 // with --dev against the Vite dev server.
 //
 // Scenarios:
+//   term-copy, term-copy-resume, term-fallback: Ghostty integration (ghostty.mjs).
 //   desktop   1440x900 on http://127.0.0.1 (a secure context): boot to the
 //             shell prompt, run a command, check that kwemu's JIT tier
 //             compiled hot code (KW.jitStats()), check cross-origin
@@ -35,7 +36,6 @@
 //             SDK falls back to 128 MiB and the default image still boots to the shell
 //             and runs a command. (kwtest is not in release bundles, which
 //             the built page runs.)
-//   term-copy, term-copy-resume, term-fallback: Ghostty integration (ghostty.mjs).
 // Layout checks (nothing overflows or overlaps) run at both viewports. The
 // page is the desktop (components/App.tsx): #desktop with the windows, the
 // key bar (#keys) and the Dock (#dock) below it, the top bar (#topbar) over
@@ -43,11 +43,11 @@
 // with class open while shown), and the console is terminal 0 (#term) in its
 // Terminal window.
 // Screenshots go to --shots (default: $TMPDIR/unkernel-shots).
+import { ghosttyScenarios } from "./ghostty.mjs";
 import { mkdirSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
 import { findChrome, opt, openPage as open, sleep, startServer } from "./lib.mjs";
-import { ghosttyScenarios } from "./ghostty.mjs";
 
 const shots = opt("shots", path.join(process.env.TMPDIR ?? tmpdir(), "unkernel-shots"));
 mkdirSync(shots, { recursive: true });
@@ -117,6 +117,7 @@ const SYSTEM_OPEN = "document.getElementById('system')?.classList.contains('open
 // --- scenarios -----------------------------------------------------------------
 const envs = {};
 const scenarios = {
+	...ghosttyScenarios(`http://127.0.0.1:${port}/`),
 	async desktop(page) {
 		await page.emulate(DESKTOP);
 		const t0 = performance.now();
@@ -404,7 +405,6 @@ const scenarios = {
 		console.log(`  state=${r.state} (${r.label}), allocated ${r.mem} MiB`);
 		if (r.state !== "running" || r.mem !== 128) throw new Error(`unexpected: ${JSON.stringify(r)}`);
 	},
-	...ghosttyScenarios(`http://127.0.0.1:${port}/`),
 };
 
 const only = opt("only", Object.keys(scenarios).join(",")).split(",");
