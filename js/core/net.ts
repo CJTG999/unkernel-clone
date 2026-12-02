@@ -113,10 +113,10 @@ export interface NetDatagramSocket {
  *     have none, and without it the guest's echo requests to hosts beyond
  *     the gateway get ICMP "administratively prohibited"
  *   attachGuest(exec) (optional): createKernel() calls it once the guest
- *     runs (inline mode, with vsock), with a way to run shell scripts in
- *     the guest as root; a backend that needs the guest set up (tlsIntercept
- *     installs its CA) does that there. Wrappers pass it to their inner
- *     backend
+ *     runs (inline mode), with a way to run shell scripts in the guest as
+ *     root (without vsock, an exec that rejects); a backend that needs the
+ *     guest set up (tlsIntercept installs its CA) does that there. Wrappers
+ *     pass it to their inner backend
  *   close() (optional) drops every connection and the transport
  */
 export interface NetBackend {

@@ -189,6 +189,14 @@ for (const name of ["alpine", "debian"]) {
 			assert.equal((await vm.exited).code, 0);
 		});
 
+		if (name === "alpine") test("without vsock, net.ready rejects at once and nothing is intercepted", async (t) => {
+			const net = tlsIntercept(directBackend(), { hosts: ["svc.test"], log: () => {} });
+			const vm = await createKernel({ kernel: module, distro: img!, memoryMiB: 512, vsock: false, net, log: () => {} });
+			t.after(() => vm.stop({ reason: "test cleanup" }));
+			await assert.rejects(net.ready, /no vsock/);
+			assert.equal(net.status.armed, false);
+		});
+
 		test("online: the package manager over https through direct fetch, and a real origin", { skip: !online && "UNKERNEL_TEST_ONLINE=1 (needs the internet)" }, async (t) => {
 			const mirror = name === "debian" ? "deb.debian.org" : "dl-cdn.alpinelinux.org";
 			const { vm, net } = await boot(t, [mirror, "example.com"]);

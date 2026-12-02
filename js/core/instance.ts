@@ -1399,9 +1399,12 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	instance.startMounts(rest);
 	instance.startCommands(commands);
 	// A backend that sets the guest up (tlsIntercept: its CA) runs its scripts through kwtty, as root.
+	// Without vsock there is no kwtty to run them: the backend hears so at once (tlsIntercept's ready rejects).
 	const netBackend = net instanceof NetStack ? net.backend : undefined;
-	if (netBackend?.attachGuest && vsock)
-		netBackend.attachGuest((script, sig) => instance.exec("sh", ["-c", script], { signal: sig, user: "root" }) as Promise<{ exitCode: number | null; stdout: string; stderr: string }>);
+	if (netBackend?.attachGuest)
+		netBackend.attachGuest(vsock
+			? (script, sig) => instance.exec("sh", ["-c", script], { signal: sig, user: "root" }) as Promise<{ exitCode: number | null; stdout: string; stderr: string }>
+			: () => Promise.reject(new Error("the guest has no vsock (vsock: false), so nothing can run in it")));
 	// The tailnet address in the guest (tailscale0), unless net.tailscale.guestAddress is false or there is no kwtty to set it up.
 	const tsSpec = isNetSpec(opts.net) ? opts.net.tailscale : undefined;
 	if (tailscale && vsock && tsSpec?.guestAddress !== false)

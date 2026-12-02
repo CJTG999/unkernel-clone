@@ -2320,8 +2320,9 @@ parts that are easy to get wrong.
   side is `httpServe()` (`net-fetch.ts`, shared with `fetchRoutes`, which
   runs it with `maxBody: 0`: GET and HEAD only; it parses at most 16 requests, or `maxBody` bytes of their bodies, ahead of the one being answered, and the rest waits in `buffered`, which closes the guest's window). The TLS server pauses the plaintext side while more than 256 KiB wait for encryption (WebCrypto is asynchronous, so NetStack's pause() alone would not hold it). A `Host` or absolute-form target naming another host than the SNI is a 421.
 - The CA reaches the guest through `NetBackend.attachGuest(exec)`, which
-  createKernel calls (inline mode with vsock, after `commands`) with
-  `exec` as root through kwtty; wrappers forward it. tlsIntercept's script writes the CA to
+  createKernel calls (inline mode, after `commands`) with `exec` as root
+  through kwtty (without vsock, an `exec` that rejects, so `ready`
+  rejects); wrappers forward it. tlsIntercept's script writes the CA to
   `/usr/local/share/ca-certificates/unkernel.crt` (the one copy, replaced
   at each install) and runs `update-ca-certificates` (Debian), or where
   that is missing (Alpine's image) replaces a block between `# kw-ca:`
