@@ -27,6 +27,8 @@
 // guest when it changes (KernelInstance.updateDisplaySize(): a hotplug);
 // kwfb takes it at the next first open.
 
+import { simdXrgbToRgba } from "./pixel-simd.ts";
+
 /** DRM fourcc of XRGB8888 ("XR24"): 32-bit pixels, little endian B, G, R, X. */
 export const FOURCC_XRGB8888 = 0x34325258;
 const ENODEV = 19;
@@ -259,6 +261,7 @@ export class DisplayHost {
 		const px = this.pixels();
 		if (!m || !px) return null;
 		const { width, height, stride } = m;
+		if (stride === width * 4) return { width, height, data: xrgbToRgba(px, width, height, out) };
 		const data = out && out.length === width * height * 4 ? out : new Uint8ClampedArray(width * height * 4);
 		const dst = new Uint32Array(data.buffer, data.byteOffset, width * height);
 		// Typed arrays use the platform byte order, which is little endian on
@@ -288,7 +291,7 @@ export function xrgbToRgba(src: Uint8Array, width: number, height: number, out?:
 	const dst = new Uint32Array(data.buffer, data.byteOffset, n);
 	// Little endian, as in readRGBA(): 0xXXRRGGBB in, 0xAABBGGRR out.
 	const s = new Uint32Array(src.buffer, src.byteOffset, n);
-	for (let i = 0; i < n; i++) {
+	for (let i = simdXrgbToRgba(s, dst); i < n; i++) {
 		const p = s[i]!;
 		dst[i] = 0xff000000 | ((p & 0xff) << 16) | (p & 0xff00) | ((p >>> 16) & 0xff);
 	}

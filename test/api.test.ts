@@ -60,6 +60,25 @@ const alpine = (kernelBytes.includes("cannot find valid erofs superblock") ? ["e
 	.map((f) => path.join(distroDir, `alpine.${f}`)).find((f) => existsSync(f));
 const noAlpine = !alpine && `no ${path.join(distroDir, "alpine.erofs")} (kernel/build.sh distro alpine)`;
 const kernelModule = await WebAssembly.compile(kernelBytes);
+
+test("packed framebuffer conversion covers a scratch boundary, tail pixels and in-place output", () => {
+	const width = 1025, height = 257;
+	const input = new Uint8Array(width * height * 4);
+	const expected = new Uint8ClampedArray(input.length);
+	for (let i = 0; i < input.length; i += 4) {
+		input[i] = (i >>> 2) & 255;
+		input[i + 1] = (i >>> 6) & 255;
+		input[i + 2] = (i >>> 12) & 255;
+		expected[i] = input[i + 2]!;
+		expected[i + 1] = input[i + 1]!;
+		expected[i + 2] = input[i]!;
+		expected[i + 3] = 255;
+	}
+	assert.deepEqual(sdk.xrgbToRgba(input, width, height), expected);
+	const out = new Uint8ClampedArray(input.buffer);
+	assert.equal(sdk.xrgbToRgba(input, width, height, out), out);
+	assert.deepEqual(out, expected);
+});
 const kernelImports = WebAssembly.Module.imports(kernelModule);
 /** 9p adds no import; its client's version string is in the kernel only with NET_9P (kw_defconfig). */
 const kernelHas9p = kernelBytes.includes("9P2000.L");
