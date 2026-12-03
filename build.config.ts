@@ -11,13 +11,15 @@
 //                                 with new URL("./unkernel.wasm", import.meta.url));
 //                                 no distro images (the Node entry and the CLI
 //                                 download them: js/node/distro-fetch.ts, which
-//                                 finds package.json with new URL("..", import.meta.url))
+//                                 finds package.json with
+//                                 new URL("..", String(import.meta.url)))
 //   vendor/build/gl-wasm/virgl.{mjs,wasm} -> dist/virgl.{mjs,wasm}
 //                                 the guest GL renderer (gl/wasm/build.sh; UNKERNEL_GL=dir
 //                                 takes another build): the web entry finds it with
 //                                 new URL("./virgl.mjs", import.meta.url) and imports it
-//                                 only for createKernel({ gl }); virgl.mjs finds virgl.wasm
-//                                 next to itself
+//                                 only for createKernel({ gl }), and names virgl.wasm the
+//                                 same way (so bundlers emit it) for virgl.mjs's locateFile;
+//                                 virgl.mjs alone (gl.module) finds virgl.wasm next to itself
 //   vendor/build/vk/kwvk-naga.wasm -> dist/kwvk-naga.wasm
 //                                 the guest Vulkan renderer's SPIR-V translator (vk/naga;
 //                                 UNKERNEL_VK=file takes another): the web entry finds it
@@ -59,10 +61,10 @@ const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
  * Worker entries and the module that starts each one with
  * `new URL("./<entry>", import.meta.url)`. The build bundles the entry
  * into a standalone chunk and replaces that expression with `wrap` of the
- * chunk's code as a string literal: on Node the string itself
- * (new Worker(code, { eval: true })), in browsers a Blob URL made from it
- * (js/web/worker.ts). `entries` are the dist entries that must carry it;
- * every other entry must not.
+ * chunk's code as a string literal: on Node a data: URL made from it
+ * (nodeWorkerUrl), in browsers a Blob URL made from it (js/web/worker.ts).
+ * `entries` are the dist entries that must carry it; every other entry
+ * must not.
  */
 interface WorkerSpec {
 	name: string;
@@ -74,10 +76,27 @@ interface WorkerSpec {
 	/** Workers this worker starts itself: inlined into its own bundle first. */
 	nested?: string[];
 }
+/**
+ * A Node worker's code as a `data:text/javascript` URL, which Node always
+ * loads as an ES module. `new Worker(code, { eval: true })` runs the code
+ * as an ES module only when Node detects its module syntax, which
+ * `--no-experimental-detect-module` (inherited by workers) turns off.
+ * The bundle imports only Node built-ins, which resolve from a data: URL.
+ *
+ * The URL is a literal made at build time, escaped only where the URL
+ * parser would change the code (it removes tabs and newlines, and `?` and
+ * `#` end the path) and at `%` (Node percent-decodes the body), so a spawn
+ * only parses it. With encodeURIComponent at run time the URL was 40%
+ * longer than the code instead of 3%, and the kernel worker's start took
+ * about 5 ms and 0.4 MiB of its heap more.
+ */
+const DATA_URL = "data:text/javascript,";
+const nodeWorkerUrl = (s: string) =>
+	`new URL(${JSON.stringify(DATA_URL + (JSON.parse(s) as string).replace(/[%#?\t\n\r]/g, (c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0").toUpperCase()}`))})`;
 const WORKERS: WorkerSpec[] = [
-	{ name: "cpu", starter: "js/node/cpu.ts", entry: "js/node/cpu-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"] },
-	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
-	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "cpu", starter: "js/node/cpu.ts", entry: "js/node/cpu-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
+	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
@@ -104,8 +123,9 @@ async function loadRolldown(pkgDir: string): Promise<Rolldown> {
 /** `code` without the string literals that hold an inlined worker. */
 function withoutWorkerStrings(code: string): string {
 	for (let at = code.indexOf(WORKER_MARK); at >= 0; at = code.indexOf(WORKER_MARK)) {
-		const start = at - 1, q = code[start]!;
-		if (q !== '"' && q !== "'" && q !== "`") throw new Error("an inlined worker is not at the start of a string literal");
+		const lead = code.startsWith(DATA_URL, at - DATA_URL.length) ? DATA_URL.length : 0;
+		const start = at - lead - 1, q = code[start]!;
+		if (q !== '"' && q !== "'" && q !== "`") throw new Error("an inlined worker is not at the start of a string literal (or of a data: URL)");
 		let end = at;
 		while (end < code.length && code[end] !== q) end += code[end] === "\\" ? 2 : 1;
 		code = code.slice(0, start) + code.slice(end + 1);
@@ -261,7 +281,7 @@ export default defineBuildConfig({
 				const code = await readFile(path.join(dist, entry), "utf8");
 				if (!code.includes(`new URL("./unkernel.wasm", import.meta.url)`))
 					throw new Error(`dist/${entry} does not locate unkernel.wasm next to itself`);
-				if (entry !== "web.mjs" && !code.includes(`new URL("..", import.meta.url)`))
+				if (entry !== "web.mjs" && !code.includes(`new URL("..", String(import.meta.url))`))
 					throw new Error(`dist/${entry} does not locate the package root (fetchDistro) from itself`);
 			}
 			const chunks = await readdir(path.join(dist, "_chunks")).catch(() => []);
@@ -270,8 +290,8 @@ export default defineBuildConfig({
 				codes.set(f, await readFile(path.join(dist, f), "utf8"));
 			for (const c of chunks.filter((f) => f.endsWith(".mjs"))) {
 				const code = await readFile(path.join(dist, "_chunks", c), "utf8");
-				if (code.includes(`new URL("./unkernel.wasm"`) || code.includes(`new URL("./virgl.mjs"`) || code.includes(`new URL("..", import.meta.url)`))
-					throw new Error(`dist/_chunks/${c} resolves unkernel.wasm, virgl.mjs or the package root itself (would resolve inside _chunks/)`);
+				if (code.includes(`new URL("./unkernel.wasm"`) || code.includes(`new URL("./virgl.mjs"`) || code.includes(`new URL("./virgl.wasm"`) || code.includes(`new URL("..",`))
+					throw new Error(`dist/_chunks/${c} resolves unkernel.wasm, virgl.mjs, virgl.wasm or the package root itself (would resolve inside _chunks/)`);
 			}
 			// The Tailscale client loads only for net.tailscale: no entry, no chunk an entry imports
 			// statically and no inlined worker holds it, and the chunk that does is imported dynamically.
@@ -298,10 +318,13 @@ export default defineBuildConfig({
 			if (!tsChunks.every((f) => f.startsWith("_chunks/")) || ![...codes.values()].some((c) => tsChunks.some((f) => c.includes(`import("./${path.basename(f)}")`))))
 				throw new Error(`the Tailscale client (${tsChunks.join(", ")}) is not a chunk loaded by a dynamic import`);
 			// The GL renderer: located by the web entry itself, never loaded by an entry
-			// until createKernel({ gl }) asks for it (a dynamic import of that URL), and
-			// virgl.mjs finds virgl.wasm next to itself.
+			// until createKernel({ gl }) asks for it (a dynamic import of that URL). The
+			// web entry names virgl.wasm too, so that a bundler that copies virgl.mjs as an
+			// asset emits virgl.wasm as well; virgl.mjs alone (gl.module) finds it next to itself.
 			if (!web.files.get("web.mjs")!.includes(`new URL("./virgl.mjs", import.meta.url)`))
 				throw new Error("dist/web.mjs does not locate virgl.mjs next to itself");
+			if (!web.files.get("web.mjs")!.includes(`new URL("./virgl.wasm", import.meta.url)`))
+				throw new Error("dist/web.mjs does not locate virgl.wasm next to itself (bundlers would not emit it)");
 			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"])
 				for (const [file] of (await reach(entry)).files)
 					if (GL_FILES.includes(path.basename(file))) throw new Error(`dist/${entry} imports ${file} statically; the GL renderer must load only for createKernel({ gl })`);

@@ -467,7 +467,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
  	int (*fn)(void *);	/* kernel thread entry (until first run) */
  	void *fn_arg;
  	/* Parking (kernel/park.c): how the task resumes on a fresh stack. */
-@@ -90,8 +109,8 @@ static inline unsigned long __get_wchan(struct task_struct *p)
+@@ -91,8 +110,8 @@ static inline unsigned long __get_wchan(struct task_struct *p)
  #define task_pt_regs(task) \
  	((struct pt_regs *)(task_stack_page(task) + THREAD_SIZE) - 1)
  
@@ -1056,7 +1056,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  
  #ifdef CONFIG_SMP
  /*
-@@ -426,12 +427,21 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -434,12 +435,21 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
  		p->thread.fn_arg = args->fn_arg;
  	} else {
  		*childregs = *current_pt_regs();
@@ -1078,7 +1078,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  		p->thread.fn = NULL;
  		p->thread.fn_arg = NULL;
  	}
-@@ -463,6 +473,14 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -472,6 +482,14 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
   */
  void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
  {
@@ -1093,7 +1093,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  	memset(&regs->user, 0, sizeof(regs->user));
  	regs->user.pc = pc;
  	regs->user.sp = sp;
-@@ -474,6 +492,12 @@ void show_regs(struct pt_regs *regs)
+@@ -483,6 +501,12 @@ void show_regs(struct pt_regs *regs)
  	int i;
  
  	show_regs_print_info(KERN_DEFAULT);
