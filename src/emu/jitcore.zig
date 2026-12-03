@@ -837,6 +837,9 @@ pub const Region = struct {
 /// State.page flag: the region takes no further members (it did not fit,
 /// or it is a self-loop's module of its own).
 const page_closed: u64 = 1 << 63;
+// A virtual page number uses at most 52 bits. Keep a region's front end
+// separate from its page: A64 and x86 code may occupy the same virtual page.
+const page_x86: u64 = 1 << 62;
 
 /// `st` of member m of the region in pool entry i (without ref_bit).
 inline fn memberSt(i: usize, m: usize) u32 {
@@ -845,10 +848,11 @@ inline fn memberSt(i: usize, m: usize) u32 {
 
 /// Pool entry of an open region of b's page with room for another member
 /// whose live (home) members on that page are on b's host page.
-fn findRegion(cpu: *Cpu, b: *const Block, limit: usize) ?usize {
+fn findRegion(comptime x86: bool, cpu: *Cpu, b: *const Block, limit: usize) ?usize {
     const st = &cpu.priv.jit;
+    const page = (b.pc >> 12) | (if (x86) page_x86 else 0);
     for (0..npool) |i| {
-        if (st.owner[i] == 0 or st.page[i] != b.pc >> 12) continue;
+        if (st.owner[i] == 0 or st.page[i] != page) continue;
         var n: usize = 0;
         var live: usize = 0;
         var same = true;
@@ -897,6 +901,9 @@ fn addMember(rg: *Region, i: u32) void {
 ///                               translated prefix): reset per-member state
 ///   helperCount(e, use) u32     helper functions the module needs (type
 ///                               1, after f; the core adds an i32 global)
+///   helperParams(e) (optional)  type 1's i64 parameter count (default 3)
+///   warmHelpers(e) (optional)   warm helpers from f(cpu = 0), without
+///                               accessing CPU or guest memory
 ///   locals(e, region)           the local declarations after the params
 ///   prologue(e, use), epilogue(e, use)
 ///                               load / write back the registers (the core
@@ -914,20 +921,22 @@ fn addMember(rg: *Region, i: u32) void {
 ///   indirect(last) bool         statistics: an indirect-jump terminator
 ///   poll(e)                     push an i32, nonzero: stop at this block
 ///                               or member start (interrupt pending, ...)
-///   sync(e)                     before every branch that leaves the
-///                               current straight-line code (an exit, a
-///                               member transfer, a back edge): make
-///                               ISA state that lives in emit-time
-///                               knowledge (lazy flags) architectural in
-///                               its locals, on that path only
+///   sync(e)                     make lazy ISA state architectural in its
+///                               locals before an exit, hand-back or failed
+///                               check, on that path only; also the default
+///                               for member transfers and back edges
+///   syncTransfer(e) (optional)  preserve ISA state in runtime locals before
+///                               another member's checked entry
 ///   syncHead(e) (optional)      instead of sync before a branch back to the
 ///                               start of the block or member being emitted
-///                               (a loop head): may skip state that is dead
-///                               there
+///                               (a loop head): may skip state overwritten
+///                               before any possible fault, hand-back or use
 pub fn Jit(comptime I: type) type {
     return struct {
         const Op = I.Op;
         const Use = I.Use;
+        const x86_blocks = @hasDecl(I, "x86_blocks") and I.x86_blocks;
+        const isa_page: u64 = if (x86_blocks) page_x86 else 0;
 
         pub const Emit = struct {
             buf: *[buf_size]u8,
@@ -950,6 +959,8 @@ pub fn Jit(comptime I: type) type {
             top: u32 = 0,
             /// Emitting the members of a region (see `emitMembers`).
             rg: ?*Region = null,
+            /// A complete plain self-loop, rather than a region or prefix.
+            self_loop: bool = false,
             /// The ISA's emission state.
             x: I.EmitExt = .{},
             /// Statistics: which kind of site the next `I.sync` serves
@@ -1147,6 +1158,10 @@ pub fn Jit(comptime I: type) type {
                 e.k64(12);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_ne);
+                if (@hasDecl(I, "memoryNeedsCheck")) {
+                    I.memoryNeedsCheck(e);
+                    e.op(W.i32_or);
+                }
                 e.open(W.@"if", W.void_t);
                 e.handBack(k, pc);
                 e.close();
@@ -1225,10 +1240,18 @@ pub fn Jit(comptime I: type) type {
                     return;
                 }
                 if ((rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
+                e.site = 2;
+                if (@hasDecl(I, "syncTransfer")) I.syncTransfer(e) else I.sync(e);
+                if (t > rg.cur) {
+                    // Later checked entries are still enclosed by their
+                    // dispatch blocks. Exit that block directly, preserving
+                    // the same poll, decode/generation checks and charge.
+                    e.op(W.br);
+                    e.uleb(e.nest - (rg.top + 2 * (rg.n - t)));
+                    return;
+                }
                 e.k64(2 * t);
                 e.set(l_next);
-                e.site = 2;
-                I.sync(e);
                 e.op(W.br);
                 e.uleb(e.nest - rg.top);
             }
@@ -1392,7 +1415,7 @@ pub fn Jit(comptime I: type) type {
             // loop: 457 MIPS as a member, 540 on its own).
             if (rg.n == 1 and selfLoop(cpu, b)) closed = true;
             if (rg.n >= @min(st.region_max, max_members)) closed = true;
-            st.page[i] = page | (if (closed) page_closed else 0);
+            st.page[i] = page | isa_page | (if (closed) page_closed else 0);
             for (0..max_members) |m| {
                 st.members[i][m] = if (m < rg.n) @intCast(rg.idx[m] + 1) else 0;
                 if (m >= rg.n) continue;
@@ -1411,7 +1434,7 @@ pub fn Jit(comptime I: type) type {
         pub inline fn noteExit(cpu: *Cpu, s: u32, b: *Block) bool {
             if (b.jx.st < compiled or b.jx.st & slot_mask == s) return false;
             // noteHot's first test, inline: most such exits leave closed regions.
-            if (cpu.priv.jit.page[s] & page_closed != 0) return false;
+            if (cpu.priv.jit.page[s] & (page_closed | page_x86) != isa_page) return false;
             return noteHot(cpu, s, b);
         }
 
@@ -1428,7 +1451,7 @@ pub fn Jit(comptime I: type) type {
         noinline fn noteHot(cpu: *Cpu, s: u32, b: *Block) bool {
             const st = &cpu.priv.jit;
             // Called on every such exit: only the cheap tests before counting.
-            if (st.page[s] & page_closed != 0) return false;
+            if (st.page[s] & (page_closed | page_x86) != isa_page) return false;
             b.jx.hits += 1;
             // A grow recompiles the whole region: the bigger it is, the more exits
             // it takes (grow_threshold per KiB of module).
@@ -1459,7 +1482,11 @@ pub fn Jit(comptime I: type) type {
         /// A decoded block that may be a region member: a self-loop only as a
         /// guest (compiled in its own module).
         fn usable(cpu: *Cpu, b: *const Block) bool {
-            return b.pc != std.math.maxInt(u64) and b.op != kwemu.op_gone and I.supported(I.ops(cpu, b)[0]) and
+            // A guest's block-table entry may have been evicted and reused by
+            // the other front end. Check identity before interpreting its ops.
+            return b.pc != std.math.maxInt(u64) and b.op != kwemu.op_gone and
+                kwemu.blockSetFor(x86_blocks, b.pc) == (@as(usize, blockIndex(cpu, b)) & ~@as(usize, 1)) and
+                I.supported(I.ops(cpu, b)[0]) and
                 (b.jx.st >= compiled or !selfLoop(cpu, b));
         }
 
@@ -1556,7 +1583,7 @@ pub fn Jit(comptime I: type) type {
             const self_loop = rg == null and full and I.selfLoop(all[all.len - 1], b);
 
             const caps = cpu.priv.jit.caps;
-            var e: Emit = .{ .buf = &cpu.priv.jit.buf, .mem32 = caps & cap_mem32 != 0, .shared = caps & cap_shared != 0, .table = caps & cap_table != 0, .simd = caps & cap_simd != 0 };
+            var e: Emit = .{ .buf = &cpu.priv.jit.buf, .mem32 = caps & cap_mem32 != 0, .shared = caps & cap_shared != 0, .table = caps & cap_table != 0, .simd = caps & cap_simd != 0, .self_loop = self_loop };
             e.rg = rg;
             // b's per-member state (a region's members set their own).
             I.beginMember(&e, all[0..u]);
@@ -1569,9 +1596,12 @@ pub fn Jit(comptime I: type) type {
             const nfn: u32 = 1 + I.helperCount(&e, use);
 
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
-            // type 0: (i64 i64 i64 i64) -> i64 (f); type 1: (i64 i64 i64) -> i64 (the helpers)
-            e.ops(&.{ 0x01, 0x10, 0x02, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
-            e.ops(&.{ 0x60, 0x03, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            // Type 0 is f and table calls. Type 1 is the ISA's all-i64 helper signature.
+            const helper_params: u8 = if (@hasDecl(I, "helperParams")) I.helperParams(&e) else 3;
+            e.ops(&.{ 0x01, 13 + helper_params, 0x02, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            e.ops(&.{ 0x60, helper_params });
+            for (0..helper_params) |_| e.op(W.i64_t);
+            e.ops(&.{ 0x01, W.i64_t });
             // import env.memory: memory64 (flags 4) or memory32, min 0; a shared
             // memory (flags | 3) needs a maximum, which an import matches when the
             // memory's is not larger: 65536 pages (4 GiB) for memory32, 262144
@@ -1603,13 +1633,15 @@ pub fn Jit(comptime I: type) type {
             const body = e.reserve();
             I.locals(&e, rg != null);
 
-            // cpu == 0 (never from `run`): return at once. The host calls f so
-            // inside kw_host_jit_compile, so that an engine that compiles a
+            // cpu == 0 (never from `run`): warm helpers and return without
+            // memory accesses. The host calls f inside kw_host_jit_compile,
+            // so that an engine that compiles a
             // function only at its first call (V8) does it there, inside the
             // jit_busy window, instead of in `run`'s first call (kw_emu.h).
             e.get(l_cpu);
             e.op(W.i64_eqz);
             e.open(W.@"if", W.void_t);
+            if (@hasDecl(I, "warmHelpers")) I.warmHelpers(&e);
             e.k64(0);
             e.op(W.@"return");
             e.close();
@@ -1657,7 +1689,7 @@ pub fn Jit(comptime I: type) type {
         /// the current fill of its page (on b's page: also on b's host page), not
         /// compiled, compilable, no self-loop.
         fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
-            const set = kwemu.blockSetFor(@hasDecl(I, "x86_blocks") and I.x86_blocks, t);
+            const set = kwemu.blockSetFor(x86_blocks, t);
             for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if ((t ^ b.pc) >> 12 == 0) {
@@ -1685,7 +1717,7 @@ pub fn Jit(comptime I: type) type {
             rg.idx[0] = blockIndex(cpu, b);
             rg.n = 1;
             if (limit <= 1 or selfLoop(cpu, b)) return;
-            if (findRegion(cpu, b, limit)) |i| {
+            if (findRegion(x86_blocks, cpu, b, limit)) |i| {
                 for (st.members[i]) |m| {
                     if (m != 0 and usable(cpu, &cpu.priv.blocks[m - 1])) addMember(rg, m - 1);
                 }

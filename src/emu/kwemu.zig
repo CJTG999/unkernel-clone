@@ -211,10 +211,11 @@ pub const JitStats = extern struct {
     hb_gen: [40]u64 = @splat(0),
     /// How compiled code is entered and left, regions included (see jc.Jx).
     jx: [64]u64 = @splat(0),
-    /// `generic` ops by word with the Rd and Rn fields cleared (A64,
-    /// `countGenWord`): `gen_words_n` open-addressed entries of three words
-    /// (the key | 1 << 32, executions, of those calls from compiled code);
-    /// the last entry counts what finds no free entry.
+    /// Generic operations: A64 words with Rd/Rn cleared (tag 1 << 32),
+    /// x86 encoding families (tag 2 << 32), or decoded scalar FP MXCSR
+    /// states and operation kinds (tag 3 << 32). Open-addressed triples hold
+    /// the tagged key, interpreted executions and calls from compiled code.
+    /// The last entry counts what finds no free entry.
     gen_words: [3 * gen_words_n]u64 = @splat(0),
 };
 
@@ -254,6 +255,8 @@ const Priv = extern struct {
     fault_addr: u64,
     fault_access: u32,
     /// Set by a store that hit decoded code / by IC IVAU: end the block.
+    /// Bit 0 ends the block; bit 1 publishes a shared x86 code write after
+    /// the instruction completes (writeHost runs before the actual store).
     smc: u32,
     gen: u64,
     /// Next free op of the nursery / end of the nursery (= start of the
@@ -406,7 +409,7 @@ pub const Cpu = extern struct {
                 }
             }
         }
-        self.priv.smc = 1;
+        self.priv.smc |= 1;
     }
 
     /// Host address of the page mapped at `va` (any permission), without a
@@ -656,6 +659,17 @@ pub const Cpu = extern struct {
         return .slot;
     }
 
+    pub fn finishSmc(self: *Cpu) void {
+        if (x64_multi_cpu and self.priv.smc & 2 != 0) {
+            // A reader may have consumed codeStore's early epoch and
+            // validated the old bytes before the writer actually stored.
+            // Publish again before any later guest instruction can expose
+            // completion. Both ISAs and raw-pointer atomics finish here.
+            _ = @atomicRmw(u64, &x64_code_epoch.v, .Add, 1, .seq_cst);
+        }
+        self.priv.smc = 0;
+    }
+
     /// A store of `len` bytes at host address `host` (in a code-flagged
     /// page). Invalidates the blocks it may hit. Returns whether the page
     /// still holds marked code.
@@ -681,12 +695,13 @@ pub const Cpu = extern struct {
             const idx: usize = @intCast((pn >> 6) & 4095);
             const bit: u64 = @as(u64, 1) << @intCast(pn & 63);
             if ((@atomicLoad(u64, &x64_code_pages[idx], .acquire) & bit) != 0) {
+                self.priv.smc |= 2;
                 _ = @atomicRmw(u64, &x64_code_epoch.v, .Add, 1, .seq_cst);
                 hit = true;
                 shared = true;
             }
         }
-        if (hit) self.priv.smc = 1;
+        if (hit) self.priv.smc |= 1;
         // A page in the shared x86 set stays flagged: other CPUs' decodes
         // of it are not in this CPU's marks.
         return (local_marked and m.mask != 0) or shared;

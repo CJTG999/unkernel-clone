@@ -32,20 +32,32 @@ static struct result name##_m(uintptr_t a,uint8_t b,uintptr_t carry){ \
     __asm__ volatile(STACK_DOWN BIT_CARRY insn " %2,%b0; " SAVE_FLAGS STACK_UP \
         : "+a"(a),"=&r"(flags) : "m"(source8),"r"(carry) : "cc","memory"); \
     return (struct result){a,flags & mask}; \
+} \
+static struct result name##_d(uintptr_t a,uint8_t b,uintptr_t carry){ \
+    uintptr_t flags; source8=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " %b2,%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(source8),"=&r"(flags) : "q"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){(a & ~(uintptr_t)255) | source8,flags & mask}; \
+} \
+static struct result name##_i(uintptr_t a,uint8_t b,uintptr_t carry){ \
+    uintptr_t flags; source8=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " $-127,%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(source8),"=&r"(flags) : "q"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){(a & ~(uintptr_t)255) | source8,flags & mask}; \
 }
 BYTE(add,"addb",0x8d5) BYTE(adc,"adcb",0x8d5) BYTE(sub,"subb",0x8d5) BYTE(sbb,"sbbb",0x8d5)
 BYTE(cmp,"cmpb",0x8d5) BYTE(and,"andb",0x8c5) BYTE(or,"orb",0x8c5) BYTE(xor,"xorb",0x8c5) BYTE(test,"testb",0x8c5)
 
 static uint64_t mix(uint64_t hash,uint64_t value){return (hash ^ value)*UINT64_C(0x100000001b3);}
 static const struct {const char *name;byte_op fn;} cases[]={
-#define ENTRY(name) {#name "/r",name##_r},{#name "/m",name##_m},
+#define ENTRY(name) {#name "/r",name##_r},{#name "/m",name##_m},{#name "/d",name##_d},{#name "/i",name##_i},
     ENTRY(add) ENTRY(adc) ENTRY(sub) ENTRY(sbb) ENTRY(cmp) ENTRY(and) ENTRY(or) ENTRY(xor) ENTRY(test)
 #undef ENTRY
 };
 
 static uintptr_t wide_source;
 typedef struct result (*wide_op)(uintptr_t,uintptr_t,uintptr_t);
-#define WIDE(name,insn,mod,mask) \
+#define WIDE(name,insn,mod,imm,mask) \
 static struct result name##_r(uintptr_t a,uintptr_t b,uintptr_t carry){ \
     uintptr_t flags; \
     __asm__ volatile(STACK_DOWN BIT_CARRY insn " %" mod "2,%" mod "0; " SAVE_FLAGS STACK_UP \
@@ -57,19 +69,103 @@ static struct result name##_m(uintptr_t a,uintptr_t b,uintptr_t carry){ \
     __asm__ volatile(STACK_DOWN BIT_CARRY insn " %2,%" mod "0; " SAVE_FLAGS STACK_UP \
         : "+a"(a),"=&r"(flags) : "m"(wide_source),"r"(carry) : "cc","memory"); \
     return (struct result){a,flags & mask}; \
+} \
+static struct result name##_d(uintptr_t a,uintptr_t b,uintptr_t carry){ \
+    uintptr_t flags; wide_source=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " %" mod "2,%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(wide_source),"=&r"(flags) : "r"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){wide_source,flags & mask}; \
+} \
+static struct result name##_i(uintptr_t a,uintptr_t b,uintptr_t carry){ \
+    uintptr_t flags; wide_source=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " $" imm ",%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(wide_source),"=&r"(flags) : "r"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){wide_source,flags & mask}; \
+} \
+static struct result name##_s(uintptr_t a,uintptr_t b,uintptr_t carry){ \
+    uintptr_t flags; wide_source=a; \
+    __asm__ volatile(STACK_DOWN BIT_CARRY insn " $-127,%0; " SAVE_FLAGS STACK_UP \
+        : "+m"(wide_source),"=&r"(flags) : "r"(b),"r"(carry) : "cc","memory"); \
+    return (struct result){wide_source,flags & mask}; \
 }
-#define WIDTH(suf,mod) \
-WIDE(add##suf,"add" #suf,mod,0x8d5) WIDE(adc##suf,"adc" #suf,mod,0x8d5) \
-WIDE(sub##suf,"sub" #suf,mod,0x8d5) WIDE(sbb##suf,"sbb" #suf,mod,0x8d5) \
-WIDE(cmp##suf,"cmp" #suf,mod,0x8d5) WIDE(and##suf,"and" #suf,mod,0x8c5) \
-WIDE(or##suf,"or" #suf,mod,0x8c5) WIDE(xor##suf,"xor" #suf,mod,0x8c5) WIDE(test##suf,"test" #suf,mod,0x8c5)
-WIDTH(w,"w") WIDTH(l,"k")
+#define WIDTH(suf,mod,imm) \
+WIDE(add##suf,"add" #suf,mod,imm,0x8d5) WIDE(adc##suf,"adc" #suf,mod,imm,0x8d5) \
+WIDE(sub##suf,"sub" #suf,mod,imm,0x8d5) WIDE(sbb##suf,"sbb" #suf,mod,imm,0x8d5) \
+WIDE(cmp##suf,"cmp" #suf,mod,imm,0x8d5) WIDE(and##suf,"and" #suf,mod,imm,0x8c5) \
+WIDE(or##suf,"or" #suf,mod,imm,0x8c5) WIDE(xor##suf,"xor" #suf,mod,imm,0x8c5) WIDE(test##suf,"test" #suf,mod,imm,0x8c5)
+WIDTH(w,"w","0x1234") WIDTH(l,"k","0x7f001234")
 #ifdef __x86_64__
-WIDTH(q,"q")
+WIDTH(q,"q","0x7f001234")
 #define SET_FLAGS "pushq %3; popfq; "
 #else
 #define SET_FLAGS "pushl %3; popfl; "
 #endif
+static union {uint8_t b;uint16_t w;uint32_t l;uint64_t q;} move_slot;
+struct move_result {uintptr_t reg,flags;uint64_t memory;};
+typedef struct move_result (*move_op)(uintptr_t,uintptr_t,uintptr_t);
+#define MOVE_RESULT(a,f) (struct move_result){a,f & 0x8d5,move_slot.q}
+#define MOVE_WIDTH(name,field,insn,mod,srcmod,imm) \
+static struct move_result mov##name##_r(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %" srcmod "2,%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "c"(b),"r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+} \
+static struct move_result mov##name##_m(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %2,%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "m"(move_slot.field),"r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+} \
+static struct move_result mov##name##_d(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " %" mod "0,%2; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags),"+m"(move_slot.field) : "r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+} \
+static struct move_result mov##name##_i(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " $" imm ",%" mod "0; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags) : "r"(b),"r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+} \
+static struct move_result mov##name##_im(uintptr_t a,uintptr_t b,uintptr_t initial){ \
+    uintptr_t flags;move_slot.q=UINT64_C(0x9abcdeffedcba987) ^ b; \
+    __asm__ volatile(STACK_DOWN SET_FLAGS insn " $" imm ",%2; " SAVE_FLAGS STACK_UP \
+        : "+a"(a),"=&r"(flags),"+m"(move_slot.field) : "r"(initial) : "cc","memory"); \
+    return MOVE_RESULT(a,flags); \
+}
+MOVE_WIDTH(b,b,"movb","b","b","-127")
+MOVE_WIDTH(h,b,"movb","h","b","-127")
+MOVE_WIDTH(w,w,"movw","w","w","0x8001")
+MOVE_WIDTH(l,l,"movl","k","k","0x80000001")
+#ifdef __x86_64__
+MOVE_WIDTH(q,q,"movq","","","-2147483648")
+#endif
+static const struct {const char *name;move_op fn;} move_cases[]={
+#define MOVE_ENTRIES(suf) {"mov" #suf "/r",mov##suf##_r},{"mov" #suf "/m",mov##suf##_m},{"mov" #suf "/d",mov##suf##_d},{"mov" #suf "/i",mov##suf##_i},{"mov" #suf "/im",mov##suf##_im},
+    MOVE_ENTRIES(b) MOVE_ENTRIES(h) MOVE_ENTRIES(w) MOVE_ENTRIES(l)
+#ifdef __x86_64__
+    MOVE_ENTRIES(q)
+#endif
+};
+static void move_audit(void){
+    static const uintptr_t edges[]={0,1,0x7f,0x80,0xff,0x7fff,0x8000,0xffff,0x7fffffff,(uintptr_t)0x80000000,(uintptr_t)-1};
+    uint64_t random=UINT64_C(0x3141592653589793),total=0;
+    for(unsigned c=0;c<sizeof(move_cases)/sizeof(move_cases[0]);c++){
+        uint64_t hash=UINT64_C(0xcbf29ce484222325);
+        for(unsigned i=0;i<4096;i++)for(unsigned f=0;f<2;f++){
+            random=random*UINT64_C(6364136223846793005)+1;
+            uintptr_t a=i<sizeof(edges)/sizeof(edges[0])?edges[i]:(uintptr_t)random;
+            random=random*UINT64_C(6364136223846793005)+1;
+            uintptr_t b=i<sizeof(edges)/sizeof(edges[0])?edges[sizeof(edges)/sizeof(edges[0])-i-1]:(uintptr_t)random;
+            const struct move_result r=move_cases[c].fn(a,b,f?0xad7:0x202);
+            hash=mix(mix(mix(hash,r.reg),r.memory),r.flags);total++;
+        }
+        printf("integer-mov: %s cases=8192 digest=%016llx\n",move_cases[c].name,(unsigned long long)hash);
+    }
+    printf("integer-mov: total=%llu\n",(unsigned long long)total);
+}
 #define SHIFT(name,insn,mod) \
 static struct result name(uintptr_t a,uintptr_t count,uintptr_t initial){ \
     uintptr_t flags; \
@@ -80,12 +176,14 @@ static struct result name(uintptr_t a,uintptr_t count,uintptr_t initial){ \
 #define SHIFTS(suf,mod) \
 SHIFT(shl##suf,"shl" #suf,mod) SHIFT(shr##suf,"shr" #suf,mod) SHIFT(sar##suf,"sar" #suf,mod) \
 SHIFT(rol##suf,"rol" #suf,mod) SHIFT(ror##suf,"ror" #suf,mod) SHIFT(rcl##suf,"rcl" #suf,mod) SHIFT(rcr##suf,"rcr" #suf,mod)
-SHIFTS(w,"w") SHIFTS(l,"k")
+SHIFTS(b,"b") SHIFTS(w,"w") SHIFTS(l,"k")
+SHIFT(shlh,"shlb","h") SHIFT(shrh,"shrb","h") SHIFT(sarh,"sarb","h")
+SHIFT(rolh,"rolb","h") SHIFT(rorh,"rorb","h") SHIFT(rclh,"rclb","h") SHIFT(rcrh,"rcrb","h")
 #ifdef __x86_64__
 SHIFTS(q,"q")
 #endif
 static const struct {const char *name;wide_op fn;unsigned bits;} wide_cases[]={
-#define ENTRY(name,bits) {#name "/r",name##_r,bits},{#name "/m",name##_m,bits},
+#define ENTRY(name,bits) {#name "/r",name##_r,bits},{#name "/m",name##_m,bits},{#name "/d",name##_d,bits},{#name "/i",name##_i,bits},{#name "/s",name##_s,bits},
 #define ENTRIES(suf,bits) ENTRY(add##suf,bits) ENTRY(adc##suf,bits) ENTRY(sub##suf,bits) ENTRY(sbb##suf,bits) ENTRY(cmp##suf,bits) ENTRY(and##suf,bits) ENTRY(or##suf,bits) ENTRY(xor##suf,bits) ENTRY(test##suf,bits)
     ENTRIES(w,16) ENTRIES(l,32)
 #ifdef __x86_64__
@@ -93,11 +191,11 @@ static const struct {const char *name;wide_op fn;unsigned bits;} wide_cases[]={
 #endif
 #undef ENTRY
 };
-static const struct {const char *name;wide_op fn;unsigned bits,kind;} shift_cases[]={
-#define SHIFT_ENTRIES(suf,bits) {"shl" #suf,shl##suf,bits,0},{"shr" #suf,shr##suf,bits,1},{"sar" #suf,sar##suf,bits,2},{"rol" #suf,rol##suf,bits,3},{"ror" #suf,ror##suf,bits,4},{"rcl" #suf,rcl##suf,bits,5},{"rcr" #suf,rcr##suf,bits,6},
-    SHIFT_ENTRIES(w,16) SHIFT_ENTRIES(l,32)
+static const struct {const char *name;wide_op fn;unsigned bits,kind,high;} shift_cases[]={
+#define SHIFT_ENTRIES(suf,bits,high) {"shl" #suf,shl##suf,bits,0,high},{"shr" #suf,shr##suf,bits,1,high},{"sar" #suf,sar##suf,bits,2,high},{"rol" #suf,rol##suf,bits,3,high},{"ror" #suf,ror##suf,bits,4,high},{"rcl" #suf,rcl##suf,bits,5,high},{"rcr" #suf,rcr##suf,bits,6,high},
+    SHIFT_ENTRIES(b,8,0) SHIFT_ENTRIES(h,8,1) SHIFT_ENTRIES(w,16,0) SHIFT_ENTRIES(l,32,0)
 #ifdef __x86_64__
-    SHIFT_ENTRIES(q,64)
+    SHIFT_ENTRIES(q,64,0)
 #endif
 };
 static uint64_t wide_count,shift_count;
@@ -123,6 +221,7 @@ static void wider_audit(void){
         const unsigned bits=shift_cases[i].bits,kind=shift_cases[i].kind;
         for(unsigned j=0;j<n;j++)for(unsigned raw=0;raw<256;raw++)for(unsigned carry=0;carry<2;carry++){
             uintptr_t a=values[j];if(bits==16)a=(SENTINEL & ~(uintptr_t)0xffff)|(a & 0xffff);
+            if(bits==8){unsigned shift=shift_cases[i].high?8:0;a=(SENTINEL & ~((uintptr_t)255<<shift))|((a & 255)<<shift);}
             const unsigned cnt=raw & (bits==64?63:31);
             uintptr_t defined;
             if(!cnt)defined=0x8d5;
@@ -147,5 +246,6 @@ int main(void){
     }
     printf("integer-byte: total=%llu\n",(unsigned long long)count);
     wider_audit();
+    move_audit();
     return 0;
 }

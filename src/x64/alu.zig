@@ -43,6 +43,10 @@ pub fn readRm(s: c.St, insn: d.Insn, next_rip: u64, size: u8) c.Error!u64 {
     };
 }
 
+fn readRmForWrite(s: c.St, insn: d.Insn, next_rip: u64, size: u8) c.Error!u64 {
+    return readRm(s, insn, next_rip, size) catch |err| return c.rmwReadError(s, err);
+}
+
 pub fn writeRm(s: c.St, insn: d.Insn, next_rip: u64, size: u8, val: u64) c.Error!void {
     if (insn.isReg()) {
         c.setGpr(s.r, insn.rmField(), size, insn.has_rex, val);
@@ -175,7 +179,7 @@ fn atomicRmwVa(s: c.St, va: u64, size: u8, comptime op: std.builtin.AtomicRmwOp,
         };
     }
     try s.m.probe(va, .write);
-    const old = try readVaSized(s, va, size);
+    const old = readVaSized(s, va, size) catch |err| return c.rmwReadError(s, err);
     const m = widthMask(size);
     const new_val: u64 = switch (op) {
         .Add => (old +% operand) & m,
@@ -222,7 +226,7 @@ fn atomicCasStepVa(s: c.St, va: u64, size: u8, comptime step: fn (u64, u64) u64,
         };
     }
     try s.m.probe(va, .write);
-    const old = try readVaSized(s, va, size);
+    const old = readVaSized(s, va, size) catch |err| return c.rmwReadError(s, err);
     try writeVaSized(s, va, size, step(old, arg) & widthMask(size));
     return old;
 }
@@ -291,12 +295,15 @@ pub fn execAlu(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
             if (c.smp) return execLockAlu(s, insn, next_rip, size, op_kind, src);
             const va = try d.effectiveAddress(s, insn, next_rip);
             try s.m.probe(va, .write);
-            const dst = try readRm(s, insn, next_rip, size);
+            const dst = try readRmForWrite(s, insn, next_rip, size);
             const res = aluOp(s.r, op_kind, dst, src, size);
             if (res.write) try writeRm(s, insn, next_rip, size, res.val);
             return .next;
         }
-        const rm_val = try readRm(s, insn, next_rip, size);
+        const rm_val = if (!to_reg and op_kind != 7)
+            try readRmForWrite(s, insn, next_rip, size)
+        else
+            try readRm(s, insn, next_rip, size);
         const reg_val = c.getGpr(s.r, insn.regField(), size, insn.has_rex);
         if (to_reg) {
             const res = aluOp(s.r, op_kind, reg_val, rm_val, size);
@@ -322,7 +329,7 @@ pub fn execGrp1(s: c.St, insn: d.Insn, next_rip: u64) c.Error!c.Exit {
     if (insn.p_lock and !insn.isReg() and c.smp) {
         return execLockAlu(s, insn, next_rip, size, op_kind, imm);
     }
-    const dst = try readRm(s, insn, next_rip, size);
+    const dst = if (op_kind != 7) try readRmForWrite(s, insn, next_rip, size) else try readRm(s, insn, next_rip, size);
     const res = aluOp(s.r, op_kind, dst, imm, size);
     if (res.write) try writeRm(s, insn, next_rip, size, res.val);
     return .next;

@@ -13,7 +13,7 @@ static volatile int caught, caught_code;
 static volatile uintptr_t caught_addr, caught_pc;
 static volatile uintptr_t caught_trap, caught_error;
 static uintptr_t expected_sp, caught_sp, caught_flags;
-static volatile uint32_t caught_csr, caught_xmm;
+static volatile uint32_t caught_csr, caught_xmm, caught_xmm_hi;
 static uint32_t control, lhs, rhs;
 static uint16_t x87_control;
 static volatile uint16_t caught_x87_sw;
@@ -38,6 +38,7 @@ static void handler(int sig, siginfo_t *info, void *context) {
     caught_error = uc->uc_mcontext.gregs[REG_ERR];
     caught_csr = fx[6]; // Architectural FXSAVE offsets: MXCSR = 24, XMM0 = 160.
     caught_xmm = fx[40];
+    caught_xmm_hi = fx[41];
     siglongjmp(restart, 1);
 }
 
@@ -70,6 +71,24 @@ __attribute__((noinline)) static void name(uintptr_t ignored) { \
         : : "m"(control), "m"(a), "m"(b) : "xmm0", "xmm1", "memory"); \
 }
 PACKED(mixed_pre, pre_a, pre_b) PACKED(mixed_post, post_a, post_b)
+
+static uint32_t loop_first, loop_last;
+static const uint32_t loop_masked = 0x1f80;
+static const uint64_t loop_one = UINT64_C(0x3ff0000000000000);
+__attribute__((noinline)) static void loop_fp_flags(uintptr_t ignored) {
+    (void)ignored;
+    /* The first division is exact. Only the second pass has both an
+     * unmasked exception and a zero divisor. LOOP preserves the last ADD's
+     * flags, and bounds the test if the expected exception is missing. */
+    __asm__ volatile(
+        "ldmxcsr %[masked]; movq %[one], %%xmm2; movapd %%xmm2, %%xmm1; "
+        "movl %[first], %%eax; movl %[last], %%edx; movl $2, %%ecx; "
+        "1: movsd %%xmm2, %%xmm0; divsd %%xmm1, %%xmm0; addl $1, %%eax; "
+        "ldmxcsr %[unmasked]; pxor %%xmm1, %%xmm1; addl $1, %%edx; loop 1b"
+        : : [masked] "m"(loop_masked), [unmasked] "m"(control),
+            [one] "m"(loop_one), [first] "m"(loop_first), [last] "m"(loop_last)
+        : "eax", "ecx", "edx", "xmm0", "xmm1", "xmm2", "cc", "memory");
+}
 #define SYSTEM(name, code) \
 __attribute__((noinline)) static void name(uintptr_t addr) { \
     __asm__ volatile(code : "+a"(addr) : : "cc", "memory"); \
@@ -143,6 +162,11 @@ AC_MEMORY(ac_half_store,"vxorps %%xmm0,%%xmm0,%%xmm0; vcvtps2ph $0,%%xmm0,(%%rdi
 AC_MEMORY(ac_extended,"fldt (%%rdi); fstp %%st(0)","st")
 AC_MEMORY(ac_bcd,"fbld (%%rdi); fstp %%st(0)","st")
 AC_MEMORY(ac_env,"fnstenv (%%rdi)","st")
+AC_MEMORY(ac_add_mem,"xorl %%eax,%%eax; addq $1,(%%rdi)","rax")
+AC_MEMORY(ac_adc_mem,"xorl %%eax,%%eax; adcl %%eax,(%%rdi)","rax")
+AC_MEMORY(ac_sub_mem,"xorl %%eax,%%eax; subw $1,(%%rdi)","rax")
+AC_MEMORY(ac_cmp_mem,"xorl %%eax,%%eax; cmpq $1,(%%rdi)","rax")
+AC_MEMORY(ac_test_mem,"xorl %%eax,%%eax; testl $1,(%%rdi)","rax")
 __attribute__((noinline)) static void ac_gather(uintptr_t addr) {
     __asm__ volatile("vpcmpeqd %%ymm0,%%ymm0,%%ymm0; vpxor %%ymm1,%%ymm1,%%ymm1; pushfq; orq $0x40000,(%%rsp); popfq; vgatherdps %%ymm0,(%%rdi,%%ymm1,1),%%ymm2; pushfq; andq $-262145,(%%rsp); popfq"
         : : "D"(addr) : "ymm0","ymm1","ymm2","cc","memory");
@@ -157,7 +181,7 @@ static void invoke(void (*fn)(uintptr_t), uintptr_t addr) {
     caught = caught_code = 0;
     caught_addr = caught_pc = caught_flags = caught_sp = 0;
     caught_trap = caught_error = 0;
-    caught_csr = caught_xmm = 0;
+    caught_csr = caught_xmm = caught_xmm_hi = 0;
     if (!sigsetjmp(restart, 1)) fn(addr);
     uint32_t masked = 0x1f80;
     __asm__ volatile("ldmxcsr %0" : : "m"(masked));
@@ -198,6 +222,55 @@ int main(void) {
         invoke(ac_extended,(uintptr_t)data+offset);
         printf("fault-audit: ac/extended-%u sig=%d code=%d vector=%lu\n",offset,caught,caught_code,(unsigned long)caught_trap);
     }
+    const struct { const char *name; void (*fn)(uintptr_t); } memory_alu[] = {
+        {"add",ac_add_mem},{"adc",ac_adc_mem},{"sub",ac_sub_mem},
+        {"cmp",ac_cmp_mem},{"test",ac_test_mem},
+    };
+    unsigned char *alu_pages = mmap(0,8192,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (alu_pages == MAP_FAILED) return 2;
+    for (unsigned j=0;j<8192;j++) alu_pages[j]=0x81;
+    for (unsigned mode=0;mode<4;mode++) {
+        for (unsigned i=0;i<sizeof(memory_alu)/sizeof(memory_alu[0]);i++) {
+            if (mprotect(alu_pages,4096,mode==1 ? PROT_READ : mode==2 ? PROT_NONE : PROT_READ|PROT_WRITE) ||
+                mprotect(alu_pages+4096,4096,mode==3 ? PROT_NONE : PROT_READ|PROT_WRITE)) return 2;
+            invoke(memory_alu[i].fn,(uintptr_t)alu_pages+(mode==3 ? 4095 : 1));
+            if (mprotect(alu_pages,8192,PROT_READ|PROT_WRITE)) return 2;
+            unsigned unchanged=1;
+            for (unsigned j=0;j<8192;j++) unchanged &= alu_pages[j]==0x81;
+            if (mode>=2 || (mode==1 && i<3)) {
+                /* Intel SDM vol. 3A, section 6.9: exceptions in one priority
+                 * class can be ordered differently by different processors.
+                 * Preserve raw coincident #PF/#AC observations on stderr;
+                 * compare the architectural invariants here. JIT unit tests
+                 * separately require the reference executor's exact choice.
+                 * https://www.intel.it/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-3a-part-1-manual.pdf */
+                int allowed=(caught==SIGBUS && caught_code==BUS_ADRALN && caught_trap==17 && caught_error==0) ||
+                    (caught==SIGSEGV && caught_trap==14 && (caught_code==SEGV_ACCERR || caught_code==SEGV_MAPERR));
+                int valid=allowed && (caught_flags&0x8d5)==0x44 && unchanged;
+                failures += !valid;
+                fprintf(stderr,"fault-audit raw: ac/alu-%s/%u sig=%d code=%d vector=%lu err=%lu\n",
+                    memory_alu[i].name,mode,caught,caught_code,(unsigned long)caught_trap,(unsigned long)caught_error);
+                printf("fault-audit: ac/alu-%s/%u overlapping-fault ok=%d flags=%03lx pc=%lu unchanged=%u\n",
+                    memory_alu[i].name,mode,valid,(unsigned long)caught_flags&0x8d5,
+                    (unsigned long)(caught_pc-(uintptr_t)memory_alu[i].fn),unchanged);
+            } else {
+                printf("fault-audit: ac/alu-%s/%u sig=%d code=%d vector=%lu err=%lu flags=%03lx pc=%lu unchanged=%u\n",
+                    memory_alu[i].name,mode,caught,caught_code,(unsigned long)caught_trap,
+                    (unsigned long)caught_error,(unsigned long)caught_flags&0x8d5,
+                    (unsigned long)(caught_pc-(uintptr_t)memory_alu[i].fn),unchanged);
+            }
+        }
+        if (mode) {
+            if (mprotect(alu_pages,4096,mode==1 ? PROT_READ : mode==2 ? PROT_NONE : PROT_READ|PROT_WRITE) ||
+                mprotect(alu_pages+4096,4096,mode==3 ? PROT_NONE : PROT_READ|PROT_WRITE)) return 2;
+            invoke(fault_add,(uintptr_t)alu_pages+(mode==3 ? 4095 : 0));
+            printf("fault-audit: alu-write-fault/%u sig=%d code=%d vector=%lu err=%lu flags=%03lx pc=%lu\n",
+                mode,caught,caught_code,(unsigned long)caught_trap,(unsigned long)caught_error,
+                (unsigned long)caught_flags&0x8d5,(unsigned long)(caught_pc-(uintptr_t)fault_add));
+            if (mprotect(alu_pages,8192,PROT_READ|PROT_WRITE)) return 2;
+        }
+    }
+    munmap(alu_pages,8192);
     invoke(load64, 0xdead000);
     int ok = caught == SIGSEGV && caught_code == SEGV_MAPERR && caught_addr == 0xdead000;
     failures += !ok;
@@ -221,6 +294,19 @@ int main(void) {
         failures += !ok;
         printf("fault-audit: %s sig=%d code=%d flags=%02x dst=%08x vector=%lu err=%lu ok=%d\n", fp[i].name,
             caught, caught_code, caught_csr & 0x3f, caught_xmm, (unsigned long)caught_trap, (unsigned long)caught_error, ok);
+    }
+    for (unsigned overflow = 0; overflow < 2; ++overflow) {
+        control = 0x1d80;
+        loop_first = overflow ? 0 : 0x7fffffff;
+        loop_last = overflow ? 0x7fffffff : 0;
+        invoke(loop_fp_flags, 0);
+        unsigned long flags = caught_flags & 0x8d5;
+        ok = caught == SIGFPE && caught_code == FPE_FLTDIV && caught_addr == caught_pc &&
+            caught_trap == 19 && caught_error == 0 && caught_csr == 0x1d84 &&
+            caught_xmm == 0 && caught_xmm_hi == 0x3ff00000 && flags == (overflow ? 0x894 : 0);
+        failures += !ok;
+        printf("fault-audit: loop-fp-flags/%u sig=%d code=%d flags=%03lx mxcsr=%04x dst=%08x%08x ok=%d\n",
+            overflow, caught, caught_code, flags, caught_csr, caught_xmm_hi, caught_xmm, ok);
     }
     const struct { const char *name; void (*fn)(uintptr_t); } system[] = {
         {"in",inport},{"out",outport},{"ins",insport},{"outs",outsport},

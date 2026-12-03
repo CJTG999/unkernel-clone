@@ -545,6 +545,30 @@ pub const Machine = struct {
         m.print("[kwemu-stats] lookups_slow={d} revalidated={d} decoded={d} resets={d} blocks={d} block_insns={d} single_steps={d} walks r/w/x={d}/{d}/{d} generic={d}\n", .{
             st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
         });
+        m.print("[kwemu-ops]", .{});
+        for (st[11..][0..192], 0..) |v, i| {
+            if (v != 0) m.print(" {d}:{d}", .{ i, v });
+        }
+        const ji = 11 + 192;
+        m.print("\n[kwemu-jit] insns={d} handbacks={d}\n", .{ st[ji], st[ji + 1] });
+        m.print("[kwemu-generic]", .{});
+        const words = st[ji + 2 + 192 + 40 + 64 ..][0 .. 3 * 256];
+        for (0..256) |i| {
+            if ((words[3 * i] >> 32 == 2 or words[3 * i] == 0) and (words[3 * i + 1] != 0 or words[3 * i + 2] != 0))
+                m.print(" {x}:{d}/{d}", .{ words[3 * i] & 0xffff_ffff, words[3 * i + 1], words[3 * i + 2] });
+        }
+        m.print("\n[kwemu-fp]", .{});
+        for (0..256) |i| {
+            if (words[3 * i] >> 32 == 3)
+                m.print(" {x}:{d}", .{ words[3 * i] & 0xffff_ffff, words[3 * i + 1] });
+        }
+        m.print("\n[kwemu-cross]", .{});
+        for (0..256) |i| {
+            const tag = words[3 * i] >> 48;
+            if (tag == 4 or tag == 5)
+                m.print(" {s}@{x}:{d}", .{ if (tag == 5) "i386" else "x64", words[3 * i] & 0xffff_ffff_ffff, words[3 * i + 1] });
+        }
+        m.print("\n", .{});
     }
 
     fn die(m: *Machine, sig: u8, comptime fmt: []const u8, args: anytype) void {

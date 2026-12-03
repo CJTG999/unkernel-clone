@@ -11,6 +11,9 @@ static sigjmp_buf jump;
 static volatile int caught;
 static unsigned char data[4096] __attribute__((aligned(64)));
 static void handler(int sig){caught=sig;siglongjmp(jump,1);}
+#define SAT_FORMS(name,op) \
+ {#name,1,op,1,0},{#name "_PP0",1,op,0,0}, \
+ {#name "_PP2",1,op,2,0},{#name "_PP3",1,op,3,0}
 int main(void){
  struct sigaction sa={.sa_handler=handler};sigemptyset(&sa.sa_mask);sigaction(SIGILL,&sa,0);sigaction(SIGSEGV,&sa,0);sigaction(SIGBUS,&sa,0);sigaction(SIGFPE,&sa,0);
  unsigned char *code=mmap(0,4096,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(code==MAP_FAILED)return 2;
@@ -39,7 +42,14 @@ int main(void){
  {"PERM2F128",3,0x06,1,1},{"INSERTF128",3,0x18,1,1},{"EXTRACTF128",3,0x19,1,1},
  {"INSERTI128",3,0x38,1,1},{"EXTRACTI128",3,0x39,1,1},{"PERMD",2,0x36,1,0},{"PERMPS",2,0x16,1,0},
  {"PERMQ",3,0x00,1,1},{"PERMPD",3,0x01,1,1},{"PEXTRW_OLD",1,0xc5,1,1},{"MOVQ_STORE",1,0xd6,1,0},
- {"PINSRB",3,0x20,1,1},{"INSERTPS",3,0x21,1,1},{"PINSRD",3,0x22,1,1},{"PSRLW",1,0x71,1,1}
+ {"PINSRB",3,0x20,1,1},{"INSERTPS",3,0x21,1,1},{"PINSRD",3,0x22,1,1},{"PSRLW",1,0x71,1,1},
+ {"PMULUDQ",1,0xf4,1,0},{"PMADDWD",1,0xf5,1,0},
+ {"PMULUDQ_PP0",1,0xf4,0,0},{"PMULUDQ_PP2",1,0xf4,2,0},{"PMULUDQ_PP3",1,0xf4,3,0},
+ {"PMADDWD_PP0",1,0xf5,0,0},{"PMADDWD_PP2",1,0xf5,2,0},{"PMADDWD_PP3",1,0xf5,3,0},
+ SAT_FORMS(PSUBUSB,0xd8),SAT_FORMS(PSUBUSW,0xd9),
+ SAT_FORMS(PADDUSB,0xdc),SAT_FORMS(PADDUSW,0xdd),
+ SAT_FORMS(PSUBSB,0xe8),SAT_FORMS(PSUBSW,0xe9),
+ SAT_FORMS(PADDSB,0xec),SAT_FORMS(PADDSW,0xed)
  };
  for(unsigned i=0;i<sizeof(rows)/sizeof(rows[0]);i++)for(unsigned v=0;v<16;v++)for(unsigned l=0;l<2;l++)for(unsigned w=0;w<2;w++)for(unsigned memory=0;memory<2;memory++)for(unsigned b=0;b<2;b++){
   unsigned vvvv=v;code[0]=0xc4;code[1]=(0xe0|rows[i].map)^(b<<5);code[2]=(w<<7)|((15-vvvv)<<3)|(l<<2)|rows[i].pp;code[3]=rows[i].op;code[4]=memory?0:0xc0;
@@ -52,6 +62,19 @@ int main(void){
   const unsigned mode=32;
   if(!sigsetjmp(jump,1))__asm__ volatile("call *%0" : : "r"(code),"a"(data) : "ecx","edx","esi","edi","xmm0","xmm1","xmm7","memory","cc");
 #endif
+  /* Invalid packed-integer prefixes must raise UD before an unmapped
+   * operand can raise PF. The register/mapped forms above remain in TSV. */
+  const unsigned op=rows[i].op;
+  if(rows[i].map==1 && (op==0xf4 || op==0xf5 || op==0xd8 || op==0xd9 || op==0xdc || op==0xdd || op==0xe8 || op==0xe9 || op==0xec || op==0xed) && rows[i].pp!=1 && memory){
+   if(caught!=SIGILL)return 3;
+   caught=0;
+#ifdef __x86_64__
+   if(!sigsetjmp(jump,1))__asm__ volatile("xor %%r8d,%%r8d; call *%0" : : "r"(code),"a"((uintptr_t)0) : "rcx","rdx","rsi","rdi","r8","r9","r10","r11","xmm0","xmm1","xmm7","memory","cc");
+#else
+   if(!sigsetjmp(jump,1))__asm__ volatile("call *%0" : : "r"(code),"a"((uintptr_t)0) : "ecx","edx","esi","edi","xmm0","xmm1","xmm7","memory","cc");
+#endif
+   if(caught!=SIGILL)return 4;
+  }
   printf("%u\t%u\t",mode,len);for(unsigned j=0;j<len;j++)printf("%02x",code[j]);printf("\t%s%s\t%s\tAVX\t-\t%u\t0\t%d\n",caught==SIGILL?"UD_":"VALID_",rows[i].name,memory?"mem":"reg",mode,caught);
  }
 }

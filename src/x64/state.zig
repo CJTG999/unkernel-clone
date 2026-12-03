@@ -66,11 +66,19 @@ pub const Priv = extern struct {
     tsc_off: u64 = 0,
     mem_segment: u8 = 0,
     debug_changed: bool = false,
-    _mem_pad: [2]u8 = @splat(0),
+    avx_disabled: bool = false,
+    _mem_pad: [1]u8 = @splat(0),
     stop_tier: u32 = 0,
     _stop_pad: u32 = 0,
     stop_block: u64 = 0,
 };
+
+comptime {
+    // Consume a reserved byte without moving the existing private fields.
+    std.debug.assert(@sizeOf(Priv) == 64);
+    std.debug.assert(@offsetOf(Priv, "stop_tier") == 44);
+    std.debug.assert(@offsetOf(Priv, "stop_block") == 56);
+}
 
 pub const St = struct {
     r: *Regs,
@@ -368,6 +376,14 @@ pub inline fn readMem(s: St, comptime T: type, va: u64) Error!T {
     const mva = try checkAccessRange(s, va, @sizeOf(T));
     if (@sizeOf(T) < 16) try checkAlignment(s, mva, @sizeOf(T), false);
     return s.m.load(T, mva);
+}
+
+/// A read belonging to a read-modify-write operand is a write access for
+/// page-fault reporting, even when the fault prevents the read completing.
+/// Keep the original address, validation order and non-paging exceptions.
+pub fn rmwReadError(s: St, err: Error) Error {
+    if (err == error.PageFault) s.m.priv.fault_access = @intFromEnum(core.Access.write);
+    return err;
 }
 
 pub inline fn writeMem(s: St, comptime T: type, va: u64, v: T) Error!void {

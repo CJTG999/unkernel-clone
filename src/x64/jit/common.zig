@@ -19,11 +19,15 @@ pub const l_t: u32 = 13;
 pub const n_t = 8;
 pub const l_alu: u32 = 21;
 pub const n_alu = 5;
-pub const l_mem: u32 = 26;
+pub const l_flag_kind: u32 = l_alu + n_alu;
+pub const l_flag_lhs: u32 = l_flag_kind + 1;
+pub const l_flag_rhs: u32 = l_flag_lhs + 1;
+pub const l_flag_res: u32 = l_flag_rhs + 1;
+pub const l_mem: u32 = l_flag_res + 1;
 pub const n_mem = 4;
-pub const l_xbase: u32 = 30;
-pub const l_fsbase: u32 = 46;
-pub const l_u: u32 = 47;
+pub const l_xbase: u32 = l_mem + n_mem;
+pub const l_fsbase: u32 = l_xbase + 16;
+pub const l_u: u32 = l_fsbase + 1;
 pub const n_u = 8;
 pub const l_vlo_base: u32 = l_u + n_u;
 pub const l_vhi_base: u32 = l_vlo_base + 16;
@@ -32,11 +36,12 @@ pub const l_q: u32 = l_vhi_base + 16;
 pub const n_q = 8;
 pub const l_w: u32 = l_q + n_q;
 pub const n_w = 8;
-pub const n_locals_simd: u32 = l_w + n_w;
+pub const l_mxcsr: u32 = l_w + n_w;
+pub const n_locals_simd: u32 = l_mxcsr + 1;
 
 comptime {
     std.debug.assert(l_region + jc.n_region_locals == l_rflags);
-    std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_mem and l_mem + n_mem == l_xbase);
+    std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_flag_kind and l_flag_res + 1 == l_mem and l_mem + n_mem == l_xbase);
     std.debug.assert(l_xbase + 16 == l_fsbase and l_fsbase + 1 == l_u);
 }
 
@@ -95,6 +100,17 @@ pub fn getGprCode(e: *Emit, code: u8) void {
 }
 
 pub fn setGprSized(e: *Emit, r: u8, size: u8) void {
+    if (size == 8) return setGpr8Code(e, r, l_t + 6);
+    if (size == 16) {
+        e.k64(0xffff);
+        e.op(W.i64_and);
+        e.get(localGpr(r));
+        e.k64(~@as(u64, 0xffff));
+        e.op(W.i64_and);
+        e.op(W.i64_or);
+        e.set(localGpr(r));
+        return;
+    }
     if (size == 32) {
         e.k64(0xffff_ffff);
         e.op(W.i64_and);
@@ -202,7 +218,11 @@ pub const S = struct {
     pub const i8x16_shr_s = 0x6c;
     pub const i8x16_shr_u = 0x6d;
     pub const i8x16_add = 0x6e;
+    pub const i8x16_add_sat_s = 0x6f;
+    pub const i8x16_add_sat_u = 0x70;
     pub const i8x16_sub = 0x71;
+    pub const i8x16_sub_sat_s = 0x72;
+    pub const i8x16_sub_sat_u = 0x73;
     pub const i8x16_min_s = 0x76;
     pub const i8x16_min_u = 0x77;
     pub const i8x16_max_s = 0x78;
@@ -211,7 +231,11 @@ pub const S = struct {
     pub const i16x8_shr_s = 0x8c;
     pub const i16x8_shr_u = 0x8d;
     pub const i16x8_add = 0x8e;
+    pub const i16x8_add_sat_s = 0x8f;
+    pub const i16x8_add_sat_u = 0x90;
     pub const i16x8_sub = 0x91;
+    pub const i16x8_sub_sat_s = 0x92;
+    pub const i16x8_sub_sat_u = 0x93;
     pub const i16x8_min_s = 0x96;
     pub const i16x8_max_s = 0x98;
     pub const i32x4_shl = 0xab;
@@ -224,10 +248,12 @@ pub const S = struct {
     pub const i32x4_min_u = 0xb7;
     pub const i32x4_max_s = 0xb8;
     pub const i32x4_max_u = 0xb9;
+    pub const i32x4_dot_i16x8_s = 0xba;
     pub const i64x2_shl = 0xcb;
     pub const i64x2_shr_u = 0xcd;
     pub const i64x2_add = 0xce;
     pub const i64x2_sub = 0xd1;
     pub const i64x2_eq = 0xd6;
     pub const i64x2_gt_s = 0xd9;
+    pub const i64x2_extmul_low_i32x4_u = 0xde;
 };

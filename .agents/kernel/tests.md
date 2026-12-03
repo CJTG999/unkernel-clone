@@ -49,7 +49,9 @@ What it covers beyond syscalls:
 - `vregs:` V0..V31, FPCR, FPSR, x9..x18 and TPIDR_EL0 kept across a signal
   at an SVC, across 1 ms SIGALRMs in a spin, and in two processes that
   ping-pong over pipes and then spin side by side on one CPU (each must
-  see an involuntary switch). `tpidr:` three threads with their own
+  see an involuntary switch while its state is live). Each competitor
+  keeps spinning until both observed one, with at least six million
+  iterations each and a ten-second failure bound. `tpidr:` three threads with their own
   TPIDR_EL0 over 2000 `sched_yield()` each.
 - `exclusive monitor:` STXR passes right after LDXR and fails after a
   syscall, after a signal whose handler did an LDXR of the same word, and
@@ -110,6 +112,10 @@ What it covers beyond syscalls:
   within 40 wakeups; of 5 children that exec beside the busy thread at
   least 4 start their new image elsewhere; `/proc/kwmove` shows moves and
   no lost drops.
+  Eight handshakes keep the synchronous waker runnable until the reader
+  has returned from `read()` and `getcpu()`, then let it sleep. All readers
+  must leave the busy CPU with intact messages, and at least one must use
+  a placement hint: ordinary later balancing cannot satisfy that check.
 - `jit:` (more than one CPU; kwemu.md, JIT on several CPUs): `hot()` and
   `fphot()` on every CPU at once while signal handlers change FPCR and FPSR
   (sigreturn must undo both); four threads increment their own byte and

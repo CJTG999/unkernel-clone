@@ -2033,6 +2033,8 @@ fn execOf3a(s: c.St, insn: d.Insn, next_rip: u64, is_vex: bool, l: u1, pp: u2, v
             return .next;
         },
         0x0f => {
+            if (!is_vex and !c.has(s, .ssse3)) return c.ill(s, insn.rawWord());
+            if (is_256 and !c.has(s, .avx2)) return c.ill(s, insn.rawWord());
             const a = if (is_vex) c.getYmm(r, vvvv) else c.getYmm(r, dst);
             const b = try readVecRm(s, insn, next_rip, is_256);
             const out = alignRight(a, b, nbytes, imm);

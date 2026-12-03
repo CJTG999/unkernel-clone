@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Jeremy Su
-"""Probe VEX constraints on physical x86 hardware; run builds on desktop.
+"""Probe VEX constraints directly on physical x86 hardware.
 
-The probe covers 99 forms, every vvvv value, both L/W/B values, register and
+The probe covers 139 forms, every vvvv value, both L/W/B values, register and
 memory forms, and both guest modes. It is an encoding oracle, not a semantic
 correctness percentage. The checked-in unit fixture retains native #UD masks.
 """
@@ -82,6 +82,8 @@ def main():
         raise RuntimeError('Physical CPU #UD masks differ from the checked-in fixture')
     result = dict(forms=len(forms), cases=len(forms)*512,
                   native_ud=sum(e['masks'][mode].bit_count() for e in forms.values() for mode in (32,64)),
+                  unmapped_multiply_ud=6*16*2*2*2*2,
+                  unmapped_saturation_ud=24*16*2*2*2*2,
                   source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                   native_sha256=hashlib.sha256(native_tsv.read_bytes()).hexdigest())
     if args.runner:
