@@ -7,7 +7,7 @@
 //   node --test test/audio.test.ts
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { SOUND_FORMAT_S16_LE, SOUND_FORMAT_U8, type SoundEvent, type SoundFormat } from "../js/core/sound.ts";
+import { pcmToFloat32, pcmToFloat32WithSilence, SOUND_FORMAT_S16_LE, SOUND_FORMAT_U8, type SoundEvent, type SoundFormat } from "../js/core/sound.ts";
 import { AUDIO_WORKLET, createAudioOut, type AudioOut, type AudioOutOptions } from "../js/web/audio.ts";
 
 const RATE = 48000;
@@ -150,6 +150,22 @@ describe("worklet", () => {
 });
 
 const FMT: SoundFormat = { rate: RATE, channels: 1, format: SOUND_FORMAT_S16_LE, frameBytes: 2 };
+
+test("PCM conversion detects silence and includes the last sample after SIMD lanes", () => {
+	const bytes = new Uint8Array(2 * 257 + 1);
+	bytes[bytes.length - 1] = 255; // An incomplete S16 sample.
+	assert.equal(pcmToFloat32WithSilence(bytes, FMT).silent, true);
+	const view = new DataView(bytes.buffer);
+	view.setInt16(14, -32768, true);
+	view.setInt16(512, 32767, true);
+	const result = pcmToFloat32WithSilence(bytes, FMT);
+	assert.deepEqual(result.samples, pcmToFloat32(bytes, FMT));
+	assert.equal(result.silent, false);
+	view.setInt16(14, 0, true);
+	assert.equal(pcmToFloat32WithSilence(bytes, FMT).silent, false, "the tail alone is audible");
+	const u8 = { ...FMT, format: SOUND_FORMAT_U8, frameBytes: 1 };
+	assert.equal(pcmToFloat32WithSilence(new Uint8Array(300).fill(128), u8).silent, true);
+});
 
 /** Everything the stand-in Web Audio was asked to do. */
 class Env {
