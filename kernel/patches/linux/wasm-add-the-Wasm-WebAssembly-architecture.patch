@@ -149,7 +149,8 @@ SMP:
   without PV spinlocks do: with ticket locks, a descheduled waiter held
   up every waiter behind it (8 threads on one spinlock beside 24 busy
   host threads: 9.95 s with tickets, 0.08 s without).
-- The host's device imports answer on CPU 0 alone, and their interrupts
+- The host's device imports answer on CPU 0 alone (but for kwblk's
+  reads of a disk the host marks KWBLK_F_ANY_CPU), and their interrupts
   arrive there; kw_host_call(fn, arg) runs fn on CPU 0 (at once there,
   else in a work item while the caller sleeps).
 
@@ -213,7 +214,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/unistd.h           |   13 +
  arch/wasm/include/asm/vmalloc.h          |    6 +
  arch/wasm/include/asm/wasi.h             |  143 +++
- arch/wasm/include/asm/wasm.h             |  132 +++
+ arch/wasm/include/asm/wasm.h             |  134 +++
  arch/wasm/include/uapi/asm/Kbuild        |    2 +
  arch/wasm/include/uapi/asm/auxvec.h      |   26 +
  arch/wasm/include/uapi/asm/bitsperlong.h |   14 +
@@ -269,7 +270,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10441 insertions(+)
+ 106 files changed, 10443 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -3705,7 +3706,7 @@ diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/wasm.h
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,134 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_WASM_H
@@ -3827,9 +3828,11 @@ new file mode 100644
 +/*
 + * The host's device imports answer on CPU 0 alone (its devices live in
 + * CPU 0's thread; another CPU's host ends the session if one is called
-+ * there). Run @fn(@arg) on CPU 0 and return its result: at once on CPU 0,
-+ * else in a work item there while the caller sleeps (smp.c). Process
-+ * context only; the caller may hold locks that @fn does not take.
++ * there), but for kwblk's reads of a disk the host marks KWBLK_F_ANY_CPU
++ * (wasm_driver_block_submit(), kwblk.c). Run @fn(@arg) on CPU 0 and
++ * return its result: at once on CPU 0, else in a work item there while
++ * the caller sleeps (smp.c). Process context only; the caller may hold
++ * locks that @fn does not take.
 + */
 +long kw_host_call(long (*fn)(void *), void *arg);
 +#endif

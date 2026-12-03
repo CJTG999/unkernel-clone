@@ -1064,7 +1064,7 @@ export class KernelInstance implements KernelHandle {
 			cpus: k.cpus,
 			cpuLimit: k.cpuLimit && { ...k.cpuLimit },
 			compileMs: this.#compileMs,
-			block: { ...k.block.stats },
+			block: k.block.allStats(),
 			jit: k.jitStatsAll(),
 			jitCpus: k.cpus > 1 ? k.jitStatsPerCpu() : undefined,
 			kwemu: k.jit.kwemuStats(),

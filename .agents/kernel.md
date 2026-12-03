@@ -354,7 +354,8 @@ A second build of the same tree (`kw_smp.config`, `kernel/build.sh smp`):
 one module instance per CPU in its own host thread on one shared memory.
 **A task moves to another CPU only where its JSPI stack can be dropped**:
 a user task on its way to user mode, a kthread at a restart point. Device
-imports answer on CPU 0 only. Details: [kernel/smp.md](kernel/smp.md).
+imports answer on CPU 0 only, except kwblk's reads of a disk the host
+marks `KWBLK_F_ANY_CPU`. Details: [kernel/smp.md](kernel/smp.md).
 
 ## arm64 user ABI
 

@@ -38,7 +38,7 @@
 // without a header is read lazily, as before. The header is part of the
 // first 64 KiB, so it is part of the identity.
 
-import { F_RO, readDistroHeader, type BlockDevice, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
+import { F_RO, readDistroHeader, type BlockDevice, type DirectReadSpec, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
 import { DEVICE_SPEC_VERSION, isDiskSpec, type DeviceContext, type DeviceRegistry, type DiskSpec } from "./devices.ts";
 import { BootError } from "./load.ts";
 
@@ -171,6 +171,10 @@ export class DistroDisk implements BlockDevice {
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
 		return this.inner.read(off, views);
+	}
+
+	directRead(): DirectReadSpec | undefined {
+		return this.inner.directRead?.();
 	}
 
 	write(): never {

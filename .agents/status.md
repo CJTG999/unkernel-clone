@@ -239,9 +239,12 @@ Open:
      scheduler's whim.
    - Device I/O is serialised on CPU 0 and pays two cross-thread wakeups
      per request from another CPU (kernel/smp.md, Devices; a synchronous
-     4 KiB O_DIRECT read took 80-90 µs from CPU 1 against 30-40 µs from
-     CPU 0, riscv64 guest, 2026-11-16); adaptive idle polling
-     (below) or completing on the submitting CPU would cut that.
+     4 KiB O_DIRECT read took 48-65 µs from CPU 1 against 16-19 µs from
+     CPU 0, aarch64 guest, 2026-12-01), except reads of a read-only image
+     file under Node, which the reading CPU's host serves itself
+     (`KWBLK_F_ANY_CPU`: 13-22 µs from CPU 1). Writable disks, browser
+     disks and the other devices still go through CPU 0; adaptive idle
+     polling (below) or completing on the submitting CPU would cut that.
    - Snapshots work on SMP with the CPU count they were saved with (a
      park cycle costs 13-15 ms under load, mostly a grace period in
      flight finishing; kernel/parking.md, SMP), also the page's Suspend
