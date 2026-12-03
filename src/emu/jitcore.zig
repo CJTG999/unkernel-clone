@@ -1442,10 +1442,9 @@ pub fn Jit(comptime I: type) type {
             /// pc = npc and result code `code`, its registers already stored
             /// (or never loaded).
             fn leaveV2(e: *Emit, rg: *Region, npc: u64, code: u64) void {
-                e.get(l_x);
-                e.addr();
                 e.k64(npc);
-                e.mem(W.i64_store, 3, 32 * 8);
+                e.set(I.l_npc);
+                e.storePc();
                 e.curV2(rg);
                 e.get(l_jl);
                 e.k64(8);
@@ -1453,6 +1452,14 @@ pub fn Jit(comptime I: type) type {
                 e.k64(code);
                 e.op(W.i64_or);
                 e.op(W.@"return");
+            }
+
+            fn storePc(e: *Emit) void {
+                if (@hasDecl(I, "storePc")) return I.storePc(e);
+                e.get(l_x);
+                e.addr();
+                e.get(I.l_npc);
+                e.mem(W.i64_store, 3, 32 * 8);
             }
 
             /// v2: cpu.jit.cur = the running member's block (`lastBlock`).
@@ -1483,7 +1490,8 @@ pub fn Jit(comptime I: type) type {
             }
 
             /// At a function's single exit (registers stored, x[32] = l_npc,
-            /// cpu.jit.cur named), with cap_chain: if the code is "done" and
+            /// cpu.jit.cur named), with cap_chain: if the exit is completed
+            /// (normal or side, never a checked-entry stop) and
             /// l_npc's block is compiled, enter it here instead of returning to
             /// `run`, exactly as `run` would: its lookup fast path (pc and a
             /// generation of the exec-TLB set of its page), compiled, the
@@ -1516,7 +1524,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_code);
                 e.k64(code_done);
                 e.op(W.i64_sub);
-                e.k64(code_side - code_done);
+                e.k64(code_done_stop - code_done);
                 e.op(W.i64_lt_u);
                 e.open(W.@"if", W.void_t);
                 e.open(W.block, W.void_t); // leave: return to run
@@ -1612,7 +1620,7 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_lt_u);
                 e.op(W.br_if);
                 e.uleb(0);
-                I.poll(e);
+                if (@hasDecl(I, "chainPoll")) I.chainPoll(e) else I.poll(e);
                 e.op(W.br_if);
                 e.uleb(0);
                 // charge, referenced, cur
@@ -1669,16 +1677,15 @@ pub fn Jit(comptime I: type) type {
             }
 
             /// THE COPY OF `run`'S BLOCK LOOKUP IN COMPILED CODE (`chainOut`;
-            /// keep it in step with kwemu.Cpu.lookupIn and kwemu.blockSet).
+            /// keep it in step with kwemu.Cpu.lookupIn and kwemu.blockSetFor).
             /// For the pc in I.l_npc: l_va = cpu + byte offset of pc's
             /// exec-TLB set (`tlb_x`, 2 ways of XTlb, set (pc >> 12) &
             /// (sets - 1)); l_e = cpu + byte offset of pc's block-table set
-            /// (`blocks`, 2 ways of Block, set ((pc >> 1) ^ (pc >> 15)) &
-            /// (nsets - 1)); then for way 0, way 1 (l_e advanced by one
-            /// Block): branch to the enclosing block (depth 0) with l_e at
+            /// (`blocks`, 2 ways of Block, ISA/mode hash from blockSetFor);
+            /// then for way 0, way 1 (l_e advanced by one Block): branch to the enclosing block (depth 0) with l_e at
             /// the way if Block.pc == pc and Block.tgen equals the `gen` of
             /// either exec-TLB way of the set; else fall through. Assumes:
-            /// blocks are keyed by virtual pc alone, a generation is unique to
+            /// blocks use this ISA's full PC key, a generation is unique to
             /// one exec-TLB fill (so tgen == gen means valid under the live
             /// fill), no host addresses. `lt` is a scratch local.
             fn lookupFast(e: *Emit, lt: u32) void {
@@ -1704,8 +1711,16 @@ pub fn Jit(comptime I: type) type {
                 e.k64(15);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_xor);
+                e.get(I.l_npc);
+                e.k64(63);
+                e.op(W.i64_shr_u);
+                e.op(W.i64_xor);
                 e.k64(nsets - 1);
                 e.op(W.i64_and);
+                if (x86_blocks) {
+                    e.k64(nsets / 2);
+                    e.op(W.i64_xor);
+                }
                 e.k64(2 * bs);
                 e.op(W.i64_mul);
                 e.op(W.i64_add);
@@ -2059,9 +2074,7 @@ pub fn Jit(comptime I: type) type {
             while (u < all.len and u < limit.* and I.supported(all[u])) u += 1;
             if (u == 0) return error.Unsupported;
             limit.* = u;
-            // x86 modules use neither v2 nor chaining: both look blocks up
-            // and enter them as A64 keys them (virtual pc alone, `lookupFast`).
-            if (comptime !x86_blocks) if (rg) |r| if (cpu.priv.jit.caps & cap_v2 != 0) {
+            if (rg) |r| if (cpu.priv.jit.caps & cap_v2 != 0) {
                 if (try emitRegionV2(cpu, r)) |len| return len;
             };
             const full = u == all.len;
@@ -2070,7 +2083,7 @@ pub fn Jit(comptime I: type) type {
             const caps = cpu.priv.jit.caps;
             var e: Emit = .{ .buf = &cpu.priv.jit.buf, .mem32 = caps & cap_mem32 != 0, .shared = caps & cap_shared != 0, .table = caps & cap_table != 0, .simd = caps & cap_simd != 0, .self_loop = self_loop };
             e.rg = rg;
-            e.chain = cpu.priv.jit.chain and !x86_blocks;
+            e.chain = cpu.priv.jit.chain;
             // b's per-member state (a region's members set their own).
             I.beginMember(&e, all[0..u]);
             // A region's prologue and epilogue cover the union over its members:
@@ -2149,14 +2162,7 @@ pub fn Jit(comptime I: type) type {
 
             // epilogue: write back, pc, return (jl << 8) | code
             I.epilogue(&e, use);
-            if (@hasDecl(I, "storePc")) {
-                I.storePc(&e);
-            } else {
-                e.get(l_x);
-                e.addr();
-                e.get(I.l_npc);
-                e.mem(W.i64_store, 3, 32 * 8);
-            }
+            e.storePc();
             if (rg != null) regionExit(&e);
             e.chainOut(if (rg == null) b.ninsn else null);
             e.get(l_jl);
@@ -2238,10 +2244,17 @@ pub fn Jit(comptime I: type) type {
             e.v2 = true;
             e.tail = caps & cap_tail != 0;
             e.chain = cpu.priv.jit.chain;
+            var region_use: Use = .{};
+            regionUse(cpu, rg, &region_use);
+            const nh = I.helperCount(&e, region_use);
+            if (@hasDecl(I, "setHelperBase")) I.setHelperBase(&e, 1 + @as(u32, nc));
 
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
-            // type 0: (i64 i64 i64 i64) -> i64: f, the clusters, env.table's kwemu functions
-            e.ops(&.{ 0x01, 0x09, 0x01, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            // Type 0: entries and clusters. Type 1: ISA helpers.
+            const hp: u8 = if (@hasDecl(I, "helperParams")) I.helperParams(&e) else 3;
+            e.ops(&.{ 0x01, 13 + hp, 0x02, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t, 0x60, hp });
+            for (0..hp) |_| e.op(W.i64_t);
+            e.ops(&.{ 0x01, W.i64_t });
             // imports: as emitModule
             const table_len = 14;
             const mem_len: u8 = if (e.shared) 0x12 else 0x0f;
@@ -2258,15 +2271,16 @@ pub fn Jit(comptime I: type) type {
             // functions: f and the clusters, all type 0
             e.op(0x03);
             const fsec = e.reserve();
-            e.uleb(1 + @as(u64, nc));
+            e.uleb(1 + @as(u64, nc) + nh);
             for (0..1 + @as(usize, nc)) |_| e.op(0x00);
+            for (0..nh) |_| e.op(0x01);
             e.patch(fsec);
             // without tail calls: global 0, the nesting depth of cluster calls
             if (!e.tail) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
             e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });
             e.op(0x0a);
             const code_sec = e.reserve();
-            e.uleb(1 + @as(u64, nc));
+            e.uleb(1 + @as(u64, nc) + nh);
 
             // f: the cpu == 0 call (kw_host_jit_compile) calls every cluster
             // the same way, so a lazy engine compiles all of them there.
@@ -2276,6 +2290,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(l_cpu);
                 e.op(W.i64_eqz);
                 e.open(W.@"if", W.void_t);
+                if (@hasDecl(I, "warmHelpers")) I.warmHelpers(&e);
                 for (0..nc) |c| {
                     for (0..4) |_| e.k64(0);
                     e.call(@intCast(1 + c));
@@ -2389,10 +2404,7 @@ pub fn Jit(comptime I: type) type {
                 emitMembersOf(&e, cpu, rg, list[0..k]);
                 e.close();
                 I.epilogue(&e, use);
-                e.get(l_x);
-                e.addr();
-                e.get(I.l_npc);
-                e.mem(W.i64_store, 3, 32 * 8);
+                e.storePc();
                 regionExit(&e);
                 e.chainOut(null);
                 e.get(l_jl);
@@ -2401,9 +2413,10 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_code);
                 e.op(W.i64_or);
                 e.op(W.end);
-                I.emitHelpers(&e); // patches this function's local counts
+                if (@hasDecl(I, "finishLocals")) I.finishLocals(&e) else I.emitHelpers(&e);
                 e.patch(body);
             }
+            if (@hasDecl(I, "emitModuleHelpers")) I.emitModuleHelpers(&e);
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
             return e.pos;

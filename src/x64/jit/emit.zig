@@ -370,7 +370,7 @@ fn patchCount(e: *Emit, at: usize, n: u32) void {
     }
 }
 
-pub fn emitHelpers(e: *Emit) void {
+pub fn finishLocals(e: *Emit) void {
     if (!e.ok) return;
     const first = jc.l_jl + 1;
     const end = @max(e.top + 1, jc.l_jl + 2);
@@ -381,7 +381,17 @@ pub fn emitHelpers(e: *Emit) void {
         patchCount(e, e.x.locals_at + 6, std.math.clamp(end, cm.l_vlo_base, cm.l_w) - cm.l_vlo_base);
         patchCount(e, e.x.locals_at + 12, @max(end, cm.l_w) - cm.l_w);
     }
-    flags.emitHelper(e);
+}
+
+pub const emitModuleHelpers = flags.emitHelper;
+
+pub fn setHelperBase(e: *Emit, index: u32) void {
+    e.x.flags.helper_index = index;
+}
+
+pub fn emitHelpers(e: *Emit) void {
+    finishLocals(e);
+    emitModuleHelpers(e);
 }
 
 fn load(e: *Emit, opc: u8, alignment: u8, byte_off: u64, l: u32) void {
@@ -457,10 +467,29 @@ pub fn storePc(e: *Emit) void {
 
 pub const selfLoop = branch.selfLoop;
 pub const targets = branch.targets;
+pub const clusterEdges = branch.clusterEdges;
 pub const memberTail = branch.memberTail;
 pub const indirect = branch.indirect;
 
 const x64_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "x64");
+
+// A generic instruction can leave an interrupt shadow or change debug
+// state. The outer loop must process that boundary before another module
+// clears RF/shadow in its prologue.
+pub fn chainPoll(e: *Emit) void {
+    poll(e);
+    e.get(jc.l_cpu);
+    e.addr();
+    e.mem(W.i64_load8_u, 0, x64_off + @offsetOf(state.Priv, "debug_changed"));
+    e.op(W.i32_wrap);
+    e.op(W.i32_or);
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load, 3, @offsetOf(state.Regs, "interrupt_shadow"));
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    e.op(W.i32_or);
+}
 
 pub fn poll(e: *Emit) void {
     e.irqWord();

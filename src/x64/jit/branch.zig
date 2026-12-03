@@ -257,6 +257,19 @@ pub fn selfLoop(last: Op, b: *const Block) bool {
     };
 }
 
+// Stack returns and indirect jumps may reach every member. Keys retain
+// the execution mode throughout the graph.
+pub const Edges = struct { t: [2]?u64 = .{ null, null }, all: bool = false };
+pub fn clusterEdges(o: Op, b: *const Block) Edges {
+    return switch (o.h) {
+        .jmp_r, .jmp_m => .{ .all = true },
+        // RET reads an unconstrained stack target. Include its back edges
+        // so recursive/return-threaded cycles retain local deferred flags.
+        .ret_op => .{ .all = true },
+        else => .{ .t = targets(o, b) },
+    };
+}
+
 pub fn targets(o: Op, b: *const Block) [2]?u64 {
     return switch (o.h) {
         .jcc_side, .jmp_f, .goto => .{ keyOf(b, o.imm), null },

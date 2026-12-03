@@ -13,6 +13,7 @@ const W = jc.W;
 
 pub const Ext = struct {
     enabled: bool = false,
+    helper_index: u32 = 1,
     kinds: u16 = 0,
 };
 
@@ -60,7 +61,7 @@ pub fn materialise(e: *Emit) void {
     e.get(cm.l_flag_res);
     e.get(cm.l_flag_kind);
     e.op(W.call);
-    e.uleb(1);
+    e.uleb(e.x.flags.helper_index);
     e.set(cm.l_rflags);
     clear(e);
     e.close();
@@ -72,7 +73,7 @@ pub fn warm(e: *Emit) void {
     if (!e.x.flags.enabled) return;
     for (0..5) |_| e.k64(0);
     e.op(W.call);
-    e.uleb(1);
+    e.uleb(e.x.flags.helper_index);
     e.op(W.drop);
 }
 

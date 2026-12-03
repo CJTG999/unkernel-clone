@@ -306,15 +306,20 @@ themselves (Chaining). `cpu.jit.cur` names the member a region left from.
   `enter` and by every chained entry), `chainOut` counts an exit from an
   open region to another module's block in that block's `hits`, and the
   exit that reaches the threshold returns to `run`, whose `noteExit`
-  (with `cur_slot`) grows the region. x86 modules neither chain nor use
-  v2: both look blocks up as A64 keys them (virtual pc alone).
+  (with `cur_slot`) grows the region. Both front ends use the same
+  chaining path with their ISA/mode block hash. Checked-entry stops return
+  to the dispatcher; x86 also returns when a generic instruction changes
+  debug state or leaves an interrupt shadow.
 - **Module format v2** (caps bit 8, `emitRegionV2`, off by default). A
   region's members are split into clusters, the strongly connected
   components of their branches (`I.clusterEdges`), and each cluster is a
   v1 region body in a function of its own; `f` calls the entered member's
   cluster, and a branch to a member of another cluster stores the
   cluster's registers and tail-calls that cluster (jl carries the
-  member's position). A region of one cluster stays v1.
+  member's position). A region of one cluster stays v1. ISA helpers follow
+  the cluster functions; x86 clusters share one flag-recovery helper and
+  materialize flags before crossing a function boundary. Every exit uses
+  the ISA's architectural PC writer, including bounded no-tail exits.
 
 ### Invariants (what the tests check)
 

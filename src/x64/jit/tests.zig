@@ -4872,3 +4872,185 @@ test "x64 jit: memory flag producers preserve incoming state until all checks pa
         };
     };
 }
+
+test "x64 jit: module chains charge the destination and preserve mode and flags" {
+    if (!jc.enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &.{ 0x83, 0xc3, 1, 0xff, 0xe0 }); // ADD EBX,1; JMP AX
+            m.code(0x20000, &.{ 0x83, 0xd2, 0, 0xff, 0xe5 }); // ADC EDX,0; JMP BP
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(0));
+            m.cpu.priv.jit.region_max = 1;
+            m.cpu.priv.jit.grow_threshold = 0;
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        const source = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+        const target = try ms[0].cpu.lookupIn(tier.Blocks, 0x20000 | key);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, source) == .compiled);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, target) == .compiled);
+        try t.expect(jc.slotIndex(source) != jc.slotIndex(target));
+        for (0..4) |guard| {
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RAX] = 0x20000;
+                m.regs.gpr[state.RBP] = 0x10000;
+                m.regs.gpr[state.RBX] = 0xffff_ffff;
+                m.cpu.icount = 0;
+            }
+            const old_gen = target.tgen;
+            if (guard == 2) target.tgen = std.math.maxInt(u64);
+            var irq: u32 = @intFromBool(guard == 1);
+            ms[0].cpu.irq_pending = &irq;
+            const extra: u64 = if (guard == 3) 1 else 2;
+            const ret = jc.enter(ms[0].cpu, source, &ms[0].regs.gpr, extra);
+            ms[0].cpu.irq_pending = null;
+            target.tgen = old_gen;
+            const chained = ms[0].cpu.priv.jit.chain and guard == 0;
+            const retired: u64 = if (chained) 4 else 2;
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), ms[1].runRef(retired));
+            try t.expectEqual(extra - (retired - 2), ret >> 8);
+            try t.expectEqual(if (chained) target else source, jc.lastBlock(ms[0].cpu));
+            try t.expectEqualDeep(ms[1].regs, ms[0].regs);
+        }
+    }
+}
+
+fn moduleFunctionCount(bytes: []const u8) !u32 {
+    var pos: usize = 8;
+    while (pos < bytes.len) {
+        const section = bytes[pos];
+        pos += 1;
+        var len: u32 = 0;
+        var shift: u5 = 0;
+        while (true) {
+            const byte = bytes[pos];
+            pos += 1;
+            len |= @as(u32, byte & 0x7f) << shift;
+            if (byte < 0x80) break;
+            shift += 7;
+        }
+        if (section == 3) return bytes[pos]; // this fixture has <128 functions
+        pos += len;
+    }
+    return error.MissingFunctionSection;
+}
+
+test "x64 jit: v2 clusters share flag recovery and store the architectural PC" {
+    if (!jc.enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &.{ 0x83, 0xc3, 1, 0xff, 0xe0 });
+            m.code(0x10100, &.{ 0x83, 0xd2, 0, 0xcc });
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(0));
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        const source = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+        const target = try ms[0].cpu.lookupIn(tier.Blocks, 0x10100 | key);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, source) == .compiled);
+        try t.expectEqual(jc.slotOf(source), jc.slotOf(target));
+        const st = &ms[0].cpu.priv.jit;
+        if (st.caps & jc.cap_v2 != 0) {
+            // f, two separate clusters, and one shared flag helper. This
+            // prevents a v1 fallback from satisfying the differential.
+            try t.expectEqual(@as(u32, 4), try moduleFunctionCount(st.buf[0..st.size[jc.slotIndex(source)]]));
+        }
+        for (1..8) |budget| {
+            for (&ms) |*m| {
+                moveTestRegs(&m.regs);
+                m.regs.rip = 0x10000;
+                m.regs.gpr[state.RAX] = 0x10100;
+                m.regs.gpr[state.RBX] = 0xffff_ffff;
+                m.cpu.icount = 0;
+            }
+            const actual = ms[0].run(budget);
+            try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(budget));
+        }
+        // A stack return can reach the source again. Its conservative edge
+        // closes the cycle, retaining deferred state within one cluster.
+        ms[0].code(0x10100, &.{ 0x83, 0xd2, 0, 0xc3 });
+        ms[0].cpu.resetCache();
+        try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), ms[0].run(0));
+        const cyclic = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+        _ = try ms[0].cpu.lookupIn(tier.Blocks, 0x10100 | key);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, cyclic) == .compiled);
+        try t.expectEqual(@as(u32, 2), try moduleFunctionCount(st.buf[0..st.size[jc.slotIndex(cyclic)]]));
+    }
+}
+
+test "x64 jit: chaining returns debug changes and SS shadows to the dispatcher" {
+    if (!jc.enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |compat| for ([_]bool{ false, true }) |shadow| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        const next: u64 = if (shadow) 0x10002 else 0x10001;
+        for (&ms) |*m| {
+            m.code(0x10000, if (shadow) &.{ 0x8e, 0xd0 } else &.{0x9d});
+            m.code(next, &.{ 0x83, 0xc3, 1, 0xff, 0xe5 });
+            m.setupStack(0x40000);
+            const sp = m.regs.gpr[state.RSP];
+            if (compat) try m.cpu.store(u32, sp, 0x302) else try m.cpu.store(u64, sp, 0x302);
+            m.cpu.finishSmc();
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 0x2b;
+            m.regs.gpr[state.RBP] = next;
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(0));
+            m.cpu.priv.jit.region_max = 1;
+            m.cpu.priv.jit.grow_threshold = 0;
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        const source = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+        const target = try ms[0].cpu.lookupIn(tier.Blocks, next | key);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, source) == .compiled);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, target) == .compiled);
+        const ret = jc.enter(ms[0].cpu, source, &ms[0].regs.gpr, 100);
+        _ = ms[1].runRef(1);
+        const refund: u64 = if (ret & 0xff >= jc.code_side) source.ninsn - ((ret & 0xff) - jc.code_side + 1) else 0;
+        try t.expectEqual(100 + source.ninsn - 1, (ret >> 8) + refund);
+        try t.expectEqual(source, jc.lastBlock(ms[0].cpu));
+        try t.expectEqualDeep(ms[1].regs, ms[0].regs);
+        try t.expectEqual(shadow, ms[0].regs.interrupt_shadow != 0);
+        try t.expectEqual(!shadow, ms[0].cpu.priv.x64.debug_changed);
+    };
+}
+
+test "x64 jit: far returns select the destination mode before chaining" {
+    if (!jc.enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |compat| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, compat), try Machine.init(t.allocator, compat) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, if (compat) &.{0xcb} else &.{ 0x48, 0xcb });
+            m.code(0x20000, &.{ 0x48, 0x83, 0xc0, 1, 0xcc }); // REX or DEC EAX
+            m.setupStack(0x40000);
+            const sp = m.regs.gpr[state.RSP];
+            if (compat) {
+                try m.cpu.store(u32, sp, 0x20000);
+                try m.cpu.store(u32, sp + 4, 0x33);
+            } else {
+                try m.cpu.store(u64, sp, 0x20000);
+                try m.cpu.store(u64, sp + 8, 0x23);
+            }
+            m.cpu.finishSmc();
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 0xffff_ffff;
+            try t.expectEqual(@as(u32, kw.KW_EV_BUDGET), m.run(0));
+        }
+        const key: u64 = @as(u64, @intFromBool(compat)) << 63;
+        // Install both decodes at the same VA. A wrong-mode chain must not
+        // pass merely because its destination was not compiled yet.
+        for ([_]u64{ 0, @as(u64, 1) << 63 }) |mode| {
+            const b = try ms[0].cpu.lookupIn(tier.Blocks, 0x20000 | mode);
+            try t.expect(emit_mod.C.ready(ms[0].cpu, b) == .compiled);
+        }
+        const source = try ms[0].cpu.lookupIn(tier.Blocks, 0x10000 | key);
+        try t.expect(emit_mod.C.ready(ms[0].cpu, source) == .compiled);
+        const actual = ms[0].run(20);
+        try expectEqMachines(&ms[0], &ms[1], actual, ms[1].runRef(20));
+        try t.expectEqual(@as(u64, @intFromBool(!compat)), ms[0].regs.is_compat);
+    }
+}

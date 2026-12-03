@@ -1354,6 +1354,13 @@ pub fn jitGeneric(regs_ptr: u64, cpu_ptr: u64, meta: u64, pc_va: u64) callconv(.
     var rr: RawReader = .{ .ptr = raw_base + raw_off, .len = len };
     const insn = d.decode(&rr, r.is_compat != 0) catch return 1;
     countGeneric(cpu, insn, true);
+    // CS changes select a different block key and register interpretation.
+    // Execute far transfers at the dispatcher boundary, which reloads the
+    // mode, rather than returning through the old module's PC writer.
+    const far_transfer = insn.map == .one and (insn.op == 0x9a or insn.op == 0xea or
+        insn.op == 0xca or insn.op == 0xcb or insn.op == 0xcf or
+        (insn.op == 0xff and ((insn.modrm >> 3) & 7 == 3 or (insn.modrm >> 3) & 7 == 5)));
+    if (far_transfer) return 1;
     const is_trap = switch (insn.map) {
         .one => insn.op == 0xcc or insn.op == 0xcd or insn.op == 0xce or insn.op == 0xf4,
         .of => insn.op == 0x05 or insn.op == 0x0b or insn.op == 0x34 or insn.op == 0xb9 or insn.op == 0xff,
