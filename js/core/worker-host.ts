@@ -1312,11 +1312,12 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	}
 	// The backend and the port end the way the kernel does (a terminated worker closes its port too).
 	if (netServer) void vm.exited.then(() => netServer!.close());
-	if (signal) {
-		const onAbort = () => endpoint.post({ t: "abort" });
-		signal.addEventListener("abort", onAbort, { once: true });
-		void vm.exited.then(() => signal.removeEventListener("abort", onAbort));
-	}
+	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
+	const onAbort = () => endpoint.post({ t: "abort" });
+	if (signal?.aborted) onAbort(); // before "boot": the worker's boot sees it aborted
+	else signal?.addEventListener("abort", onAbort, { once: true });
+	const unwatch = () => signal?.removeEventListener("abort", onAbort);
+	void vm.started.then(unwatch, unwatch);
 	try {
 		endpoint.post({ t: "boot", spec }, transfer);
 	} catch (e) {
@@ -1341,5 +1342,10 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	}
 	if (tailscale) vm.attachTailscale(tailscale, (opts.net as NetSpec).tailscale?.guestAddress !== false);
 	await vm.started;
+	// Aborted after the worker's kernel started but before its "started" arrived here.
+	if (signal?.aborted) {
+		void vm.stop({ code: 130, reason: "aborted" });
+		throw new BootError("boot", "aborted", { cause: signal.reason });
+	}
 	return vm;
 }
