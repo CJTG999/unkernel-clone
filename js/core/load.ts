@@ -170,7 +170,11 @@ function withProgress(r: Response, url: string, opts: LoadOptions, headers?: Hea
 			return reader.cancel(reason);
 		},
 	});
-	return [new Response(body, { status: r.status, headers: headers ?? r.headers }), () => failed];
+	// A caller-supplied Response may not have been fetched with our signal.
+	const readable = opts.signal
+		? body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal: opts.signal })
+		: body;
+	return [new Response(readable, { status: r.status, headers: headers ?? r.headers }), () => failed];
 }
 
 /**
@@ -189,6 +193,7 @@ async function readResponse(r: Response, url: string, opts: LoadOptions): Promis
 		return new Uint8Array(await withProgress(r, url, opts)[0].arrayBuffer());
 	} catch (e) {
 		if (e instanceof BootError) throw e;
+		if (opts.signal?.aborted) throw new BootError("download", "aborted", { cause: opts.signal.reason });
 		throw new BootError("download", `Reading ${url} failed: ${(e as Error).message}`, { cause: e });
 	}
 }
@@ -244,8 +249,9 @@ export async function loadKernelModule(src: KernelSource, opts: LoadOptions = {}
 		return await WebAssembly.compileStreaming(await gunzipBody(counted, WASM_HEADERS));
 	} catch (e) {
 		if (e instanceof BootError) throw e;
+		if (opts.signal?.aborted) throw new BootError("download", "aborted", { cause: opts.signal.reason });
 		const re = readError();
-		if (re !== undefined || opts.signal?.aborted)
+		if (re !== undefined)
 			throw new BootError("download", `Fetching ${url} failed: ${(re as Error)?.message ?? (e as Error).message}`, { cause: re ?? e });
 		throw new BootError("compile", `Compiling the kernel failed: ${(e as Error).message}`, { cause: e });
 	}
