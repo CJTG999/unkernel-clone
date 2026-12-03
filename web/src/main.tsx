@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Page entry: read the configuration from the URL (config.ts), set up the
 // chrome (ui.ts, and its React components in components/: the desktop
-// replaces index.html's static first paint of it in the same frame), run the
+// replaces index.html's splash), run the
 // feature preflight with the SDK's checkSupport() while the boot module
 // (boot.ts: wterm, the kernel) loads, and start that module only once the
 // preflight passed. A browser without JSPI gets System's Errors with the
@@ -17,6 +17,7 @@ import { KW } from "./kw.ts";
 import { previewEscape } from "./preview.ts";
 import { checkSupport } from "./sdk.ts";
 import { coreWithin, newCore } from "./termcore.ts";
+import { initTheme } from "./themes/index.ts";
 import { browser, createUi } from "./ui.ts";
 
 // A guest page in the preview followed a root-relative link out of
@@ -42,8 +43,9 @@ if (/Macintosh/.test(navigator.userAgent) && !navigator.maxTouchPoints) {
 const cfg = (KW.config = readConfig());
 const ui = createUi(cfg);
 KW.ui = ui;
-// Rendered at once (it replaces index.html's static desktop, which it draws
-// the same), so boot.ts finds the terminal's element.
+// The desktop theme first (themes/index.ts: a saved one other than the page's own is a chunk to fetch), so the first render is its.
+await initTheme();
+// Rendered at once (it replaces index.html's splash), so boot.ts finds the terminal's element.
 flushSync(() => createRoot(document.getElementById("root")!).render(<App />));
 initDrop();
 
