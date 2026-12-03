@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Jeremy Su
-// Interleaved, physical-output-checked CPU harness measurements. See
+// Interleaved CPU harness measurements checked against the physical x86
+// CPU, or qemu-aarch64 when the specification selects isa: "a64". See
 // test/x64-performance.md for the input format and reproduction commands.
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { resolve, join } from "node:path";
@@ -14,6 +15,9 @@ const [specPath, outPath] = process.argv.slice(2);
 if (!specPath || !outPath) throw new Error("usage: node test/x64-bench.mjs SPEC.json OUTPUT.json");
 const spec = JSON.parse(await readFile(specPath, "utf8"));
 const rounds = spec.rounds ?? 5;
+const isa = spec.isa ?? "x64";
+const referenceRunner = isa === "a64" ? (process.env.QEMU_AARCH64 ?? "qemu-aarch64") : "physical";
+if (!["x64", "a64"].includes(isa)) throw new Error(`unknown ISA ${isa}`);
 if (!Number.isInteger(rounds) || rounds < 3) throw new Error("at least three measured rounds required");
 if (!spec.variants?.length || !spec.workloads?.length) throw new Error("variants and workloads required");
 const digest = (b) => createHash("sha256").update(b).digest("hex");
@@ -23,12 +27,13 @@ const checkedOutput = (out, w) => w.compareLines
 const decoder = new TextDecoder();
 const variants = await Promise.all(spec.variants.map(async (v) => {
   if (!["decoded", "jit", "eager", "reference"].includes(v.mode)) throw new Error(`unknown mode ${v.mode}`);
-  const file = resolve(v.prefix, "bin", `kwemu-x64-harness${v.mode === "jit" || v.mode === "eager" ? "-jit" : ""}.wasm`);
+  const file = resolve(v.prefix, "bin", `kwemu${isa === "x64" ? "-x64" : ""}-harness${v.mode === "jit" || v.mode === "eager" ? "-jit" : ""}.wasm`);
   const bytes = await readFile(file);
   return { ...v, file, sha256: digest(bytes), module: await WebAssembly.compile(bytes) };
 }));
 const report = {
   date: new Date().toISOString(), node: process.version, v8: process.versions.v8,
+  isa, referenceRunner,
   host: { hostname: hostname(), platform: platform(), release: release(), cpus: cpus() },
   spec, specSha256: digest(await readFile(specPath)),
   timingEligible: !spec.diagnostic,
@@ -41,7 +46,7 @@ const save = () => writeFile(outPath, JSON.stringify(report, null, 2) + "\n");
 
 async function run(v, elf, args, profile, executableName) {
   let mem, stdout = "", stderr = "";
-  const jit = createJitHost({ available: v.mode === "jit" || v.mode === "eager", eager: v.mode === "eager" });
+  const jit = createJitHost({ available: v.mode === "jit" || v.mode === "eager", eager: v.mode === "eager", ...v.jit });
   const instance = await WebAssembly.instantiate(v.module, {
     env: {
       host_write(fd, ptr, len) {
@@ -80,9 +85,9 @@ async function run(v, elf, args, profile, executableName) {
 try {
   for (const w of spec.workloads) {
     const file = resolve(w.elf), elf = await readFile(file), args = w.args ?? [];
-    const physical = spawnSync(file, args, { encoding: "utf8", timeout: 120000,
+    const physical = spawnSync(isa === "a64" ? referenceRunner : file, isa === "a64" ? [file, ...args] : args, { encoding: "utf8", timeout: 120000,
       env: { HOME: "/", PATH: "/bin", TERM: "dumb" }, maxBuffer: 64 << 20 });
-    if (physical.error || physical.signal || physical.status !== 0) throw new Error(`physical reference failed: ${file}: ${physical.error ?? physical.stderr}`);
+    if (physical.error || physical.signal || physical.status !== 0) throw new Error(`reference failed: ${file}: ${physical.error ?? physical.stderr}`);
     const expected = checkedOutput(physical.stdout, w);
     if (w.compareLines && !expected.length) throw new Error(`${w.name}: compareLines selected no physical output`);
     report.workloads.push({ ...w, file, sha256: digest(elf), reference: physical.stdout });
