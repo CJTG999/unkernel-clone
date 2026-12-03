@@ -45,6 +45,27 @@ test("byte patch: edits, inserts, deletes and moved blocks round-trip", async ()
 	await assert.rejects(applyKernelPatch(wrong, patch), /not the one/);
 });
 
+test("byte patch: zero and literal runs cross control boundaries", async () => {
+	const base = Uint8Array.of(10, 20, 30, 40, 50, 60, 70, 80);
+	const patch = Uint8Array.of(
+		0x4b, 0x57, 0x50, 0x31, 0, 8, 9, ...new Uint8Array(64),
+		3,               // Three controls, each [add, copy, zigzag seek].
+		2, 1, 2,         // Read base[0..2), insert 99, then skip base[2].
+		3, 1, 0,         // Read base[3..6) and insert 98.
+		2, 0, 0,         // Read base[6..8).
+		3, 3, 1, 2, 3,   // Three zeros, then three literals.
+		1, 0,            // A trailing zero.
+		99, 98,
+	);
+	assert.deepEqual(await applyKernelPatch(base, patch, { verify: false }),
+		Uint8Array.of(10, 20, 99, 40, 51, 62, 98, 73, 80));
+	const overrun = patch.slice();
+	overrun[overrun.length - 4] = 2; // Two trailing zeros where only one fits.
+	await assert.rejects(applyKernelPatch(base, overrun, { verify: false }), /corrupt difference bytes/);
+	await assert.rejects(applyKernelPatch(base, patch.subarray(0, -1), { verify: false }), /corrupt difference bytes/);
+	await assert.rejects(applyKernelPatch(base, Uint8Array.of(...patch, 0), { verify: false }), /corrupt extra bytes/);
+});
+
 /** A custom section (id 0): name, then payload. */
 function custom(name: string, payload: Uint8Array): Uint8Array {
 	const uleb = (n: number) => { const o: number[] = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
