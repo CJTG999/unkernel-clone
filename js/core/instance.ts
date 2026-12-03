@@ -6,7 +6,7 @@
 // kernel is, how to read local files and how to start a worker. With
 // `worker: true` the kernel runs in a worker (worker-host.ts) instead.
 
-import type { BlockDevice, BlockStats } from "./block.ts";
+import { MAX_DEVS, type BlockDevice, type BlockStats } from "./block.ts";
 import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
@@ -1257,6 +1257,14 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const owned = built.disks.filter((d) => !items.includes(d));
 	if (distro?.owned) owned.push(distro.disk);
 	const disks = distro ? [distro.disk, ...built.disks] : built.disks;
+	if (disks.length > MAX_DEVS) {
+		for (const d of owned) {
+			try {
+				(d as BlockDevice & { close?: () => void }).close?.();
+			} catch {}
+		}
+		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most ${MAX_DEVS}`);
+	}
 	const cmdline = opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init");
 

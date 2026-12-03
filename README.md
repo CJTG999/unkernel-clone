@@ -483,7 +483,9 @@ faster, in the origin private file system (`backend: "opfs"`, for a kernel
 in a worker: `{ kind: "data", template: "bundled", backend: "opfs" }`);
 `migrateDataDisk()` moves one from IndexedDB to OPFS. Anything that implements
 `BlockDevice` works too, and a disk of your own can be the root:
-`cmdline: "console=hvc0 root=/dev/wda rw"` with `initrd: null`.
+`cmdline: "console=hvc0 root=/dev/wda rw"` with `initrd: null`. The kernel
+takes at most 16 disks, `/dev/wda` to `/dev/wdp`, the distro image
+included; `createKernel()` rejects more with a `BootError`.
 
 `distro` takes an image of your own too: an erofs or ext4 file system
 labelled `kwroot` with an aarch64 user space, a working `/bin/sh`, and an
