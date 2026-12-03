@@ -10,8 +10,10 @@ jc.Jit(@This())`). `tier.run` enters the compiled code. Built with
 decoded ops, pc and cpu-relative offsets, uses MVP instructions plus
 memory64 and, where the host compiles it (`kw_host_jit_caps` bit 5,
 `jc.cap_simd`), fixed-width SIMD, and where its relaxed multiply-adds are
-fused (bit 6, `jc.cap_fma`, `jc.fma_ok`) `relaxed_madd`/`relaxed_nmadd`;
-every module starts with the `cpu == 0` early return of the compile window.
+fused (bit 6, `jc.cap_fma`, `jc.fma_ok`) `relaxed_madd`/`relaxed_nmadd`.
+With bit 10 (`jc.cap_wide_mul`), UMULH and SMULH take the high word of
+`i64.mul_wide_u` and `i64.mul_wide_s`. Otherwise they use 32-bit partial
+products. Every module starts with the `cpu == 0` early return of the compile window.
 
 What is translated:
 
