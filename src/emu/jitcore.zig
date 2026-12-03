@@ -906,7 +906,7 @@ pub const Error = error{ Unsupported, Overflow };
 // on host addresses, generations or the pool entry: a revalidated member
 // keeps its code. Regions are formed when a block gets hot (`compile`):
 // that block, the members of an open region of its page that has room
-// (which is then replaced, so a page tends to have one module), the blocks
+// (replaced; with chaining, only regions with one live home), the blocks
 // of its page that have counted a quarter of the threshold (`pageWarm`:
 // otherwise each of them, when hot, compiles the region again), then
 // blocks reachable from those through branch and call-return targets
@@ -975,6 +975,10 @@ fn findRegion(cpu: *Cpu, b: *const Block, limit: usize) ?usize {
             live += 1;
             if ((o.pc ^ b.pc) >> 12 == 0) same = same and o.host >> 12 == b.host >> 12;
         }
+        // Chaining can enter an existing multi-block module while the
+        // newly hot block compiles separately. Avoid recompiling those
+        // live members unless the edges become hot enough to grow later.
+        if (st.chain and live > 1) continue;
         if (same and live > 0 and n < limit) return i;
     }
     return null;
