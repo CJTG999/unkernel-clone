@@ -82,6 +82,8 @@ pub const Kind = enum(u8) {
     cvta,
     /// Dd = Sn (h 0) or Sd = Dn (h 1) (FCVT)
     fcvt,
+    /// Sd/Dd = round(Sn/Dn) (FRINTN, FRINTP, FRINTM, FRINTZ)
+    frint,
 };
 
 pub const Fast = struct {
@@ -218,6 +220,7 @@ fn decodeFp(raw: u32, d: u8, n: u8, m: u8) ?Fast {
         return switch (bits(raw, 20, 15)) {
             0, 1, 2 => .{ .kind = .fmov1, .d = d, .n = n, .h = h, .op = @intCast(bits(raw, 20, 15)), .raw = raw },
             3 => .{ .kind = .fsqrt, .d = d, .n = n, .h = h, .raw = raw },
+            8, 9, 10, 11 => .{ .kind = .frint, .d = d, .n = n, .h = h, .op = @intCast(bits(raw, 16, 15)), .raw = raw },
             0b000101 => if (h == 0) .{ .kind = .fcvt, .d = d, .n = n, .h = 0, .raw = raw } else null, // FCVT Dd, Sn
             0b000100 => if (h == 1) .{ .kind = .fcvt, .d = d, .n = n, .h = 1, .raw = raw } else null, // FCVT Sd, Dn
             else => null,
@@ -265,7 +268,7 @@ pub fn usage(f: Fast) Use {
         .fcmp => cm.rd(vlo(f.n)).with(if (f.zero) .{} else cm.rd(vlo(f.m))).with(.{ .flags_write = true }),
         .farith, .fminmax => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))),
         .fmadd => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.rd(vlo(f.a))).with(cm.wr(vlo(f.d))),
-        .fsqrt, .fmov1, .fcvt => cm.rd(vlo(f.n)).with(cm.wr(vlo(f.d))),
+        .fsqrt, .fmov1, .fcvt, .frint => cm.rd(vlo(f.n)).with(cm.wr(vlo(f.d))),
         .fimm => cm.wr(vlo(f.d)),
         .fcsel => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))).with(.{ .flags_read = true }),
         .cvtf => cm.rd(xs(f.n)).with(cm.wr(vlo(f.d))),
@@ -449,7 +452,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
         .fcvt, .fminmax => {
             if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at)) fpFast(e, f, at);
         },
-        .farith, .fsqrt, .cvtf, .cvtz, .cvta, .fmadd => fpFast(e, f, at),
+        .farith, .fsqrt, .cvtf, .cvtz, .cvta, .fmadd, .frint => fpFast(e, f, at),
         .fmov1 => {
             const sign: u64 = if (f.h == 1) 1 << 63 else 1 << 31;
             cm.get(e, vlo(f.n));
@@ -521,7 +524,10 @@ const fpcr_fast_mask: i32 = @bitCast(@as(u32, 3 << c.FPCR_RMODE_SHIFT));
 
 const Fo = struct {
     const f32_abs = 0x8b;
+    const f32_ceil = 0x8d;
+    const f32_floor = 0x8e;
     const f32_trunc = 0x8f;
+    const f32_nearest = 0x90;
     const f32_sqrt = 0x91;
     const f32_add = 0x92;
     const f32_sub = 0x93;
@@ -531,7 +537,10 @@ const Fo = struct {
     const f32_max = 0x97;
     const f64_abs = 0x99;
     const f64_neg = 0x9a;
+    const f64_ceil = 0x9b;
+    const f64_floor = 0x9c;
     const f64_trunc = 0x9d;
+    const f64_nearest = 0x9e;
     const f64_sqrt = 0x9f;
     const f64_add = 0xa0;
     const f64_sub = 0xa1;
@@ -960,6 +969,34 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
     const ln = if (f.kind == .cvtf) 0 else srcLocal(e, vlo(f.n), cm.l_t + 4);
     const lm = if (f.kind == .farith or f.kind == .fminmax or f.kind == .fmadd) srcLocal(e, vlo(f.m), cm.l_t + 5) else 0;
     const la = if (f.kind == .fmadd) srcLocal(e, vlo(f.a), cm.l_t + 6) else 0;
+
+    if (f.kind == .frint) {
+        fzOk(e, &.{ln}, dbl, null, .locals);
+        pushF(e, ln, dbl);
+        pushF(e, ln, dbl);
+        e.op(if (dbl) W.f64_eq else W.f32_eq);
+        e.op(W.i32_and);
+        e.open(W.@"if", W.void_t);
+        pushF(e, ln, dbl);
+        fop(e, dbl, switch (f.op) {
+            0 => Fo.f64_nearest,
+            1 => Fo.f64_ceil,
+            2 => Fo.f64_floor,
+            else => Fo.f64_trunc,
+        }, switch (f.op) {
+            0 => Fo.f32_nearest,
+            1 => Fo.f32_ceil,
+            2 => Fo.f32_floor,
+            else => Fo.f32_trunc,
+        });
+        popF(e, t0, dbl);
+        e.get(t0);
+        cm.setScalar(e, vlo(f.d));
+        e.op(W.@"else");
+        fpSlow(e, f, at);
+        e.close();
+        return;
+    }
 
     if (f.kind == .fminmax) {
         pushF(e, ln, dbl);
