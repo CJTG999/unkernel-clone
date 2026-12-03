@@ -37,6 +37,7 @@
 // sound-in-ring.ts. A kernel without capture never calls these imports,
 // and a host that does not set the bit gets no capture substream.
 
+import { simdPcmS16 } from "./pcm-simd.ts";
 import { SoundInRingReader, createSoundInRing } from "./sound-in-ring.ts";
 
 const ENODEV = 19;
@@ -435,6 +436,18 @@ export function pcmToFloat32(data: Uint8Array, format: SoundFormat, out?: Float3
 		for (let i = 0; i < n; i++) f[i] = dv.getInt16(i * 2, true) / 32768;
 	}
 	return f;
+}
+
+/** Convert interleaved PCM for playback and report whether it is silent. */
+export function pcmToFloat32WithSilence(data: Uint8Array, format: SoundFormat): { samples: Float32Array<ArrayBuffer>; silent: boolean } {
+	const samples = new Float32Array(format.format === SOUND_FORMAT_U8 ? data.length : data.length >> 1);
+	if (format.format === SOUND_FORMAT_S16_LE) {
+		const silent = simdPcmS16(data, samples);
+		if (silent !== undefined) return { samples, silent };
+	}
+	pcmToFloat32(data, format, samples);
+	for (let i = 0; i < samples.length; i++) if (samples[i] !== 0) return { samples, silent: false };
+	return { samples, silent: true };
 }
 
 /**

@@ -45,7 +45,7 @@
 //   while it is interrupted is dropped.
 // - SoundSink.onRing is not used: a worklet does not run while its context
 //   is suspended, so nothing would drain the ring, which holds 1.4 s.
-import { pcmToFloat32, type SoundChunk, type SoundEvent, type SoundSink, type SoundState } from "../core/sound.ts";
+import { pcmToFloat32WithSilence, type SoundChunk, type SoundEvent, type SoundSink, type SoundState } from "../core/sound.ts";
 
 /** Queue the worklet fills before it starts playing, and steers towards. */
 const TARGET_S = 0.06;
@@ -216,11 +216,6 @@ interface Pcm {
 }
 
 const secondsOf = (p: Pcm): number => p.d.length / p.ch / p.rate;
-
-function isSilent(d: Float32Array): boolean {
-	for (let i = 0; i < d.length; i++) if (d[i] !== 0) return false;
-	return true;
-}
 
 const audioContextClass = (): typeof AudioContext | undefined =>
 	globalThis.AudioContext ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -519,8 +514,8 @@ export function createAudioOut(opts: AudioOutOptions = {}): AudioOut {
 		},
 		onChunk(chunk: SoundChunk): number {
 			if (closed || failed || !chunk.frames) return 0;
-			const d = pcmToFloat32(chunk.data, chunk.format) as Float32Array<ArrayBuffer>;
-			const p: Pcm = { d, ch: chunk.format.channels, rate: chunk.format.rate, silent: isSilent(d) };
+			const { samples, silent } = pcmToFloat32WithSilence(chunk.data, chunk.format);
+			const p: Pcm = { d: samples, ch: chunk.format.channels, rate: chunk.format.rate, silent };
 			quietS = p.silent ? quietS + secondsOf(p) : 0;
 			sinceSound = p.silent ? sinceSound + secondsOf(p) : 0;
 			heard ||= !p.silent;
