@@ -11,6 +11,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { applyKernelPatch, kernelPatchInfo, smpKernelFromBundle } from "../js/core/kpatch.ts";
+import { walkBody } from "../js/core/kremap.ts";
 // @ts-expect-error: a build tool in plain JavaScript, without types
 import { makePatch } from "../kernel/tools/kwdiff.mjs";
 // @ts-expect-error: a build tool in plain JavaScript, without types
@@ -25,6 +26,25 @@ function rand(n: number, seed: number): Uint8Array {
 	}
 	return out;
 }
+
+test("walking immediates: data bounds are half-open and leave index reporting intact", () => {
+	const body = Uint8Array.of(
+		0,                   // No locals.
+		0x41, 9, 0x1a,       // i32.const 9; drop.
+		0x42, 10, 0x1a,      // i64.const 10; drop.
+		0x41, 20, 0x1a,      // i32.const 20; drop.
+		0x28, 0, 19,        // i32.load align=0 offset=19.
+		0x10, 3,            // call 3.
+		0x0b,
+	);
+	const collect = (bounds?: readonly [number, number]) => {
+		const out: [string, number | bigint][] = [];
+		walkBody(body, 0, body.length, (kind, value) => out.push([kind, value]), bounds);
+		return out;
+	};
+	assert.deepEqual(collect(), [["const32", 9], ["const64", 10], ["const32", 20], ["offset", 19], ["func", 3]]);
+	assert.deepEqual(collect([10, 20]), [["const64", 10], ["offset", 19], ["func", 3]]);
+});
 
 test("byte patch: edits, inserts, deletes and moved blocks round-trip", async () => {
 	const base = rand(200_000, 7);
