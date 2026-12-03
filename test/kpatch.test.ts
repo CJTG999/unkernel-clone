@@ -11,7 +11,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { applyKernelPatch, kernelPatchInfo, smpKernelFromBundle } from "../js/core/kpatch.ts";
-import { walkBody } from "../js/core/kremap.ts";
+import { applyRemap, walkBody } from "../js/core/kremap.ts";
 // @ts-expect-error: a build tool in plain JavaScript, without types
 import { makePatch } from "../kernel/tools/kwdiff.mjs";
 // @ts-expect-error: a build tool in plain JavaScript, without types
@@ -86,14 +86,32 @@ test("byte patch: zero and literal runs cross control boundaries", async () => {
 	await assert.rejects(applyKernelPatch(base, Uint8Array.of(...patch, 0), { verify: false }), /corrupt extra bytes/);
 });
 
+const uleb = (n: number) => { const o: number[] = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
+
 /** A custom section (id 0): name, then payload. */
 function custom(name: string, payload: Uint8Array): Uint8Array {
-	const uleb = (n: number) => { const o: number[] = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
 	const nm = new TextEncoder().encode(name);
 	const body = [...uleb(nm.length), ...nm, ...payload];
 	return Uint8Array.from([0, ...uleb(body.length), ...body]);
 }
 const cat = (...p: Uint8Array[]) => new Uint8Array(Buffer.concat(p));
+
+test("remapping adjusts the section and function length fields in both directions", () => {
+	const header = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
+	const tail = custom("tail", Uint8Array.of(1, 2, 3));
+	const wasm = (padding: number, callee: number) => {
+		const body = Uint8Array.of(0, 0x10, ...uleb(callee), ...new Uint8Array(padding).fill(0x01), 0x0b);
+		const code = Uint8Array.of(1, ...uleb(body.length), ...body);
+		return cat(header, Uint8Array.of(10, ...uleb(code.length)), code, tail);
+	};
+	const maps = { globals: new Int32Array(0), types: new Int32Array(0), data: new Float64Array(0) };
+	// Cross 127 in the section payload first, then in the function body.
+	for (const padding of [121, 123]) {
+		const short = wasm(padding, 0), long = wasm(padding, 128);
+		assert.deepEqual(applyRemap(short, { ...maps, funcs: Int32Array.of(128) }), long);
+		assert.deepEqual(applyRemap(long, { ...maps, funcs: new Int32Array(129) }), short);
+	}
+});
 
 test("a bundle whose patch does not match its kernel: smpKernelFromBundle and loadKernelModule({ smp }) refuse it", async () => {
 	// A module (only custom sections, which are part of the kernel unless they are unkernel.*) and a patch to another.
