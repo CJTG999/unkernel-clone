@@ -1,0 +1,99 @@
+
+name: Build Website and Deploy Pages
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    name: Build Website, Release, and Deploy
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout the same source revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Download compiled Unkernel build
+        uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: vendor/release
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get release tag
+        shell: bash
+        run: |
+          TAG=$(node -p "JSON.parse(require('node:fs').readFileSync('vendor/release/page.json', 'utf8')).tag")
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "Could not find release tag in page.json"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.14.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Compile the website
+        working-directory: .
+        env:
+          KW_KERNEL: ../vendor/release/unkernel.wasm
+          KW_DISTROS: ../vendor/release
+          KW_GL: ../vendor/release
+          KW_VK: ../vendor/release
+        run: pnpm build:web
+
+      - name: Package static website
+        working-directory: web/.output/public
+        run: |
+          zip -qr "$GITHUB_WORKSPACE/unkernel-web-build.zip" .
+
+      - name: Upload website to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: unkernel-web-build.zip
+          overwrite_files: true
+          fail_on_unmatched_files: true
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/.output/public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
